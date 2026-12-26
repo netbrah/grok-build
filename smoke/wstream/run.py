@@ -27,8 +27,8 @@ actively-edited smoke/redteam lane):
   - Wire capture: smoke/wiretap/wiretap.py (wiretap2, frame-fidelity
     resp-NNN.jsonl: one line per SSE frame as it streams).
   - Headless streaming turn: `bin -m <model> -p <prompt>
-    --output-format streaming-json --always-approve` (redteam
-    run_headless_turn pattern).
+    --output-format streaming-json`. Automatic approval requires
+    `--allow-always-approve`.
   - L1 env contract: provider vars unset, GROK_AUTH_EXPIRED=1, ambient
     CODEX_LLM_PROXY_KEY only (never echoed).
 
@@ -70,7 +70,7 @@ REPORT_ROOT = os.path.join(HERE, "report")
 
 DEFAULT_BIN = os.path.join(REPO_ROOT, "target", "release", "grok-responses")
 DEFAULT_LIVE_HOME = os.path.expanduser("~/.grok")
-DEFAULT_UPSTREAM = "https://llm-proxy-api.ai.eng.redacted.invalid.com"
+DEFAULT_UPSTREAM = os.environ.get("GROK_UPSTREAM_URL", "https://api.example.invalid").rstrip("/")
 DEFAULT_TIMEOUT_S = 180
 
 # L1 env contract (redteam): provider vars unset so the harness rides the
@@ -369,9 +369,11 @@ class Wiretap:
 
 def run_headless_turn(bin_path, home, cwd, model, prompt,
                       output_format="streaming-json", resume_sid=None,
-                      timeout_s=DEFAULT_TIMEOUT_S):
+                      timeout_s=DEFAULT_TIMEOUT_S, allow_always_approve=False):
     args = [bin_path, "-m", model, "-p", prompt,
-            "--output-format", output_format, "--always-approve"]
+            "--output-format", output_format]
+    if allow_always_approve:
+        args.append("--always-approve")
     if resume_sid:
         args += ["--resume", resume_sid]
     env = build_env(home)
@@ -830,13 +832,15 @@ def raw_key_hits_in(report_dir, key):
 # ---------------------------------------------------------------------------
 
 def run_cell(cell, bin_path, live_home, upstream, ambient_key, timeout_s,
-             run_ts):
+             run_ts, allow_always_approve=False):
     cell_id = cell["cell"]
     model = cell["model"]
     backend = cell["api_backend"]
     expected_route = BACKEND_TO_ROUTE.get(backend, backend)
     turns = cell.get("turns", 1)
     prompt = cell.get("prompt", DEFAULT_PROMPT)
+    root = os.path.abspath(os.environ.get("GROK_REDTEAM_ROOT") or REPO_ROOT)
+    prompt = prompt.replace("${GROK_REDTEAM_ROOT}", root)
     output_format = cell.get("output_format", "streaming-json")
 
     report_dir = os.path.join(REPORT_ROOT, run_ts, cell_id)
@@ -870,7 +874,8 @@ def run_cell(cell, bin_path, live_home, upstream, ambient_key, timeout_s,
             last = run_headless_turn(bin_path, home.home, home.cwd, model,
                                      prompt, output_format=output_format,
                                      resume_sid=args_resume,
-                                     timeout_s=timeout_s)
+                                     timeout_s=timeout_s,
+                                     allow_always_approve=allow_always_approve)
             events = parse_ndjson(last["stdout"])
             sid = ndjson_session_id(events, output_format)
             if sid and t == 1:
@@ -1198,7 +1203,10 @@ def reanalyze(run_ts):
 
 
 def main(argv=None):
-    p = argparse.ArgumentParser(description="wstream wire-streaming matrix")
+    p = argparse.ArgumentParser(description="wstream wire-streaming matrix",
+                                allow_abbrev=False)
+    p.add_argument("--allow-always-approve", action="store_true",
+                   help="pass --always-approve to headless turns")
     p.add_argument("--selftest", action="store_true",
                    help="offline gate (no proxy, no binary)")
     p.add_argument("--daemon", action="store_true",
@@ -1264,7 +1272,8 @@ def main(argv=None):
     summary = []
     for cell in cells:
         r = run_cell(cell, args.bin, args.live_home, args.upstream,
-                     ambient_key, args.timeout, run_ts)
+                     ambient_key, args.timeout, run_ts,
+                     allow_always_approve=args.allow_always_approve)
         summary.append(r)
 
     # Consolidated matrix for this run.

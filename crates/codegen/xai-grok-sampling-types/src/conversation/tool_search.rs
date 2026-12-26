@@ -19,7 +19,7 @@
 //! form 4 resolves against neither of the first two.
 //!
 //! 1. Campaign artifacts, deliberately OUTSIDE this repository, under the corpus
-//!    root `/Users/redacted.invalid/Projects/upstream/grok/plans/harness/hosted-tool-search/`:
+//!    root `grok-plans/harness/hosted-tool-search/`:
 //!    `captures/…`, `ratchet-capture/…` and a root script such as
 //!    `probe_wire_grounding.py` resolve against that root; a bare `fixtures/…`
 //!    resolves against its `ratchet-capture/` subdirectory (that is where the
@@ -48,7 +48,7 @@
 //! 4. One file sits outside both of those roots: the campaign's operating-rules
 //!    file, cited as `grok-build-responses/Agents.md`, which lives in a SIBLING
 //!    worktree at
-//!    `/Users/redacted.invalid/Projects/upstream/wt/grok-build-responses/Agents.md` — not in
+//!    `Agents.md` — not in
 //!    this checkout and not under the corpus root. A cite to it names the section and
 //!    restates the part of that rule this code actually depends on — the cite is a
 //!    pointer for a reader, not a transcription — because this crate cannot depend on
@@ -652,7 +652,7 @@ impl ToolSearchItem {
                 "call_id": call_id,
                 "status": STATUS_COMPLETED,
                 "execution": CLIENT_EXECUTION,
-                "tools": &tools[..k],
+                "tools": tools.get(..k).unwrap_or_default(),
             });
             if serde_json::to_string(&candidate)
                 .expect("a JSON object serializes")
@@ -668,7 +668,7 @@ impl ToolSearchItem {
             "call_id": call_id,
             "status": STATUS_COMPLETED,
             "execution": CLIENT_EXECUTION,
-            "tools": &tools[..keep],
+            "tools": tools.get(..keep).unwrap_or_default(),
         });
         Self::from_wire(raw).expect("client_answer builds a well-formed tool_search_output")
     }
@@ -710,7 +710,7 @@ impl ToolSearchItem {
                 "name": name,
                 "status": STATUS_COMPLETED,
                 "execution": CLIENT_EXECUTION,
-                "tools": &tools[..k],
+                "tools": tools.get(..k).unwrap_or_default(),
             });
             if serde_json::to_string(&candidate)
                 .expect("a JSON object serializes")
@@ -727,7 +727,7 @@ impl ToolSearchItem {
             "name": name,
             "status": STATUS_COMPLETED,
             "execution": CLIENT_EXECUTION,
-            "tools": &tools[..keep],
+            "tools": tools.get(..keep).unwrap_or_default(),
         });
         Self::from_wire(raw).expect("interactions_answer builds a well-formed discovery output")
     }
@@ -1994,14 +1994,18 @@ pub fn partner_indices(items: &[ToolSearchItem]) -> Vec<Option<usize>> {
         }
         for (j, output) in items.iter().enumerate().skip(i + 1) {
             if !is_output_half(output.kind)
-                || partners[j].is_some()
+                || partners.get(j).is_some_and(Option::is_some)
                 || output.call_id() != Some(call_id)
                 || !output.is_pairable()
             {
                 continue;
             }
-            partners[i] = Some(j);
-            partners[j] = Some(i);
+            if let Some(slot) = partners.get_mut(i) {
+                *slot = Some(j);
+            }
+            if let Some(slot) = partners.get_mut(j) {
+                *slot = Some(i);
+            }
             break;
         }
     }
@@ -2315,7 +2319,7 @@ pub fn pairing_of(items: &[ToolSearchItem]) -> Vec<ToolSearchPairing> {
             if !item.is_pairable() && !item.has_unmodelled_status() {
                 return ToolSearchPairing::Incomplete;
             }
-            if partners[i].is_some() {
+            if partners.get(i).is_some_and(Option::is_some) {
                 return ToolSearchPairing::Paired;
             }
             let Some(key) = item.call_id() else {
@@ -2595,10 +2599,9 @@ pub(super) fn native_loaded_authority(
                             && entry.schema_digest() == snapshot.schema.digest
                     })
                     .collect();
-                if entries.len() != 1 {
+                let &[entry] = entries.as_slice() else {
                     return Err(NativeUnavailable::UnknownIdentity);
-                }
-                let entry = entries[0];
+                };
                 let current = serde_json::to_value(entry.declaration())
                     .map_err(|_| NativeUnavailable::Fidelity)?;
                 let definition = declaration.map_or_else(
@@ -5719,7 +5722,7 @@ mod tests {
         // The strip-list must still be able to see the field it is not told
         // about: losing `created_by` here would turn T15's strip pass into a
         // silent no-op and leave the 400 in place.
-        raw["created_by"] = json!("user:redacted.invalid");
+        raw["created_by"] = json!("user:test-user");
         let with_author = item(raw.clone());
         let reread: ToolSearchItem =
             serde_json::from_str(&serde_json::to_string(&with_author).unwrap()).unwrap();

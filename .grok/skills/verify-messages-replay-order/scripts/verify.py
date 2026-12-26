@@ -11,11 +11,11 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[4]
 TARGET = Path.home() / "hts-ship-native-target"
-EVIDENCE = Path.home() / "Projects/upstream/grok/plans/items/ship-gemini-merge/.scratch/regex-search/replay-order-contract"
 SOURCE = ROOT / "crates/codegen/xai-grok-sampler/src/stream/messages.rs"
 PREFIX = "stream::messages::tests::replay_order_contract::"
 MIN_FREE = 8 * 1024**3
@@ -225,8 +225,8 @@ def main():
     parser.add_argument("--prove", action="store_true", help="temporarily test and hash-restore two real-code mutants")
     parser.add_argument("--update-lock", action="store_true", help="allow the initial dev-dependency lockfile update")
     args = parser.parse_args()
-    receipts = EVIDENCE / (time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + f"-{os.getpid()}")
-    receipts.mkdir(parents=True, mode=0o700)
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    receipts = Path(tempfile.mkdtemp(prefix=f"replay-order-contract-{stamp}-"))
     records = []
     restores = []
     started = time.monotonic()

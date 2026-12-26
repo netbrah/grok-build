@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""ST-SURV-1..3 — hermetic selftests for cut 0.5 (smoke/lib/launch.py + smoke/sweepctl.py).
+"""ST-SURV-1..4 — hermetic selftests for cut 0.5 (smoke/lib/launch.py + smoke/sweepctl.py).
 
 RED-first per plan section 7 (D-4). stdlib only (json/os/shutil/signal/subprocess/sys/time).
 
-Run directly:   python3.12 smoke/redteam/test_sweepctl.py     (exit 0 = 3/3 pass)
-Importable:     from test_sweepctl import st_surv_1, st_surv_2, st_surv_3, main
+Run directly:   python3.12 smoke/redteam/test_sweepctl.py     (exit 0 = all pass)
+Importable:     from test_sweepctl import st_surv_1, st_surv_2, st_surv_3, st_surv_4, main
 
 Hermetic: everything runs in a private temp dir; the shared smoke/runs.jsonl is
 only READ (and asserted byte-unchanged). No proxy, no real runners, no cargo,
@@ -220,6 +220,14 @@ def st_surv_1():
         shutil.rmtree(d, ignore_errors=True)
 
 
+def _shared_manifest():
+    try:
+        with open(RUNS_MANIFEST, "rb") as f:
+            return f.read()
+    except FileNotFoundError:
+        return None
+
+
 def st_surv_2():
     """ST-SURV-2 (manifest/status round-trip): launch the stub via the sweepctl
     launch path -> the daemon's manifest line lands (pid matches the live
@@ -231,8 +239,7 @@ def st_surv_2():
     import sweepctl
     d = _mktemp()
     try:
-        with open(RUNS_MANIFEST, "rb") as f:
-            shared_before = f.read()
+        shared_before = _shared_manifest()
         stub = _stub_path(d)
         log = os.path.join(d, "run.log")
         pidfile = os.path.join(d, "daemon.pid")
@@ -268,7 +275,9 @@ def st_surv_2():
         assert term, "no 'exited' terminal line after the stub's clean exit"
         assert term["pid"] == daemon_pid and term["status"] == "exited" and "exit_code" in term, \
             "terminal line wrong: %r" % term
-        assert not _pid_alive(daemon_pid), "stub daemon still alive after its clean exit"
+        # launch._daemon_exit writes the terminal line before interpreter teardown.
+        assert _poll(lambda: not _pid_alive(daemon_pid), timeout=5.0), \
+            "stub daemon still alive after its clean exit"
 
         # 4) synthetic log + dead pid -> done/total, crash flag, exit 4.
         syn = os.path.join(d, "synthetic.log")
@@ -288,8 +297,7 @@ def st_surv_2():
         assert res3["exit_code_out"] == 3, "expected exit 3 for clean 'exited', got %r" % res3["exit_code_out"]
 
         # the shared registry was not touched by any of this.
-        with open(RUNS_MANIFEST, "rb") as f:
-            shared_after = f.read()
+        shared_after = _shared_manifest()
         assert shared_after == shared_before, "smoke/runs.jsonl mutated by the selftest"
     finally:
         _drop_stub_env()

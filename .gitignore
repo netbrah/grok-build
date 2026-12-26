@@ -18,3 +18,4 @@ smoke/**/derived-config.toml
 *.pyc
 smoke/runs.jsonl
 smoke/eval_harness/report/
+smoke/wstream/report/

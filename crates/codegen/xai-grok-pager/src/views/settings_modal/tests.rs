@@ -5174,6 +5174,7 @@ fn footer_has_blank_line_between_tip_and_hints_when_hints_dont_wrap() {
 /// any width supported by the modal.
 #[test]
 fn footer_total_height_grows_when_hints_wrap() {
+    let _embedded = crate::views::modal_window::pin_embedded(false);
     // Wide modal: FilterFocused-mode hints fit on 1 row. footer_lines = 1 (hints) + 1 (gap) = 2, matching the baseline.
     let wide_area = Rect {
         x: 0,
@@ -7265,6 +7266,7 @@ fn max_thoughts_width_preview_renders_at_just_fits_width() {
 /// The default sizing would otherwise produce a 70%-of-terminal = 140-wide modal.
 #[test]
 fn modal_widens_when_editing_max_thoughts_width() {
+    let _embedded = crate::views::modal_window::pin_embedded(false);
     let area = Rect {
         x: 0,
         y: 0,
@@ -7295,6 +7297,7 @@ fn modal_widens_when_editing_max_thoughts_width() {
 /// The widening lives in the render-time active-state match, not in any persistent layout state.
 #[test]
 fn modal_returns_to_default_width_when_leaving_edit_mode() {
+    let _embedded = crate::views::modal_window::pin_embedded(false);
     let area = Rect {
         x: 0,
         y: 0,
@@ -7337,6 +7340,7 @@ fn modal_returns_to_default_width_when_leaving_edit_mode() {
 /// This preserves the "never shrink" guarantee for narrow terminals.
 #[test]
 fn modal_widening_respects_terminal_width_minimum() {
+    let _embedded = crate::views::modal_window::pin_embedded(false);
     let area = Rect {
         x: 0,
         y: 0,

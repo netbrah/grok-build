@@ -10,7 +10,7 @@ fail() {
 test_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 repo_root=$(cd "$test_dir/../../.." && pwd)
 config="$repo_root/deploy/apexai/managed_config.toml"
-source_json=${APEXAI_APEX_SETTINGS:-/u/redacted.invalid/tools/apex/system-settings.json}
+source_json=${APEXAI_APEX_SETTINGS:-/opt/apex/system-settings.json}
 
 [[ -f "$config" ]] || fail "managed config does not exist: $config"
 [[ -f "$source_json" ]] || fail "APEX settings snapshot does not exist: $source_json"
@@ -79,7 +79,7 @@ assert config.get("disabled_mcp_tools", {}) == expected_disabled
 
 model = config["model"]["grok-4.6"]
 assert model == {
-    "base_url": "https://llm-proxy-api.ai.eng.redacted.invalid.com/v1",
+    "base_url": "https://api.example.invalid/v1",
     "api_backend": "responses",
     "env_key": "APEX_LLM_PROXY_KEY",
     "context_window": 500000,
@@ -121,7 +121,7 @@ export APEX_LLM_PROXY_KEY=dummy
 export AIQ_ACCESS_TOKEN=dummy
 export BREWBOT_API_KEY=dummy
 export CONFLUENCE_TOKEN=dummy
-export CONFLUENCE_USERNAME=engineer@redacted.invalid.com
+export CONFLUENCE_USERNAME=engineer@example.invalid
 export GHE_TOKEN=dummy
 export JENKINS_STREAMLINE_TOKEN=dummy
 export JENKINS_STREAMLINE_USER=engineer

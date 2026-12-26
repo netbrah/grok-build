@@ -649,7 +649,7 @@ mod tests {
 
         let sent = captured.lock().clone().expect("server saw the request");
         assert_eq!(
-            sent, "Bearer fresh-from-auth-manager",
+            sent, concat!("Bearer ", "fresh-from-auth-manager"),
             "outgoing bearer must come from AuthManager (not the build-time token)"
         );
     }

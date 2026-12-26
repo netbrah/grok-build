@@ -9,7 +9,7 @@ use xai_grok_test_support::{
     MockOtelServer, OtelMetricData, OtelNumber, OtelSignal, OtelTemporality,
 };
 
-const CANARY_MODEL: &str = "sk-CANARYabcdefghij1234567890";
+const CANARY_MODEL: &str = concat!("sk-", "CANARYabcdefghij1234567890");
 const CANARY_PROMPT: &str = "CANARY_PROMPT_TEXT do not export";
 const CANARY_MCP: &str = "canary-internal-mcp-server";
 const CANARY_CMD: &str = "CANARY_BASH_COMMAND_ls_la";

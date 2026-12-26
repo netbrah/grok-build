@@ -815,7 +815,9 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
                     worktree_path: child.worktree_path.clone(),
                 }),
         );
-        agents[1..].sort_by(|a, b| a.agent_id.cmp(&b.agent_id));
+        if let Some(children) = agents.get_mut(1..) {
+            children.sort_by(|a, b| a.agent_id.cmp(&b.agent_id));
+        }
         ListAgentsOutput {
             team_scope_id: identity.team_scope_id.clone(),
             agents,

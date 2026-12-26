@@ -38,6 +38,30 @@ pub fn embedded() -> bool {
     EMBEDDED.load(Ordering::Relaxed)
 }
 
+#[cfg(test)]
+pub(crate) struct EmbeddedGuard {
+    _theme: std::sync::MutexGuard<'static, ()>,
+    prev: bool,
+}
+
+#[cfg(test)]
+impl Drop for EmbeddedGuard {
+    fn drop(&mut self) {
+        set_embedded(self.prev);
+    }
+}
+
+#[cfg(test)]
+#[must_use]
+pub(crate) fn pin_embedded(on: bool) -> EmbeddedGuard {
+    let theme = crate::theme::cache::pin_theme();
+    let prev = EMBEDDED.swap(on, Ordering::AcqRel);
+    EmbeddedGuard {
+        _theme: theme,
+        prev,
+    }
+}
+
 /// Resolved list-row styling for the embedded ("resume-list") look shared by the dropdown / picker
 /// widgets.
 #[derive(Clone, Copy)]
@@ -1155,12 +1179,12 @@ mod tests {
         use ratatui::buffer::Buffer;
         use ratatui::layout::Rect;
 
+        let _embedded = pin_embedded(false);
         let theme = Theme::current();
         let area = Rect::new(0, 0, 80, 24);
         let config = dummy_config();
 
         // Default (full TUI): a centered popup strictly smaller than the area.
-        set_embedded(false);
         let mut buf = Buffer::empty(area);
         let mut state = ModalWindowState::new();
         let centered =
@@ -1188,9 +1212,6 @@ mod tests {
             embedded.content.width,
             centered.content.width
         );
-
-        // Reset the process-global flag for other tests.
-        set_embedded(false);
     }
 
     #[test]

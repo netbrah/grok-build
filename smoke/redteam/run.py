@@ -21,7 +21,7 @@ ACP-stdio mode (`grok agent stdio`, RECON-pinned NDJSON-RPC framing).
 
 Usage:
   python3 smoke/redteam/run.py [case-id ...] [--budget N] [--no-wirecap]
-                               [--rows a,b] [--keep-home]
+                               [--rows a,b] [--keep-home] [--allow-always-approve]
   python3 smoke/redteam/run.py --selftest
 
 --selftest runs the offline gate (apex-ayl.22 D-1/D-2): the check_schema
@@ -52,6 +52,7 @@ import sys
 import tempfile
 import threading
 import time
+import tomllib
 import urllib.parse
 import urllib.request
 import uuid
@@ -71,7 +72,7 @@ SCHEMA_PATH = os.path.join(HERE, "case.schema.json")
 DEFAULT_BIN = os.environ.get("GROK_BIN") or os.path.join(
     REPO_ROOT, "target", "release", "grok-responses")
 DEFAULT_LIVE_HOME = os.path.expanduser("~/.grok")
-DEFAULT_UPSTREAM = "https://llm-proxy-api.ai.eng.redacted.invalid.com"
+DEFAULT_UPSTREAM = os.environ.get("GROK_UPSTREAM_URL", "https://api.example.invalid").rstrip("/")
 
 # MA-2 G18 negative evidence pinned as a REGRESSION PIN (flips at MA-3).
 V2_TOOL_NAMES = [
@@ -85,6 +86,317 @@ PROVIDER_VARS_UNSET = [
     "OPENAI_API_KEY", "OPENAI_BASE_URL",
     "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL",
 ]
+
+# REDTEAM-REFRESH T3 (r3 §4.3.1 as amended by r3a A5/A6): the declared
+# credential set, stated ONCE. The 7 names are every variable a live config
+# can route a request with — a row `env_key`, an `env_http_headers` variable,
+# and the product fallback chain that a row declaring neither resolves
+# through (auth_method.rs:13-15, :30-34). The swept subset is this tuple
+# minus `SWEEP_EXCLUDED_NAMES`: `GROK_DIRECT_PLACEHOLDER_KEY` is handed to the
+# child by sign-in rung S1 (a reachable row's own `env_key`) and by rung S2
+# (only when S1 sets nothing: the first declared `SWEEP_EXCLUDED_NAMES`
+# `env_key` that the runner's environment holds a non-empty value for; the
+# approved D-1 exception, sk8i spec r2 §2.2, RR-32). It is matched by neither
+# the scrub nor the sweep (R2-4 — its value occurs in 1 155 files of the
+# 2026-10-29 run of record, the five real credentials in 0).
+XAI_CREDENTIAL_CHAIN = ("XAI_API_KEY", "GROK_CODE_XAI_API_KEY",
+                        "APEX_LLM_PROXY_KEY")
+CREDENTIAL_SURFACE_NAMES = ("APEX_LLM_PROXY_KEY", "CODEX_LLM_PROXY_KEY",
+                            "CODEX_TRUE_FOUNDRY_KEY",
+                            "GROK_CODE_XAI_API_KEY",
+                            "GROK_DIRECT_ONPREM_AUTH",
+                            "GROK_DIRECT_PLACEHOLDER_KEY",
+                            "XAI_API_KEY")
+SWEEP_EXCLUDED_NAMES = ("GROK_DIRECT_PLACEHOLDER_KEY",)
+# The one swept set every consumer shares (r3a A5): the write-time scrub, the
+# sweep backstop, slice_evidence and the literal check all read this tuple.
+# r3a A5 replaced r3 §4.3.1's 5-name derivation. A variable outside the
+# canonical tuple that a config declares is appended by credential_surface,
+# so a new row's key is swept the moment it lands.
+LITERAL_SWEEP_NAMES = tuple(n for n in sorted(CREDENTIAL_SURFACE_NAMES)
+                            if n not in SWEEP_EXCLUDED_NAMES)
+
+# r3 §4.3.4 / R2-7: the child environment is an explicit allowlist, not
+# `os.environ` minus a denylist. r2's name regex is deleted, not tightened:
+# a credential-shaped NAME is neither necessary nor sufficient to leak, and
+# `SCS_PASS` / `OPERATOR_SSH_KEY` ride to the binary on the frozen bytes.
+# Widening this is a one-line, reviewed, test-covered edit (R-15).
+# `HOME`, like `GROK_HOME` and `GROK_AUTH_EXPIRED`, is listed here and then
+# overwritten by `build_env` with a runner-pinned value (apex-h2u2).
+CHILD_ENV_NON_CREDENTIAL_ALLOWLIST = (
+    "PATH", "HOME", "LANG", "LC_ALL", "TERM", "TZ", "USER", "SHELL",
+    "TMPDIR", "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE",
+    "NODE_EXTRA_CA_CERTS", "GROK_HOME", "GROK_AUTH_EXPIRED")
+
+
+def credential_surface(rows):
+    """The declared credential set for one config (r3 §4.3.1, r3a A5).
+
+    Both credential rungs a row can carry are read: `env_key` AND the
+    `env_http_headers` variable (the latter is the rung r1 could not see, and
+    it is what the two direct on-prem rows authenticate with). The fallback
+    chain is added only when some row declares NEITHER, because the chain is
+    what that row resolves through — a config with no such row contributes no
+    chain name, which is the assertion that fails if a rung is hard-coded in.
+
+    Derived from the config, never from the process env: §4.3.3 makes a
+    name's runtime state something to RECORD (present / absent-unreachable /
+    absent-reachable), not something to derive."""
+    names = []
+    chain_needed = False
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        for key in ("env_key", "credential_variable"):
+            var = row.get(key)
+            if isinstance(var, str) and var and var not in names:
+                names.append(var)
+        if not row.get("env_key") and not row.get("credential_variable"):
+            chain_needed = True
+    if chain_needed:
+        for rung in XAI_CREDENTIAL_CHAIN:
+            if rung not in names:
+                names.append(rung)
+    swept = [n for n in LITERAL_SWEEP_NAMES if n in names]
+    swept += [n for n in names
+              if n not in LITERAL_SWEEP_NAMES
+              and n not in SWEEP_EXCLUDED_NAMES]
+    return {"names": names,
+            "swept_names": swept,
+            "excluded_names": [n for n in names
+                               if n in SWEEP_EXCLUDED_NAMES]}
+
+
+def literal_sweep_values(env=None):
+    """The VALUES the §4.4 rules match, in LITERAL_SWEEP_NAMES order.
+
+    An unset name contributes nothing (r3a A5: absent is a state, not a
+    failure) and an excluded name never appears (R2-4). This function never
+    prints, logs, hashes or returns anything derived from a value — callers
+    use the list for in-memory matching only, which is what keeps RR-2 true
+    while the sweep still matches the real deployment's keys."""
+    env = os.environ if env is None else env
+    return [env[n] for n in LITERAL_SWEEP_NAMES
+            if n not in SWEEP_EXCLUDED_NAMES and env.get(n)]
+
+
+def strip_credential_scheme(value):
+    """The form §4.4.1 rule 1 compares on: a leading `Basic ` / `Bearer ` is
+    removed from BOTH the value and the candidate span. The proxy echoes the
+    TrueFoundry token with its scheme word stripped and the on-prem
+    credential is a `Basic` blob captured without the word, so a rule that
+    matched the whole header value missed every real leak (§2.5)."""
+    return re.sub(r"^(?:basic|bearer)\s+", "", value or "", flags=re.I)
+
+
+def credential_env_meta(names, env=None):
+    """env_meta's credential block (r3 §4.3.3): the STATE of each declared
+    name, never its value. An unset name is `ABSENT` — recorded, not fatal;
+    a set one is a digest, so the report says which rung the run had without
+    publishing it."""
+    env = os.environ if env is None else env
+    out = {}
+    for name in names or ():
+        val = env.get(name)
+        out[name] = "ABSENT" if not val else "set:" + sha256_12(val)
+    return out
+
+
+def resolve_route_credentials(route_map, env=None, declared=None):
+    """(values, causes) for one case's route map (r3 §4.3.3, r3a A6).
+
+    `values` maps credential VARIABLE NAME -> the value the child and the
+    wiretap must both present, so the two never disagree about which key a
+    row runs with. A name no reachable route resolves to is simply absent
+    from it, which is §4.3.3's `absent-and-unreachable` state: rc unchanged,
+    nothing recorded as a failure.
+
+    `causes` is that case's BLOCKED reason list. A route whose variable is
+    DECLARED by the config and unset in `env` blocks the case with
+    `credential-unset: <NAME>`; a route that declares no variable resolves
+    through `XAI_CREDENTIAL_CHAIN` in auth_method.rs order, taking the FIRST
+    name that is SET, and blocks only when no rung is set — naming the whole
+    chain, because the caller cannot tell which rung was meant (r3a A6).
+
+    `declared=None` means no config declaration was supplied, so only the
+    chain leg can produce a cause: the declared-name rule needs the derived
+    set, which is the caller's (`credential_surface`)."""
+    env = os.environ if env is None else env
+    declared = set(declared or ())
+    values = {}
+    causes = []
+    for wire_id in sorted(route_map or {}):
+        route = route_map[wire_id]
+        if not isinstance(route, dict):
+            continue
+        var = route.get("credential_variable")
+        if isinstance(var, str) and var:
+            val = env.get(var)
+            if val:
+                values[var] = val
+            elif var in declared:
+                cause = "credential-unset: %s" % var
+                if cause not in causes:
+                    causes.append(cause)
+            continue
+        for rung in XAI_CREDENTIAL_CHAIN:
+            if env.get(rung):
+                values[rung] = env[rung]
+                break
+        else:
+            cause = "credential-unset: %s" % "|".join(XAI_CREDENTIAL_CHAIN)
+            if cause not in causes:
+                causes.append(cause)
+    return values, causes
+
+
+def resolve_signin_credentials(route_map, row_routes, env=None):
+    """(values, source, causes): the sign-in key the binary's gate accepts
+    without a live probe (apex-sk8i, spec r2 §2.2).
+
+    S1 (RR-32 F-4): for each reachable route, a row it carries whose `env_key`
+    is that route's own `credential_variable` or a `SWEEP_EXCLUDED_NAMES` name
+    hands that `env_key` when `env` holds a non-empty value for it. A row
+    whose header variable won its route and whose `env_key` is a real key
+    contributes nothing; the wiretap never presents that key. `source` is
+    "route-row" when S1 set `values`.
+
+    S2, only when S1 set nothing on a non-empty map: the first variable, in
+    config order, that some row declares as its `env_key`, that is in
+    `SWEEP_EXCLUDED_NAMES` (a candidate) and that `env` holds a non-empty
+    value for; `source` is "declared-placeholder".
+
+    S3 (RR-33 D-8 (a)): `values` still empty and either a reachable route has
+    no `credential_variable` (it resolves through the fallback chain) or a
+    candidate is declared -> one `credential-unset: ... (sign-in)` cause and
+    `source` None. A route set with no chain route in a config declaring no
+    candidate gets no cause (RR-33's carve-out: the binary refuses it
+    deterministically, without a probe). An empty or absent map returns
+    ({}, None, []).
+
+    As in resolve_route_credentials, nothing derived from a value is printed,
+    logged, hashed or returned except the value itself in `values`."""
+    env = os.environ if env is None else env
+    rows = {r.get("row_name"): r for r in row_routes or ()
+            if isinstance(r, dict)}
+    values = {}
+    for wire_id in sorted(route_map or {}):
+        route = route_map[wire_id]
+        if not isinstance(route, dict):
+            continue
+        for name in route.get("row_names") or ():
+            key = (rows.get(name) or {}).get("env_key")
+            if not (isinstance(key, str) and key):
+                continue
+            if key != route.get("credential_variable") \
+                    and key not in SWEEP_EXCLUDED_NAMES:
+                continue
+            if env.get(key):
+                values[key] = env[key]
+    if values or not route_map:
+        return values, ("route-row" if values else None), []
+    candidates = []
+    for row in row_routes or ():
+        key = row.get("env_key") if isinstance(row, dict) else None
+        if isinstance(key, str) and key in SWEEP_EXCLUDED_NAMES \
+                and key not in candidates:
+            candidates.append(key)
+    for key in candidates:
+        if env.get(key):
+            values[key] = env[key]
+            return values, "declared-placeholder", []
+    chain_route = any(
+        isinstance(route, dict)
+        and not (isinstance(route.get("credential_variable"), str)
+                 and route.get("credential_variable"))
+        for route in route_map.values())
+    if not (chain_route or candidates):
+        return {}, None, []
+    causes = ["credential-unset: %s (sign-in)" % "|".join(candidates)
+              if candidates else
+              "credential-unset: sign-in (no row declares a sweep-excluded "
+              "env_key)"]
+    return {}, None, causes
+
+
+def write_credential_block(run_dir, causes, wire_ids):
+    """Records §4.3.3's `absent-and-reachable` cause where finalize_verdict's
+    first rule already reads route causes, before the case runs any step: a
+    credential the route does not have must never be forwarded anyway."""
+    wire_dir = os.path.join(run_dir, "wire")
+    os.makedirs(wire_dir, mode=0o700, exist_ok=True)
+    with open(os.path.join(wire_dir, ROUTE_BLOCK_FILE), "a") as fh:
+        for cause in causes:
+            fh.write(json.dumps({"kind": "credential-unset",
+                                 "wire_model_id": ",".join(wire_ids),
+                                 "detail": cause}) + "\n")
+
+
+# ---------------------------------------------------------------------------
+# R-12 (r3 §4.5 item 3): the two auth-failure classes. The 2026-10-29
+# classifier's single `credentials-403` class mixed "our harness auth is
+# broken" with "right key, wrong origin"; the second is a provider answer and
+# the first is a harness defect, and only the second should ever read as one.
+# ---------------------------------------------------------------------------
+AUTH_CLASS_UPSTREAM = "upstream-auth-error"
+AUTH_CLASS_LOCAL = "harness-auth-failure"
+AUTH_STATUSES = (401, 403)
+
+
+def _wire_candidates(wire_dir):
+    """The dirs to read: a caller may hand the run dir or the wire dir."""
+    out = []
+    for cand in (wire_dir, os.path.join(wire_dir or "", "wire")):
+        if cand and os.path.isdir(cand):
+            out.append(cand)
+    return out
+
+
+def _auth_status_seen(wire_dir):
+    """True when this cell has an auth signal at all: a captured 401/403, or
+    an `auth_error` body, or a credential-unset cause. Nothing else may be
+    read as an auth failure — `auth_failure_class` calls a dir with no
+    captured request a harness failure, and that must not fire on a row that
+    never had an auth problem."""
+    for cand in _wire_candidates(wire_dir):
+        for path in sorted(globmod.glob(os.path.join(cand,
+                                                     "resp-*.jsonl"))):
+            try:
+                with open(path, errors="replace") as fh:
+                    text = fh.read()
+            except Exception:
+                continue
+            try:
+                head = json.loads(text.split("\n", 1)[0] or "{}")
+            except Exception:
+                head = {}
+            if head.get("status") in AUTH_STATUSES:
+                return True
+            if '"auth_error"' in text:
+                return True
+    return False
+
+
+def auth_failure_class(wire_dir):
+    """Which auth class this cell's auth failure belongs to (R-12).
+
+    The rule is mechanical, not interpretive: an UPSTREAM auth problem has a
+    captured request that reached an origin and an upstream 401/403. A LOCAL
+    one has ZERO captured requests — nothing ever left, so the failure is
+    ours (an unset credential, a route map that never resolved, a header the
+    wiretap did not inject) and must never be reported as a provider
+    rejection. Returns None when the cell saw no auth status at all."""
+    requests = 0
+    auth_status = False
+    for cand in _wire_candidates(wire_dir):
+        requests += len(globmod.glob(os.path.join(cand, "req-*.json")))
+        if _auth_status_seen(cand):
+            auth_status = True
+    if not requests:
+        return AUTH_CLASS_LOCAL
+    if auth_status:
+        return AUTH_CLASS_UPSTREAM
+    return None
 
 
 def utc_ts() -> str:
@@ -221,6 +533,269 @@ def live_upstream(live_home: str) -> str:
             base = base[:-3]
         return base
     return DEFAULT_UPSTREAM
+
+
+def _origin_from_base_url(base) -> str:
+    """REDTEAM-REFRESH T2 (r3 §4.2.1): the origin (scheme://host[:port]) a
+    base_url value points at.
+
+    The wiretap appends the full route path the client issues against
+    base_url (/v1/<route>), so an origin must NOT already end in /v1 — the
+    same rule live_upstream applies to the deployment default, shared here so
+    a row and the default are reduced identically."""
+    base = (base or "").strip().rstrip("/")
+    if base.endswith("/v1"):
+        base = base[:-3]
+    return base.rstrip("/")
+
+
+def hermetic_default_origin(cfg_text) -> str:
+    """The origin a row with no base_url of its own inherits: the config's
+    models_base_url, else base_url, else the deployment default."""
+    for key in ("models_base_url", "base_url"):
+        m = re.search(r'^%s\s*=\s*"([^"]*)"' % key, cfg_text or "", re.M)
+        if m and m.group(1).strip():
+            return _origin_from_base_url(m.group(1))
+    return DEFAULT_UPSTREAM
+
+
+def _model_section(header):
+    """Split a TOML header body into (model_id, sub_table).
+
+    A ROW is `[model."<id>"]` or its bare-key twin `[model.<id>]` — the
+    live config uses both (3 of its 18 rows are bare) and api_backend_for_model
+    has always read both, so a row parser that accepts only the quoted spelling
+    silently drops those rows. `[...<id>.<sub>]` is a sub-table
+    (env_http_headers, extra_headers, reasoning_efforts, supported_efforts) and
+    must never be mistaken for a row; `[[...]]` is an array of tables and is
+    never a row. A TOML bare key holds no '.', so the first '.' after the row
+    name opens the sub-table."""
+    if not header.startswith("model."):
+        return (None, None)
+    rest = header[len("model."):]
+    if not rest:
+        return (None, None)
+    if rest[0] in "\"'":
+        end = rest.find(rest[0], 1)
+        if end < 0:
+            return (None, None)
+        return (rest[1:end], rest[end + 1:].lstrip(".") or None)
+    name, _, sub = rest.partition(".")
+    if not name:
+        return (None, None)
+    return (name, sub or None)
+
+
+def derive_row_routes(cfg_text, default_origin):
+    """REDTEAM-REFRESH T2 (r3 §4.2.1) — the per-row route table.
+
+    One line scan, no TOML dependency (the L18 discipline the runner already
+    follows in api_backend_for_model). Each `[model."<id>"]` row contributes:
+
+      * `origin` — its own base_url, else `default_origin` (a row that
+        declares none inherits the config default exactly as the product
+        resolves it);
+      * `wire_model_id` — its `model` field, else the row name. THE MAP IS
+        KEYED ON THIS, not the row name: the wire carries the model id, and
+        two rows may answer to one id (r3 §4.2.1);
+      * the credential that row authenticates with, as a VARIABLE NAME and a
+        header name — never a value. env_http_headers' insert wins because
+        that insert runs before the auth-header one (client.rs:2198 -> :1743);
+        else the row's env_key; else None, meaning the product fallback chain
+        (auth_method.rs:13-15, :30-34), whose rung T2 must not guess (r3
+        §4.2.1: the chain's answer depends on the process env).
+
+    Returns a list in config order."""
+    rows = {}
+
+    def row(name):
+        if name not in rows:
+            rows[name] = {"row_name": name, "wire_model_id": name,
+                          "base_url": None, "env_key": None,
+                          "auth_scheme": None, "credential_variable": None,
+                          "credential_header": None}
+        return rows[name]
+
+    current = None        # row named by a [model."<id>"] header
+    current_hdr = None    # row whose [model."<id>".env_http_headers] this is
+    for raw in (cfg_text or "").splitlines():
+        line_text = raw.strip()
+        if not line_text or line_text.startswith("#"):
+            continue
+        if line_text.startswith("[") and line_text.endswith("]"):
+            name, sub = _model_section(line_text[1:-1].strip())
+            current = current_hdr = None
+            if name is not None and sub is None:
+                current = name
+                row(name)
+            elif name is not None and sub == "env_http_headers":
+                current_hdr = name
+            continue
+        if "=" not in line_text:
+            continue
+        key, val = line_text.split("=", 1)
+        key = key.strip().strip('"\'')
+        val = val.strip().strip('"\'')
+        if current_hdr is not None:
+            r = row(current_hdr)
+            if r["credential_variable"] is None and key and val:
+                r["credential_variable"] = val
+                r["credential_header"] = key.lower()
+            continue
+        if current is None:
+            continue
+        r = row(current)
+        if key == "base_url":
+            r["base_url"] = val
+        elif key == "model":
+            r["wire_model_id"] = val or r["row_name"]
+        elif key == "env_key":
+            r["env_key"] = val
+        elif key == "auth_scheme":
+            r["auth_scheme"] = val
+    out = []
+    for name in rows:
+        r = rows[name]
+        if r["credential_variable"] is None:
+            r["credential_variable"] = r["env_key"]
+            r["credential_header"] = ("x-api-key"
+                                      if r["auth_scheme"] == "x-api-key"
+                                      else "authorization")
+        out.append({"row_name": name,
+                    "wire_model_id": r["wire_model_id"],
+                    "origin": (_origin_from_base_url(r["base_url"])
+                               if r["base_url"] else default_origin),
+                    "credential_variable": r["credential_variable"],
+                    "credential_header": r["credential_header"],
+                    # T3 (r3a A5): a row whose env_http_headers wins still
+                    # declares an env_key, and BOTH are credential rungs the
+                    # sweep must cover. The route map keeps using
+                    # credential_variable alone (r3 §4.2.1).
+                    "env_key": r["env_key"]})
+    return out
+
+
+UNROUTED_FILE = "unrouted.jsonl"
+ROUTE_BLOCK_FILE = "route-block.jsonl"
+
+
+def _read_cause_names(wire_dir, filename, field):
+    """Distinct values of `field` in one of a case's cause files, in first-seen
+    order. [] when the file is absent — the normal case: a case whose requests
+    all route cleanly never creates either file."""
+    if not wire_dir:
+        return []
+    path = os.path.join(wire_dir, filename)
+    if not os.path.isfile(path):
+        return []
+    names = []
+    try:
+        with open(path) as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    d = json.loads(line)
+                except ValueError:
+                    continue
+                v = d.get(field) if isinstance(d, dict) else None
+                if isinstance(v, str) and v and v not in names:
+                    names.append(v)
+    except OSError:
+        return []
+    return names
+
+
+def _count_cause_lines(wire_dir, filename):
+    """Line count of a cause file (0 when absent)."""
+    if not wire_dir:
+        return 0
+    path = os.path.join(wire_dir, filename)
+    if not os.path.isfile(path):
+        return 0
+    try:
+        with open(path) as fh:
+            return sum(1 for line in fh if line.strip())
+    except OSError:
+        return 0
+
+
+def write_route_block(run_dir, causes):
+    """Records the r3b B1 rule-3 decisions where finalize_verdict's first rule
+    reads them. Written BEFORE the case runs any step: an ambiguous pin route
+    is decided up front, so nothing can be forwarded on a guessed origin."""
+    wire_dir = os.path.join(run_dir, "wire")
+    os.makedirs(wire_dir, mode=0o700, exist_ok=True)
+    with open(os.path.join(wire_dir, ROUTE_BLOCK_FILE), "a") as fh:
+        for cause in causes:
+            # The kind is the cause's own prefix, so the
+            # selector-path cause (RR-3 F-3 "ambiguous-route")
+            # stays distinct from the pin-path one (r3b B1 rule 3
+            # "ambiguous-pin-route") in the file itself.
+            kind, _, wid = cause.partition(":")
+            fh.write(json.dumps({"kind": (kind.strip()
+                                  or "ambiguous-pin-route"),
+                                 "wire_model_id": wid.strip(),
+                                 "detail": cause}) + "\n")
+
+
+def _add_selector(seq, val):
+    if isinstance(val, str) and val and val not in seq:
+        seq.append(val)
+
+
+def case_route_selectors(case, rows_override=None):
+    """(selectors, pin_ids) for the route map — the r3a A4 selector set.
+
+    selectors (what the case declares it will run): `model`, `steps[].model`,
+    `rows[].model` (or the --rows override), `agents_json.*/model`,
+    `tool_calls[].args.model`, and every `model/<id>/...` config_patch key.
+    pin_ids (ids a pin selects a request BY): every `where.body.model` in
+    `assert.wire` and `row_asserts.wire` — a pin that names an id the map
+    cannot resolve must fail closed too, not silently score 0 hits.
+    """
+    selectors = []
+    pins = []
+    _add_selector(selectors, case.get("model"))
+    for st in case.get("steps") or []:
+        if not isinstance(st, dict):
+            continue
+        _add_selector(selectors, st.get("model"))
+        agents = st.get("agents_json")
+        if isinstance(agents, dict):
+            for agent in agents.values():
+                if isinstance(agent, dict):
+                    _add_selector(selectors, agent.get("model"))
+        for tc in st.get("tool_calls") or []:
+            if isinstance(tc, dict) and isinstance(tc.get("args"), dict):
+                _add_selector(selectors, tc["args"].get("model"))
+    rows = rows_override or case.get("rows") or []
+    if isinstance(rows, str):
+        # `--rows a,b` (run.py:24, argparse :5999) arrives as ONE CLI
+        # string, which the rows path splits at :3780. Iterating a str
+        # yields characters: the rows actually run would never reach
+        # the map and the map would fill with one-letter keys.
+        rows = [part.strip() for part in rows.split(",")
+                if part.strip()]
+    for entry in rows:
+        if isinstance(entry, dict):
+            _add_selector(selectors, entry.get("model"))
+        else:
+            _add_selector(selectors, entry)
+    for key in (case.get("config_patch") or {}):
+        parts = str(key).split("/")
+        if len(parts) >= 2 and parts[0] == "model":
+            _add_selector(selectors, parts[1])
+    for block in (case.get("assert"), case.get("row_asserts")):
+        if not isinstance(block, dict):
+            continue
+        for spec in block.get("wire") or []:
+            if not isinstance(spec, dict) or not isinstance(spec.get("where"),
+                                                           dict):
+                continue
+            _add_selector(pins, spec["where"].get("body.model"))
+    return (selectors, pins)
 
 
 # ---------------------------------------------------------------------------
@@ -368,6 +943,100 @@ def _apply_no_watch(cfg_text: str):
     return cfg_text[:m.start(1)] + new_section + cfg_text[m.end(1):], True
 
 
+# apex-h2u2 A-1' (r2 §4.1): the per-attempt scratch USER home, a sibling of
+# GROK_HOME. The runner's own HOME carries the operator's zsh/bash startup
+# files and every home-rooted product source the binary reads (r2 §3.2), and
+# `HOME` is an allowlisted name, so without the pin in build_env the child
+# reads all of it.
+HERMETIC_USER_HOME_NAME = "userhome"
+
+
+def hermetic_user_home(home: str) -> str:
+    """The scratch user home for one attempt: a sibling of its GROK_HOME.
+    Pure — it creates nothing (HermeticHome does)."""
+    return os.path.join(os.path.dirname(os.path.abspath(home)),
+                        HERMETIC_USER_HOME_NAME)
+
+
+_HERMETIC_POLICY_CAUSE = ("hermetic-home: shell_environment_policy %s would "
+                          "drop or override HOME in tool commands")
+
+
+def _hermetic_policy_match(patterns, name):
+    """True if any `patterns` entry matches `name` under the product's glob:
+    `WildMatchPattern<'*', '?'>`, case-insensitive (shell_env_policy.rs:10-11).
+    r2 §4.4's model escapes the whole pattern and translates only the two
+    wildcards, so `[` stays literal in both directions; `\\` is literal too
+    (U-11: how the product treats it is UNVERIFIED)."""
+    target = name.upper()
+    for pattern in patterns:
+        expr = (re.escape(pattern.upper())
+                .replace(re.escape("*"), ".*")
+                .replace(re.escape("?"), "."))
+        if re.fullmatch(expr, target):
+            return True
+    return False
+
+
+def _hermetic_policy_shape(policy):
+    """(exclude, include_only, set_names) for a policy table, or None when its
+    shape is not the product's — a table this runner cannot read cannot be
+    shown to keep HOME, so the caller fails closed."""
+    exclude = policy.get("exclude", [])
+    include_only = policy.get("include_only", [])
+    set_map = policy.get("set", {})
+    ok = (isinstance(exclude, list) and isinstance(include_only, list)
+          and isinstance(set_map, dict)
+          and all(isinstance(p, str) for p in exclude)
+          and all(isinstance(p, str) for p in include_only))
+    if not ok:
+        return None
+    return exclude, include_only, list(set_map)
+
+
+def hermetic_shell_policy_cause(cfg_text):
+    """apex-h2u2 M-3' (r2 §4.4): the reason the config's
+    `[shell_environment_policy]` would drop or override `HOME` in every tool
+    command, or None when it cannot.
+
+    `build_env` pins `HOME` to the per-attempt scratch user home, but the
+    product builds each tool command's base environment from this one table —
+    `env_clear()` plus the policy-derived map (shell_env_policy.rs:211-219) —
+    so a policy that empties it, excludes `HOME`, or overwrites `HOME` through
+    `set` undoes that pin inside the shell. OD-2 is ruled (a): block,
+    fail-closed (RR-45). Rules a'-d' are r2 §4.4's, evaluated in the product's
+    own application order (shell_env_policy.rs:176-197): inherit, the default
+    excludes, exclude, set, include_only. The default excludes `*KEY*`,
+    `*SECRET*`, `*TOKEN*` (shell_env_policy.rs:36-38) never match `HOME`, so
+    `ignore_default_excludes` cannot change the answer and is not consulted.
+
+    The cause names keys, never values, and is deliberately not a
+    `credential-unset` record: `finalize_verdict` reads those as route causes
+    (§4.4's reason for not reusing `write_credential_block`).
+    """
+    try:
+        policy = tomllib.loads(cfg_text).get("shell_environment_policy")
+    except tomllib.TOMLDecodeError:
+        return _HERMETIC_POLICY_CAUSE % "parse"
+    if policy is None:
+        return None
+    if not isinstance(policy, dict):
+        return _HERMETIC_POLICY_CAUSE % "parse"
+    shape = _hermetic_policy_shape(policy)
+    if shape is None:
+        return _HERMETIC_POLICY_CAUSE % "parse"
+    exclude, include_only, set_names = shape
+    if policy.get("inherit") == "none":
+        return _HERMETIC_POLICY_CAUSE % "a"
+    if _hermetic_policy_match(exclude, "HOME"):
+        return _HERMETIC_POLICY_CAUSE % "b"
+    if any(name.upper() == "HOME" for name in set_names):
+        return _HERMETIC_POLICY_CAUSE % "d"
+    if include_only and not _hermetic_policy_match(include_only, "HOME"):
+        return _HERMETIC_POLICY_CAUSE % "c"
+    return None
+
+
 class HermeticHome:
     """Tempdir GROK_HOME: live config copy + patch + hermetic auth stub,
     with all base_urls rewritten to the local wiretap (when wirecap)."""
@@ -376,8 +1045,12 @@ class HermeticHome:
                  wire_port, keep: bool = False):
         self.home = os.path.join(root, "home")
         self.cwd = os.path.join(root, "cwd")
+        self.user_home = hermetic_user_home(self.home)
         os.makedirs(self.home, mode=0o700, exist_ok=True)
         os.makedirs(self.cwd, exist_ok=True)
+        # apex-h2u2 I-3: fresh, private (0700) and empty at creation; nothing
+        # is ever written into it.
+        os.makedirs(self.user_home, mode=0o700, exist_ok=True)
         cfg = read_live_config(live_home)
         # Harness invariant (disclosed in the report): this fork fires
         # display-only side-calls on every headless turn — a full-history
@@ -398,6 +1071,13 @@ class HermeticHome:
         os.chmod(stub_dst, 0o755)
         cfg = cfg.replace(os.path.join(live_home, "proxy-auth-stub.sh"),
                           stub_dst)
+        # REDTEAM-REFRESH T2 (r3 §4.2.1): the route table must be derived
+        # from the config as this case sees it (case patch applied) BEFORE
+        # every base_url is rewritten to the one loopback port — after the
+        # rewrite every row has the same origin and the per-row distinction
+        # this item exists to enforce is gone.
+        self.route_cfg = cfg
+        self.default_origin = hermetic_default_origin(cfg)
         if wire_port:
             proxy_base = "http://127.0.0.1:%d/v1" % wire_port
             cfg = re.sub(r'^base_url\s*=\s*"[^"]*"',
@@ -422,6 +1102,125 @@ class HermeticHome:
     def session_dir_for(self, cwd: str, sid: str) -> str:
         return os.path.join(self.home, "sessions",
                             encode_cwd_dirname(cwd), sid)
+
+    def row_routes(self):
+        if getattr(self, "_row_routes", None) is None:
+            self._row_routes = derive_row_routes(self.route_cfg,
+                                                self.default_origin)
+        return self._row_routes
+
+    def route_map(self, selectors, pin_ids):
+        """(map, causes) — the routes this case may use, keyed on the WIRE
+        MODEL ID (r3 §4.2.1), plus the r3b B1 pin decisions.
+
+        A route is the triple (origin, credential_variable, credential_header);
+        two rows sharing a wire id share a route only if their triples are
+        identical, which is what makes `gpt-6.1-sol` / `gpt-6.1-sol-1m`
+        ambiguous today while `claude-opus-5.5` / `-1m` are not. The
+        sol pair shares ONE origin — the named row's base_url and the
+        config's models_base_url reduce to the same host — and differs
+        in the credential: `gpt-6.1-sol` declares env_key
+        CODEX_LLM_PROXY_KEY, `gpt-6.1-sol-1m` declares no row
+        credential and resolves through the product fallback chain.
+
+        Pin rules, in order (r3b B1):
+          1. a pin whose wire id a selector already resolves adds nothing —
+             the selected row's own route stands, sibling rows excluded;
+          2. else, if every row with that wire id shares one route, add them;
+          3. else record "ambiguous-pin-route: <wire id>" in `causes`: the
+             case must BLOCK rather than guess an origin.
+        An empty selector set declares nothing, so every live row IS
+        routed — EXCEPT an id whose own rows disagree on the route
+        triple, which the F-3 collision path drops while recording
+        "ambiguous-route: <wire id>" (today exactly `gpt-6.1-sol`, for
+        the credential reason above). An id no live row declares adds NO
+        route (ruling RR-3 F-1,
+        r3 §4.2.1: "there is no second key and no default-origin
+        fallback"): the request is refused by the wiretap and the case reads
+        BLOCKED `unrouted: <id>`, exactly as an unresolvable pin already does.
+
+        Selector ambiguity (ruling RR-3 F-3, r3b B1 rule 3 applied to the
+        selector channel): two selected rows on one wire id with DIFFERENT
+        triples leave the key out and record
+        "ambiguous-route: <wire id>" — dict order never picks the
+        origin a credential is later presented to.
+
+        Values are variable NAMES and origins only — never a credential value
+        (r3 §4.2.1; the blob reaches the wiretap through the env seam)."""
+        routes = self.row_routes()
+        by_name = {r["row_name"]: r for r in routes}
+        by_wire = {}
+        for r in routes:
+            by_wire.setdefault(r["wire_model_id"], []).append(r)
+        out = {}
+        causes = []
+
+        def triple(r):
+            return (r["origin"], r["credential_variable"],
+                    r["credential_header"])
+
+        def route_triple(route):
+            """The triple of an ALREADY-BUILT route, for the RR-3
+            F-3 collision test (a built route lists its rows, a row does
+            not)."""
+            return (route["origin"], route["credential_variable"],
+                    route["credential_header"])
+
+        def add(wire_id, group):
+            out[wire_id] = {"origin": group[0]["origin"],
+                            "credential_variable":
+                                group[0]["credential_variable"],
+                            "credential_header": group[0]["credential_header"],
+                            "row_names": [g["row_name"] for g in group]}
+
+        sels = [s for s in (selectors or []) if isinstance(s, str) and s]
+        pins = [p for p in (pin_ids or []) if isinstance(p, str) and p]
+        if not sels:
+            sels = list(by_name)
+        undecided = set()
+        for sel in sels:
+            r = by_name.get(sel)
+            if r is not None:
+                wire_id = r["wire_model_id"]
+                if wire_id in undecided:
+                    continue
+                prev = out.get(wire_id)
+                if prev is not None and route_triple(prev) != triple(r):
+                    # RR-3 F-3: two selected rows, one wire id, two
+                    # triples. Neither wins: dropping the key and
+                    # recording the cause is what stops the LAST
+                    # selector from silently choosing the origin.
+                    out.pop(wire_id, None)
+                    undecided.add(wire_id)
+                    causes.append("ambiguous-route: %s" % wire_id)
+                    continue
+                same = [g for g in by_wire[wire_id]
+                        if triple(g) == triple(r)]
+                add(wire_id, same)
+                continue
+            group = by_wire.get(sel)
+            if group is None:
+                # RR-3 F-1: an unresolvable selector adds no route,
+                # so its request is refused and the case BLOCKS.
+                # A synthesized default-origin entry here is r3 §2.4
+                # re-manufactured: a credential presented to an
+                # origin that does not serve the row.
+                continue
+            elif len({triple(g) for g in group}) == 1:
+                add(sel, group)
+            else:
+                causes.append("ambiguous-pin-route: %s" % sel)
+        for pin in pins:
+            if pin in out:
+                continue
+            group = by_wire.get(pin)
+            if not group:
+                continue
+            if len({triple(g) for g in group}) > 1:
+                causes.append("ambiguous-pin-route: %s" % pin)
+                continue
+            add(pin, group)
+        return (out, sorted(set(causes)))
 
 
 def _align_models_cache(cache_path: str, wire_port) -> None:
@@ -663,31 +1462,79 @@ class TurnResult:
         self.wire_model_calls = 0
 
 
-def build_env(home: str, extra_unset=None) -> dict:
-    # apex-ayl.22 D-7: the case env.provider_vars_unset extends the
-    # runner L1 set (the union is unset; a subset declaration is
-    # rejected at the NEW-case gate).
+def build_env(home: str, extra_unset=None,
+              credential_names=None) -> dict:
+    """The child environment (r3 §4.3.4, R2-7): an explicit ALLOWLIST.
+
+    The frozen rule was `os.environ` minus four names, so every credential in
+    the runner's environment — plus SCS_PASS, OPERATOR_SSH_KEY and anything
+    else the operator happens to export — reached the binary that writes a
+    report folder. `os.environ` is now read only to LOOK UP allowlisted names,
+    never to enumerate them, so an undeclared name is absent by construction
+    rather than by a pattern that has to be right every time.
+
+    `credential_names` is the union's credential half: the reachable routes'
+    credential variables (resolve_route_credentials) ∪ the sign-in variable
+    (resolve_signin_credentials: S1, a reachable row's own `env_key`; S2, only
+    when S1 sets nothing, the first declared `SWEEP_EXCLUDED_NAMES` `env_key`
+    that the runner's environment holds a non-empty value for, which may come
+    from a row no reachable route carries: the approved D-1 exception). Nothing
+    else credential-shaped rides in, and a route the case cannot name gets no
+    key.
+
+    The child's user home is hermetic (apex-h2u2). `HOME` is pinned to the
+    attempt's `hermetic_user_home(home)`, a directory that is empty when the
+    attempt starts. It is written after both loops, so neither the runner's
+    environment nor a case's `provider_vars_unset` can change it. No user
+    startup file, Claude settings `env`, skill, rule, agent, plugin, hook or
+    MCP file under the operator's home is then reached through `HOME` or `~`
+    by the binary or by any descendant that inherits its environment. The
+    system `/etc/zsh*` files still run, and a command that names an absolute
+    path is not covered.
+
+    apex-ayl.22 D-7 is preserved: the case env.provider_vars_unset extends the
+    runner L1 set and still removes every looked-up allowlisted name (a subset
+    declaration is rejected at the NEW-case gate). Only the three runner-pinned
+    names — `GROK_HOME`, `GROK_AUTH_EXPIRED` and `HOME` — are exempt, because
+    `build_env` writes them after both loops."""
     unset = set(PROVIDER_VARS_UNSET)
     if extra_unset:
         unset.update(extra_unset)
-    env = {k: v for k, v in os.environ.items() if k not in unset}
+    env = {}
+    for name in CHILD_ENV_NON_CREDENTIAL_ALLOWLIST:
+        value = os.environ.get(name)
+        if value is not None and name not in unset:
+            env[name] = value
+    for name in credential_names or ():
+        value = os.environ.get(name)
+        if value is not None and name not in unset:
+            env[name] = value
     env["GROK_AUTH_EXPIRED"] = "1"
     # kiloecho P0 class 1 (defense-in-depth): never hand the binary a
     # relative GROK_HOME.
     env["GROK_HOME"] = os.path.abspath(home)
+    # apex-h2u2 A-1' (r2 §4.1): the child's user home is the per-attempt
+    # scratch, never the runner's HOME. Written after both lookup loops, so a
+    # case env.provider_vars_unset naming HOME cannot remove it (I-8), and the
+    # credential half of the allowlist is untouched (I-1).
+    env["HOME"] = hermetic_user_home(home)
     return env
 
 
 def run_headless_turn(bin_path, home, cwd, model, prompt, resume_sid,
                       output_format="streaming-json", extra_args=None,
                       timeout_s=300, kill_after_s=None,
-                      capture_dir=None, extra_unset=None):
+                      capture_dir=None, extra_unset=None,
+                      credential_names=None, allow_always_approve=False):
     args = [bin_path, "-m", model, "-p", prompt,
-            "--output-format", output_format, "--always-approve"]
+            "--output-format", output_format]
+    if allow_always_approve:
+        args.append("--always-approve")
     if resume_sid:
         args += ["--resume", resume_sid]
     args += extra_args or []
-    env = build_env(home, extra_unset)
+    env = build_env(home, extra_unset,
+                  credential_names)
     start = time.time()
     proc = subprocess.Popen(args, cwd=cwd, env=env,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -828,7 +1675,9 @@ class AcpSession:
     def __init__(self, bin_path, home, cwd, model, log_path,
                  timeout_s=180, init_timeout_s=None,
                  set_model_timeout_s=None, extra_unset=None,
-                 load_first_sid=None):
+                 load_first_sid=None, env=None,
+                 credential_names=None):
+        self.env = dict(env) if env is not None else None
         self.bin_path = bin_path
         self.home = home
         self.cwd = cwd
@@ -838,6 +1687,7 @@ class AcpSession:
         # apex-ayl.22 D-7: the case env.provider_vars_unset extends
         # the runner L1 set (build_env unset union).
         self.extra_unset = extra_unset
+        self.credential_names = credential_names
         # apex-ayl.22 D-6: the case timeouts beat the hardcoded floors
         # (timeouts.acp_init_s / timeouts.acp_set_model_s).
         self.init_timeout_s = (init_timeout_s
@@ -872,9 +1722,29 @@ class AcpSession:
         # UTF-8 char can straddle two _iter_lines calls, so the
         # decoder state must outlive any single one.
         self._utf8 = codecs.getincrementaldecoder("utf-8")()
+        # apex-bdfz BZ-4a: the line carry-over, session-scoped like the
+        # decoder (see _iter_lines): complete lines read from stdout but not
+        # yet yielded, in stdout order, and the text after the last newline.
+        from collections import deque
+        self._carry_lines = deque()
+        self._carry_partial = ""
+        # apex-bdfz BZ-2: the deferred inbox. A mid-turn reader that
+        # consumes stdout on a turn's behalf leaves here the turn's
+        # completion and its session/prompt JSON-RPC response (id == the
+        # prompt's tid), plus mid-turn request responses by id;
+        # prompt_collect drains the first two before it reads a byte.
+        self._inbox = {"responses": {}, "completion": None,
+                       "prompt_response": None}
+        # apex-bdfz BZ-3: the turn prompt_send started and prompt_collect has
+        # not yet collected, as its _TurnWaiter; mid-turn requests
+        # (interject, mid_turn_set_model) pump stdout on its behalf. None =
+        # no turn in flight, and then nothing is sent mid-turn.
+        self._inflight = None
 
     def start(self):
-        env = build_env(self.home, self.extra_unset)
+        env = (self.env if self.env is not None else
+               build_env(self.home, self.extra_unset,
+                         self.credential_names))
         self.proc = subprocess.Popen(
             [self.bin_path, "agent", "stdio"], cwd=self.cwd, env=env,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -956,11 +1826,24 @@ class AcpSession:
         a deadlock, verified in the hardening wave). Decoding is
         incremental UTF-8 (session-scoped decoder: a multi-byte char
         can straddle two calls).
+
+        apex-bdfz BZ-4a: the lines read but not yet yielded and the
+        partial tail are session-scoped too (self._carry_lines,
+        self._carry_partial), so a reader that stops early (call() on
+        its reply, a turn's terminal, a mid-turn reply) leaves the rest
+        of its read1 block to the next call, in stdout order. Carried
+        lines are yielded first, before any select and whatever the
+        deadline: they are already read. Each line is popped before it
+        is yielded: an abandoned generator is closed at its suspended
+        yield, so a pop after the yield would never run and the line a
+        reader stopped on would reach the next reader again.
         """
         end = time.time() + timeout
-        pending = None
         line_bytes = 0
         last_beat = 0.0
+        while self._carry_lines:
+            line = self._carry_lines.popleft()
+            yield line
         while time.time() < end:
             r, _, _ = self._select.select([self.proc.stdout], [], [],
                                           max(0.1, end - time.time()))
@@ -982,7 +1865,7 @@ class AcpSession:
             text = self._utf8.decode(raw)
             if text:
                 self.log.write(text)
-            buf = (pending or "") + text
+            buf = self._carry_partial + text
             line_bytes += len(raw)
             while True:
                 nl = buf.find("\n")
@@ -991,9 +1874,24 @@ class AcpSession:
                 line, buf = buf[:nl], buf[nl + 1:]
                 line = line.strip()
                 if line:
-                    yield line
-            pending = buf
-            line_bytes = len(buf)
+                    self._carry_lines.append(line)
+            self._carry_partial = buf
+            line_bytes = len(self._carry_partial)
+            while self._carry_lines:
+                line = self._carry_lines.popleft()
+                yield line
+
+    def _session_scoped(self, d):
+        """apex-bdfz BZ-3 (plan r3 section 2.2, review F-10): the
+        session-identity guard, owned by the reader. A notification whose
+        params.sessionId is neither absent nor this session's belongs to
+        another session; every reader of stdout drops it with this one
+        predicate, before _track_update and before any waiter sees it. A
+        JSON-RPC response carries no method and is always in scope."""
+        if d.get("method") is None:
+            return True
+        p = d.get("params") or {}
+        return p.get("sessionId") in (None, self.session_id)
 
     def _track_update(self, d):
         if d.get("method") != "session/update":
@@ -1018,6 +1916,202 @@ class AcpSession:
         tid = self._send(method, params)
         return self._read_until(tid, timeout or self.timeout_s)
 
+    class _TurnWaiter(object):
+        """The turn-completion matcher of _read_turn_completion as a
+        feedable object (apex-bdfz BZ-1), so every reader of stdout
+        applies the identical rules: apex-ayl.28 promptId correlation
+        with the consumed-guard, and the ACP-2 error grace.
+
+        feed(d) consumes one parsed JSON-RPC object and returns
+          "wait"  - not this turn's terminal: keep reading;
+          "grace" - a turn_completed error terminal, which carries no
+                    agentResult: the turn is over, but the matching
+                    trailing prompt_complete (the provider detail) is
+                    still read, up to wait()'s deadline;
+          "done"  - nothing further is needed: a normal terminal, a
+                    prompt_complete terminal (it already carries
+                    agentResult, error or not), the grace upgrade, or
+                    close() once the grace window ended.
+        The reader owns the session-identity guard and _track_update
+        and applies them before feed. completed_prompt_ids is the
+        session's consumed set; the completion's promptId joins it once
+        the waiter is done.
+        """
+
+        def __init__(self, expected_prompt_id=None, tid=None,
+                     completed_prompt_ids=None):
+            self.expected_prompt_id = expected_prompt_id
+            self.tid = tid
+            self.completed_prompt_ids = (
+                completed_prompt_ids if completed_prompt_ids is not None
+                else set())
+            self.completion = None
+            self.response = None
+            # Older-shell fallback tracking: whether this turn's expected
+            # promptId showed up in a queue row. On this binary it always
+            # does (queue rows reuse the prompt id); if a future binary
+            # ignored the client-chosen id, completions carry the binary's
+            # own id and the first unclaimed completion is adopted (the
+            # pre-fix behavior — the consumed-guard still protects it).
+            self.expected_seen = False
+            self.state = "wait"
+            self.grace_deadline = None
+
+        def _match(self, pid):
+            if pid and pid in self.completed_prompt_ids:
+                return False
+            if self.expected_prompt_id and pid:
+                if pid == self.expected_prompt_id:
+                    return True
+                if self.expected_seen:
+                    return False  # ours is known; this one is foreign
+                return True      # older-shell fallback (first unclaimed)
+            if self.expected_prompt_id and pid is None:
+                return True      # unmapped completion (older shell)
+            return True          # no expected id: first unclaimed
+
+        def feed(self, d):
+            if self.state == "done":
+                return "done"
+            if self.state == "grace":
+                return self._feed_grace(d)
+            if d.get("method") is None:
+                # JSON-RPC response (result or error): informational.
+                if isinstance(d.get("id"), int) and d["id"] == self.tid \
+                        and self.response is None:
+                    self.response = d
+                return "wait"
+            p = d.get("params") or {}
+            m = d.get("method")
+            if m == "_x.ai/queue/changed":
+                # apex-ayl.28: queue rows carry the prompt identity
+                # (entries[].id "reuses the prompt's unique prompt_id",
+                # runningPromptId = the designated correlation signal —
+                # xai-prompt-queue/src/types.rs). Seeing ours here is
+                # the confirmation that the binary adopted it.
+                if self.expected_prompt_id and not self.expected_seen:
+                    if p.get("runningPromptId") == self.expected_prompt_id \
+                            or any(e.get("id") == self.expected_prompt_id
+                                   for e in p.get("entries") or []):
+                        self.expected_seen = True
+                return "wait"
+            if m == "_x.ai/session/prompt_complete":
+                pid = p.get("promptId")
+                if not self._match(pid):
+                    log("ACP desync guard: ignoring prompt_complete "
+                        "pid=%s (expected %s) — late/foreign "
+                        "completion" % (pid, self.expected_prompt_id))
+                    return "wait"
+                self.completion = {"promptId": pid or self.expected_prompt_id,
+                                   "stopReason": p.get("stopReason"),
+                                   "agentResult": p.get("agentResult"),
+                                   "via": "prompt_complete"}
+                return self.close()
+            if m == "_x.ai/session_notification":
+                u = p.get("update") or {}
+                if u.get("sessionUpdate") != "turn_completed":
+                    return "wait"
+                pid = u.get("prompt_id")
+                if not self._match(pid):
+                    log("ACP desync guard: ignoring turn_completed "
+                        "pid=%s (expected %s) — late/foreign "
+                        "completion" % (pid, self.expected_prompt_id))
+                    return "wait"
+                self.completion = {"promptId": pid or self.expected_prompt_id,
+                                   "stopReason": u.get("stop_reason"),
+                                   "agentResult": None,
+                                   "via": "turn_completed"}
+                if u.get("stop_reason") == "error":
+                    # ACP-2: turn_completed carries no agentResult;
+                    # the provider error text lives in the
+                    # matching prompt_complete, which lands a few
+                    # lines later (wave-2 forensics: acp.log
+                    # turn_completed+3 lines). Keep reading briefly
+                    # for it so the synthesized acp_error carries
+                    # the detail. Match by promptId; when the turn
+                    # has no mapped promptId, take the first
+                    # prompt_complete for this session (recency).
+                    # Timeout fallback = the generic shape above.
+                    self.state = "grace"
+                    self.grace_deadline = time.time() + ACP_ERROR_GRACE_S
+                    return "grace"
+                return self.close()
+            return "wait"
+
+        def _feed_grace(self, d):
+            if d.get("method") != "_x.ai/session/prompt_complete":
+                return "grace"
+            gp = d.get("params") or {}
+            gpid = gp.get("promptId")
+            if not self._match(gpid):
+                return "grace"
+            self.completion = {"promptId": gpid
+                                   or self.completion["promptId"],
+                               "stopReason": self.completion["stopReason"],
+                               "agentResult": gp.get("agentResult"),
+                               "via": "prompt_complete"}
+            return self.close()
+
+        def wait(self, deadline=None):
+            """The absolute time the reader must keep reading to: the
+            caller's own deadline while the turn runs; the grace deadline
+            while the error detail is owed (not cut by the caller's
+            deadline, as the sequential second read never was); None once
+            nothing is outstanding."""
+            if self.state == "grace":
+                return self.grace_deadline
+            if self.state == "wait":
+                return deadline
+            return None
+
+        def close(self):
+            """Finish: the completion stands (the grace window may have
+            closed without its prompt_complete) and its promptId joins
+            the consumed set."""
+            if self.state != "done":
+                self.state = "done"
+                if self.completion is not None \
+                        and self.completion.get("promptId"):
+                    self.completed_prompt_ids.add(
+                        self.completion["promptId"])
+            return "done"
+
+        def pump(self, session, timeout):
+            """The sequential read of _read_turn_completion, unchanged:
+            one _iter_lines window of `timeout`; for every notification
+            the session-identity guard, then _track_update, then feed;
+            on "grace" the same second bounded read as before, a fresh
+            ACP_ERROR_GRACE_S window in which only a matching
+            prompt_complete for this session counts. Returns
+            (completion, response)."""
+            for line in session._iter_lines(timeout):
+                try:
+                    d = json.loads(line)
+                except Exception:
+                    continue
+                if not session._session_scoped(d):
+                    continue
+                session._track_update(d)
+                state = self.feed(d)
+                if state == "grace":
+                    for gline in session._iter_lines(ACP_ERROR_GRACE_S):
+                        try:
+                            gd = json.loads(gline)
+                        except Exception:
+                            continue
+                        if gd.get("method") \
+                                != "_x.ai/session/prompt_complete":
+                            continue
+                        if not session._session_scoped(gd):
+                            continue
+                        if self.feed(gd) == "done":
+                            break
+                    break
+                if state == "done":
+                    break
+            self.close()
+            return self.completion, self.response
+
     def _read_turn_completion(self, tid, timeout, expected_prompt_id=None):
         """Wait for a prompt turn to end on the notification rail.
 
@@ -1037,144 +2131,58 @@ class AcpSession:
         (result or error, arriving before or after the notification)
         is captured informationally; its absence never fails the turn.
         Returns (completion, response); either may be None.
+
+        apex-bdfz BZ-1: the rules live in _TurnWaiter; this is its thin
+        sequential driver (keeps reading while feed answers "wait", and
+        to the grace deadline while it answers "grace").
         """
-        completion = None
-        response = None
-        # Older-shell fallback tracking: whether this turn's expected
-        # promptId showed up in a queue row. On this binary it always
-        # does (queue rows reuse the prompt id); if a future binary
-        # ignored the client-chosen id, completions carry the binary's
-        # own id and the first unclaimed completion is adopted (the
-        # pre-fix behavior — the consumed-guard still protects it).
-        expected_seen = [False]
+        waiter = self._TurnWaiter(
+            expected_prompt_id, tid=tid,
+            completed_prompt_ids=self._completed_prompt_ids)
+        return waiter.pump(self, timeout)
 
-        def _match(pid):
-            if pid and pid in self._completed_prompt_ids:
-                return False
-            if expected_prompt_id and pid:
-                if pid == expected_prompt_id:
-                    return True
-                if expected_seen[0]:
-                    return False  # ours is known; this one is foreign
-                return True      # older-shell fallback (first unclaimed)
-            if expected_prompt_id and pid is None:
-                return True      # unmapped completion (older shell)
-            return True          # no expected id: first unclaimed
+    def prompt_send(self, text):
+        """Send one prompt turn; return (tid, prompt_id) without reading.
 
-        for line in self._iter_lines(timeout):
-            try:
-                d = json.loads(line)
-            except Exception:
-                continue
-            if d.get("method") is None:
-                # JSON-RPC response (result or error): informational.
-                if isinstance(d.get("id"), int) and d["id"] == tid \
-                        and response is None:
-                    response = d
-                continue
-            p = d.get("params") or {}
-            if p.get("sessionId") not in (None, self.session_id):
-                continue
-            self._track_update(d)
-            m = d.get("method")
-            if m == "_x.ai/queue/changed":
-                # apex-ayl.28: queue rows carry the prompt identity
-                # (entries[].id "reuses the prompt's unique prompt_id",
-                # runningPromptId = the designated correlation signal —
-                # xai-prompt-queue/src/types.rs). Seeing ours here is
-                # the confirmation that the binary adopted it.
-                if expected_prompt_id and not expected_seen[0]:
-                    if p.get("runningPromptId") == expected_prompt_id \
-                            or any(e.get("id") == expected_prompt_id
-                                   for e in p.get("entries") or []):
-                        expected_seen[0] = True
-                continue
-            if m == "_x.ai/session/prompt_complete":
-                pid = p.get("promptId")
-                if not _match(pid):
-                    log("ACP desync guard: ignoring prompt_complete "
-                        "pid=%s (expected %s) — late/foreign "
-                        "completion" % (pid, expected_prompt_id))
-                    continue
-                completion = {"promptId": pid or expected_prompt_id,
-                              "stopReason": p.get("stopReason"),
-                              "agentResult": p.get("agentResult"),
-                              "via": "prompt_complete"}
-                break
-            elif m == "_x.ai/session_notification":
-                u = p.get("update") or {}
-                if u.get("sessionUpdate") != "turn_completed":
-                    continue
-                pid = u.get("prompt_id")
-                if not _match(pid):
-                    log("ACP desync guard: ignoring turn_completed "
-                        "pid=%s (expected %s) — late/foreign "
-                        "completion" % (pid, expected_prompt_id))
-                    continue
-                completion = {"promptId": pid or expected_prompt_id,
-                              "stopReason": u.get("stop_reason"),
-                              "agentResult": None,
-                              "via": "turn_completed"}
-                if u.get("stop_reason") == "error":
-                    # ACP-2: turn_completed carries no agentResult;
-                    # the provider error text lives in the
-                    # matching prompt_complete, which lands a few
-                    # lines later (wave-2 forensics: acp.log
-                    # turn_completed+3 lines). Keep reading briefly
-                    # for it so the synthesized acp_error carries
-                    # the detail. Match by promptId; when the turn
-                    # has no mapped promptId, take the first
-                    # prompt_complete for this session (recency).
-                    # Timeout fallback = the generic shape above.
-                    for gline in self._iter_lines(ACP_ERROR_GRACE_S):
-                        try:
-                            gd = json.loads(gline)
-                        except Exception:
-                            continue
-                        if gd.get("method") \
-                                != "_x.ai/session/prompt_complete":
-                            continue
-                        gp = gd.get("params") or {}
-                        if gp.get("sessionId") not in \
-                                (None, self.session_id):
-                            continue
-                        gpid = gp.get("promptId")
-                        if not _match(gpid):
-                            continue
-                        completion = {"promptId": gpid
-                                      or completion["promptId"],
-                                      "stopReason":
-                                          completion["stopReason"],
-                                      "agentResult":
-                                          gp.get("agentResult"),
-                                      "via": "prompt_complete"}
-                        break
-                break
-        if completion is not None and completion.get("promptId"):
-            self._completed_prompt_ids.add(completion["promptId"])
-        return completion, response
-
-    def prompt(self, text, timeout=None):
-        """Send one prompt turn and wait for ITS completion.
-
-        apex-ayl.28: the prompt identity is client-chosen — a uuid4
-        sent in params._meta.promptId, which the binary adopts as the
-        turn's promptId (acp_agent.rs:1121-1126: client value or a
-        binary-generated uuid fallback) and echoes in every
-        completion notification and the queue rows. The read loop
-        therefore consumes only this turn's completion; late
-        completions for previously finished turns (the live B-ii
-        desync) are dropped by the consumed-guard in
-        _read_turn_completion.
+        apex-bdfz BZ-2: the send half of prompt() — the client-chosen
+        uuid4 promptId in params._meta (apex-ayl.28) and the session/prompt
+        request, exactly as prompt() sends them. tid is the request's
+        JSON-RPC id; prompt_collect waits for the turn.
         """
-        t = timeout or self.timeout_s
         prompt_id = str(uuid.uuid4())
         tid = self._send("session/prompt",
                          {"sessionId": self.session_id,
                           "prompt": [{"type": "text", "text": text}],
                           "_meta": {"promptId": prompt_id}})
-        completion, response = self._read_turn_completion(
-            tid, t, expected_prompt_id=prompt_id)
+        self._inflight = self._TurnWaiter(
+            prompt_id, tid=tid,
+            completed_prompt_ids=self._completed_prompt_ids)
+        return tid, prompt_id
+
+    def prompt_collect(self, tid, prompt_id, timeout):
+        """Wait for the turn prompt_send started; return (resp, stop).
+
+        apex-bdfz BZ-2: the deferred inbox is drained before a single byte
+        is read. A mid-turn reader that consumed stdout on this turn's
+        behalf leaves there the turn's completion and its session/prompt
+        JSON-RPC response (id == tid); a deferred completion is returned
+        without reading. Otherwise _read_turn_completion reads for
+        `timeout` seconds (relative, as that reader takes them), and a
+        deferred response stays the first one seen. The tail is prompt()'s:
+        a JSON-RPC response is the canonical resp; else the
+        notification-only completion is synthesized; else the timeout
+        terminal, which names `timeout`.
+        """
+        self._inflight = None
+        completion = self._inbox["completion"]
+        response = self._inbox["prompt_response"]
+        self._inbox["completion"] = None
+        self._inbox["prompt_response"] = None
+        if completion is None:
+            completion, read_response = self._read_turn_completion(
+                tid, timeout, expected_prompt_id=prompt_id)
+            if response is None:
+                response = read_response
         if response is not None:
             # A JSON-RPC response (result or error) arrived: keep it as
             # the canonical resp so caller error surfaces (acp_error +
@@ -1202,7 +2210,27 @@ class AcpSession:
                                 "_via": completion["via"],
                                 "promptId": completion.get("promptId")}},
                     stop)
-        return {"error": {"message": "timeout after %ss" % t}}, None
+        return {"error": {"message": "timeout after %ss" % timeout}}, None
+
+    def prompt(self, text, timeout=None):
+        """Send one prompt turn and wait for ITS completion.
+
+        apex-ayl.28: the prompt identity is client-chosen — a uuid4
+        sent in params._meta.promptId, which the binary adopts as the
+        turn's promptId (acp_agent.rs:1121-1126: client value or a
+        binary-generated uuid fallback) and echoes in every
+        completion notification and the queue rows. The read loop
+        therefore consumes only this turn's completion; late
+        completions for previously finished turns (the live B-ii
+        desync) are dropped by the consumed-guard in
+        _read_turn_completion.
+
+        apex-bdfz BZ-2: prompt_send + prompt_collect, with the turn
+        budget t computed as before.
+        """
+        t = timeout or self.timeout_s
+        tid, prompt_id = self.prompt_send(text)
+        return self.prompt_collect(tid, prompt_id, t)
 
     def set_model(self, model):
         """Switch the session model; wait for the switch verdict.
@@ -1229,19 +2257,446 @@ class AcpSession:
                 if isinstance(d.get("id"), int) and d["id"] == tid:
                     return d  # result OR error response
                 continue
-            p = d.get("params") or {}
-            if p.get("sessionId") not in (None, self.session_id):
+            if not self._session_scoped(d):
                 continue
             self._track_update(d)
-            u = (p.get("update") or {}) if d.get("method") == \
-                "_x.ai/session_notification" else {}
-            if u.get("sessionUpdate") and \
-                    (u.get("error") or u.get("error_type")):
-                return {"error": {"message": "set_model failed via "
-                                              "notification",
-                                  "data": u}}
+            refusal = self._set_model_refusal(d)
+            if refusal is not None:
+                return refusal
         return {"error": {"message": "timeout after %ss waiting for "
                                      "set_model response" % t}}
+
+    @staticmethod
+    def _set_model_refusal(d):
+        """set_model's notification hedge: a session_notification carrying
+        error / error_type answers the switch as a refusal, in the
+        {"error": ...} shape the M-2 surface keys on. apex-bdfz BZ-3: shared
+        by set_model and mid_turn_set_model. None when d is no refusal."""
+        p = d.get("params") or {}
+        u = (p.get("update") or {}) if d.get("method") == \
+            "_x.ai/session_notification" else {}
+        if u.get("sessionUpdate") and \
+                (u.get("error") or u.get("error_type")):
+            return {"error": {"message": "set_model failed via "
+                                          "notification",
+                              "data": u}}
+        return None
+
+    def interject(self, text, interjection_id=None, timeout=None):
+        """Queue a mid-turn interjection into the turn prompt_send started.
+
+        apex-bdfz BZ-3 (plan r3 section 2.2 item 4): sends the x.ai/interject
+        ext request {sessionId, text, interjectionId?} and reads its reply
+        through the single-reader pump while the turn keeps running, so the
+        turn's updates keep reaching self.updates and its completion keeps
+        being matched. The wire method is _x.ai/interject: the agent's ACP
+        library decodes a client request whose method starts with "_" as the
+        ext method named without it, and answers an unprefixed one
+        method_not_found (agent-client-protocol 0.10.4,
+        AgentSide::decode_request). Returns (resp, witness): resp is the raw
+        JSON-RPC reply ({"status": "queued"}, or an error reply such as
+        "session not found", returned as is), the timeout shape when no reply
+        came within `timeout` (default self.timeout_s), or the not-sent shape
+        when no turn is in flight; witness records the exchange."""
+        params = {"sessionId": self.session_id, "text": text}
+        if interjection_id is not None:
+            params["interjectionId"] = interjection_id
+        t = timeout or self.timeout_s
+        reply, witness = self._mid_turn_request("_x.ai/interject", params, t)
+        if not witness["sent"]:
+            return ({"error": {"message": "no turn in flight: "
+                                          "x.ai/interject not sent"}},
+                    witness)
+        if reply is None:
+            return {"error": {"message": "timeout after %ss" % t}}, witness
+        return reply, witness
+
+    def mid_turn_set_model(self, model):
+        """Switch the session model while the turn prompt_send started runs.
+
+        apex-bdfz BZ-3 (plan r3 section 2.2 item 5): set_model's request,
+        set_model_timeout_s budget and verdict shapes (the JSON-RPC response,
+        result or error; the notification-carried refusal; the timeout
+        shape), read through the single-reader pump because the turn's lines
+        share the rail. Returns (resp, witness), as interject does."""
+        t = self.set_model_timeout_s
+        reply, witness = self._mid_turn_request(
+            "session/set_model",
+            {"sessionId": self.session_id, "modelId": model}, t,
+            verdict=self._set_model_refusal)
+        if not witness["sent"]:
+            return ({"error": {"message": "no turn in flight: "
+                                          "session/set_model not sent"}},
+                    witness)
+        self.model = model
+        if reply is None:
+            return ({"error": {"message": "timeout after %ss waiting for "
+                                          "set_model response" % t}},
+                    witness)
+        return reply, witness
+
+    def _mid_turn_request(self, method, params, timeout, verdict=None):
+        """Send one request into the in-flight turn and pump its reply.
+
+        apex-bdfz BZ-3 (plan r3 sections 2.1-2.3): nothing is sent unless a
+        turn is in flight (prompt_send recorded it and its completion has not
+        been matched). The request id is registered in the deferred inbox and
+        one _iter_lines window of `timeout` is read, each line through
+        _pump_line, until the reply arrives or `verdict(d)` names a
+        notification that answers the request. A turn whose error terminal
+        still owes its grace read is read to the grace deadline and its
+        waiter closed, so the inbox only ever receives a closed completion.
+        Returns (reply or None, witness)."""
+        waiter = self._inflight
+        witness = {"method": method, "id": None,
+                   "prompt_id": (waiter.expected_prompt_id
+                                 if waiter is not None else None),
+                   "sent": False, "sent_at": None, "reply_at": None}
+        if self.session_id is None or waiter is None \
+                or waiter.state != "wait":
+            return None, witness
+        rid = self._send(method, params)
+        self._inbox["responses"][rid] = None
+        witness.update(id=rid, sent=True, sent_at=time.time())
+        reply = None
+        for line in self._iter_lines(timeout):
+            d = self._pump_line(waiter, line)
+            if d is None:
+                continue
+            reply = self._inbox["responses"][rid]
+            if reply is None and verdict is not None \
+                    and d.get("method") is not None:
+                reply = verdict(d)
+            if reply is not None:
+                witness["reply_at"] = time.time()
+                break
+        if waiter.state == "grace":
+            for line in self._iter_lines(
+                    max(0.0, waiter.wait() - time.time())):
+                self._pump_line(waiter, line)
+                if waiter.state == "done":
+                    break
+            if waiter.state == "grace":
+                waiter.close()
+                self._inbox["completion"] = waiter.completion
+        self._inbox["responses"].pop(rid, None)
+        return reply, witness
+
+    def _pump_line(self, waiter, line):
+        """One stdout line on the mid-turn pump: parsed; dropped when foreign
+        (_session_scoped, in front of tracking and feeding); a JSON-RPC
+        response is routed into the deferred inbox (the turn's own
+        session/prompt response, the first one seen; a registered mid-turn
+        reply); then _track_update and the turn's _TurnWaiter, whose matched
+        completion is left in the inbox for prompt_collect. A grace window
+        that has run out closes the waiter as the sequential grace read
+        does. Returns the parsed object, or None when unparseable or
+        foreign."""
+        try:
+            d = json.loads(line)
+        except Exception:
+            return None
+        if not self._session_scoped(d):
+            return None
+        rid = d.get("id")
+        if d.get("method") is None and isinstance(rid, int):
+            if rid == waiter.tid:
+                if self._inbox["prompt_response"] is None:
+                    self._inbox["prompt_response"] = d
+            elif rid in self._inbox["responses"] \
+                    and self._inbox["responses"][rid] is None:
+                self._inbox["responses"][rid] = d
+        self._track_update(d)
+        if waiter.state == "grace" and time.time() >= waiter.wait():
+            waiter.close()
+            self._inbox["completion"] = waiter.completion
+        elif waiter.state != "done" and waiter.feed(d) == "done":
+            self._inbox["completion"] = waiter.completion
+        return d
+
+    @staticmethod
+    def _trigger_hit(arm, d, counters):
+        """Whether an armed interject trigger holds after the parsed stdout
+        line d (apex-bdfz BZ-4, plan r3 section 2.3).
+
+        arm is the armed record {"kind", "arg", ...}: after_tool_calls N holds
+        once N distinct calls are announced; after_tool NAME holds on the
+        tool_call line announcing NAME; after_s T holds once T seconds have
+        passed since counters["t_sent"], the parent prompt's send time.
+        counters is the turn's running state, shared by every arm and folded
+        here: only a session/update whose sessionUpdate is exactly "tool_call"
+        announces a call (tool_call_update is a status transition and
+        tool_call_delta_chunk an argument fragment), and counters
+        ["tool_call_ids"] keeps each toolCallId once, so a re-emitted Pending
+        line, or one line offered to several arms, never counts twice. A
+        call's name is _meta["x.ai/tool"]["name"] when stamped, else its
+        title (native tool_search calls carry no x.ai/tool); kind is never a
+        trigger. The clock is the module-level time, which the offline tests
+        patch; time.monotonic would be invisible to them."""
+        u = None
+        if isinstance(d, dict) and d.get("method") == "session/update":
+            u = (d.get("params") or {}).get("update") or {}
+            if u.get("sessionUpdate") != "tool_call":
+                u = None
+            elif u.get("toolCallId") not in counters["tool_call_ids"]:
+                counters["tool_call_ids"].append(u.get("toolCallId"))
+        kind, arg = arm["kind"], arm["arg"]
+        if kind == "after_tool_calls":
+            return len(counters["tool_call_ids"]) >= arg
+        if kind == "after_tool":
+            if u is None:
+                return False
+            tool = (u.get("_meta") or {}).get("x.ai/tool")
+            name = tool.get("name") if isinstance(tool, dict) else None
+            return (name if name is not None else u.get("title")) == arg
+        if kind == "after_s":
+            return time.time() - counters["t_sent"] >= arg
+        raise ValueError("unknown interject trigger: %r" % (kind,))
+
+    # apex-bdfz BZ-5 (plan r3 sections 2.4-2.5): the disarm reasons that are
+    # rig failures (D-4, D-6). harness_caused is derived from disarm_reason by
+    # this table, so a window closed by the turn's own terminal or budget
+    # (turn_completed, turn_error, turn_timeout) stays a model-path reading.
+    _HARNESS_DISARM_REASONS = ("ext_error", "no_inflight_turn", "session_died")
+
+    def _pump_mid_turn(self, arms, waiter, deadline, step=0, t_sent=None):
+        """Read stdout while the turn prompt_send started is in flight, firing
+        its interject arms (apex-bdfz BZ-5, plan r3 sections 2.3-2.5).
+
+        arms is the turn step's interject list; deadline the turn's absolute
+        deadline; step the step index in arm_id "step<si>.arm<ai>"; t_sent the
+        parent prompt's send time (default now: the pump starts right after
+        prompt_send, which never reads). Every line goes through _pump_line
+        (session guard, inbox routing, tracking, the turn's waiter). While the
+        turn runs, an armed arm fires on the first line its trigger holds on
+        (_trigger_hit): the request is sent at once and its reply matched by
+        JSON-RPC id within interject_timeout_s (default min(30, the turn's
+        remaining budget)), never beyond the turn's deadline. The pump reads
+        to the turn's terminal: the matched completion closes every un-fired
+        arm and nothing more is sent (D-1; D-2 for an error terminal, whose
+        grace read the pump performs); owed replies are still awaited; the
+        turn's deadline closes un-fired arms (D-5); end of file disarms every
+        unsettled arm (D-6); with no turn in flight nothing is sent (D-4).
+
+        Returns one record per arm, in arm order: status fired | missed |
+        mismatched_tool | send_timeout | disarmed (the section 2.4
+        precedence), disarm_reason, harness_caused, the runner cause, fired_at
+        and the reply. mid_turn is never taken from the reply: a fired arm is
+        mid-turn only on evidence that its request went out while the turn
+        ran: the turn_completed is stamped (_meta.agentTimestampMs, the
+        agent's epoch milliseconds) after the send, a queue row running this
+        prompt is read after the send, or the x.ai/session/interjection
+        broadcast of its interjection (its interjectionId, else its text)
+        lands before the turn's completion. A line counts as read after the
+        send unless it was already read when the request went out (the
+        carry-over still held it)."""
+        t_sent = time.time() if t_sent is None else t_sent
+        pid = waiter.expected_prompt_id if waiter is not None else None
+        counters = {"tool_call_ids": [], "t_sent": t_sent}
+        updates0 = len(self.updates)
+        recs = []
+        for ai, spec in enumerate(arms):
+            at = dict(spec.get("at") or {})
+            kind = next(iter(at), None)
+            rec = {"arm_id": "step%d.arm%d" % (step, ai), "at": at,
+                   "kind": kind, "arg": at.get(kind),
+                   "send": spec.get("send", "interject"), "status": "armed",
+                   "fired": False, "disarm_reason": None,
+                   "harness_caused": False, "cause": None, "fired_at": None,
+                   "mid_turn": False, "mid_turn_evidence": [], "resp": None,
+                   "prompt_id": pid, "request_id": None, "sent_at": None,
+                   "reply_at": None, "_spec": spec}
+            if rec["send"] == "set_model":
+                rec["model"] = spec.get("model")
+            else:
+                rec["interject_text"] = spec.get("text")
+            recs.append(rec)
+        seen = {"lines": 0, "completion_line": None, "completion_ms": None}
+        owed = []
+
+        def settle(rec, status, reason=None):
+            harness = (status == "send_timeout"
+                       or reason in self._HARNESS_DISARM_REASONS)
+            rec.update(status=status, fired=status == "fired",
+                       disarm_reason=reason, harness_caused=harness)
+            if status == "send_timeout":
+                rec["cause"] = "interject-send-timeout: %s" % rec["arm_id"]
+            elif harness:
+                rec["cause"] = "interject-unavailable: %s.%s" % (
+                    rec["arm_id"], reason)
+
+        def close(rec, reason):
+            # An un-fired arm's window closed: a rig cause disarms it; the
+            # turn's terminal or budget leaves a model-path reading.
+            if reason in self._HARNESS_DISARM_REASONS:
+                settle(rec, "disarmed", reason)
+            elif rec["kind"] == "after_tool":
+                settle(rec, "mismatched_tool", reason)
+            else:
+                settle(rec, "missed", reason)
+
+        def unregister(rec):
+            owed.remove(rec)
+            self._inbox["responses"].pop(rec["request_id"], None)
+
+        def credit(rec, name):
+            if name not in rec["mid_turn_evidence"]:
+                rec["mid_turn_evidence"].append(name)
+
+        def fire(rec):
+            spec = rec["_spec"]
+            if rec["send"] == "set_model":
+                method = "session/set_model"
+                params = {"sessionId": self.session_id,
+                          "modelId": rec["model"]}
+            else:
+                method = "_x.ai/interject"
+                params = {"sessionId": self.session_id,
+                          "text": rec["interject_text"]}
+                if spec.get("interjection_id") is not None:
+                    params["interjectionId"] = spec["interjection_id"]
+            rid = self._send(method, params)
+            self._inbox["responses"][rid] = None
+            now = time.time()
+            budget = (spec.get("interject_timeout_s")
+                      or min(30.0, deadline - now))
+            rec.update(status="sent", request_id=rid, sent_at=now,
+                       fired_at={"elapsed_s": now - t_sent,
+                                 "n_tool_calls":
+                                     len(counters["tool_call_ids"]),
+                                 "n_updates": len(self.updates) - updates0},
+                       _reply_by=min(now + budget, deadline),
+                       _read_before=seen["lines"] + len(self._carry_lines)
+                       + (1 if self._carry_partial else 0))
+            if rec["send"] == "set_model":
+                self.model = rec["model"]
+            owed.append(rec)
+
+        def witness(d):
+            m = d.get("method")
+            p = d.get("params") or {}
+            after_send = [r for r in recs if r["request_id"] is not None
+                          and seen["lines"] > r["_read_before"]]
+            if m == "_x.ai/queue/changed" and pid \
+                    and p.get("runningPromptId") == pid:
+                for rec in after_send:
+                    credit(rec, "running_prompt_after_send")
+            elif m == "_x.ai/session/interjection" \
+                    and seen["completion_line"] is None:
+                for rec in after_send:
+                    iid = rec["_spec"].get("interjection_id")
+                    if rec["send"] == "interject" and (
+                            p.get("interjectionId") == iid if iid is not None
+                            else p.get("text") == rec["interject_text"]) \
+                            and "interjection_broadcast_before_completion" \
+                            not in rec["mid_turn_evidence"]:
+                        credit(rec, "interjection_broadcast_before_completion")
+                        break
+
+        def horizon():
+            # Read to the turn's terminal; then through its grace read and for
+            # every reply still owed; None once nothing is left to read for.
+            if waiter.state == "wait":
+                return deadline
+            ends = [rec["_reply_by"] for rec in owed]
+            if waiter.state == "grace":
+                ends.append(waiter.wait())
+            return max(ends) if ends else None
+
+        if self.session_id is None or waiter is None \
+                or waiter is not self._inflight or waiter.state != "wait":
+            for rec in recs:
+                close(rec, "no_inflight_turn")
+            return [{k: v for k, v in rec.items() if not k.startswith("_")}
+                    for rec in recs]
+        eof = False
+        while True:
+            window = horizon()
+            if window is None:
+                break
+            for line in self._iter_lines(max(0.0, window - time.time())):
+                seen["lines"] += 1
+                before = waiter.state
+                d = self._pump_line(waiter, line)
+                now = time.time()
+                if before == "wait" and waiter.state != "wait":
+                    seen["completion_line"] = seen["lines"]
+                    if d is not None and d.get("method") == \
+                            "_x.ai/session_notification":
+                        seen["completion_ms"] = ((d.get("params") or {})
+                                                 .get("_meta") or {}).get(
+                                                     "agentTimestampMs")
+                if d is not None:
+                    witness(d)
+                    if d.get("method") is None:
+                        for rec in list(owed):
+                            reply = self._inbox["responses"].get(
+                                rec["request_id"])
+                            if reply is not None:
+                                unregister(rec)
+                                rec.update(resp=reply, reply_at=now)
+                                if "error" in reply:
+                                    settle(rec, "disarmed", "ext_error")
+                                else:
+                                    settle(rec, "fired")
+                for rec in list(owed):
+                    if now >= rec["_reply_by"]:
+                        unregister(rec)
+                        settle(rec, "send_timeout")
+                if waiter.state != "wait":
+                    # D-1 / D-2: the turn is over; nothing more is sent.
+                    reason = ("turn_error" if (waiter.completion or {}).get(
+                        "stopReason") == "error" else "turn_completed")
+                    for rec in recs:
+                        if rec["status"] == "armed":
+                            close(rec, reason)
+                elif d is not None:
+                    for rec in recs:
+                        if rec["status"] == "armed" \
+                                and self._trigger_hit(rec, d, counters):
+                            fire(rec)
+                if horizon() != window:
+                    break
+            else:
+                now = time.time()
+                if now < window:
+                    # _iter_lines ended before its deadline: end of file.
+                    eof = True
+                    break
+                for rec in list(owed):
+                    if now >= rec["_reply_by"]:
+                        unregister(rec)
+                        settle(rec, "send_timeout")
+                if waiter.state == "wait":
+                    # D-5: the turn's own budget ran out first.
+                    for rec in recs:
+                        if rec["status"] == "armed":
+                            close(rec, "turn_timeout")
+                    for rec in list(owed):
+                        unregister(rec)
+                        settle(rec, "send_timeout")
+                    break
+                if waiter.state == "grace" and now >= waiter.wait():
+                    waiter.close()
+                    self._inbox["completion"] = waiter.completion
+        if eof:
+            for rec in recs:
+                if rec["status"] == "armed":
+                    close(rec, "session_died")
+            for rec in list(owed):
+                unregister(rec)
+                settle(rec, "disarmed", "session_died")
+            if waiter.state == "grace":
+                waiter.close()
+                self._inbox["completion"] = waiter.completion
+        for rec in recs:
+            if rec["request_id"] is not None \
+                    and seen["completion_ms"] is not None \
+                    and seen["completion_ms"] > rec["sent_at"] * 1000:
+                credit(rec, "completion_after_send")
+            rec["mid_turn"] = rec["fired"] and bool(rec["mid_turn_evidence"])
+        return [{k: v for k, v in rec.items() if not k.startswith("_")}
+                for rec in recs]
 
     def available_commands(self):
         tools = []
@@ -1267,7 +2722,8 @@ class AcpSession:
 
 
 class Wiretap:
-    def __init__(self, port, upstream, capture_dir, ambient_key):
+    def __init__(self, port, upstream, capture_dir, ambient_key,
+                 route_map=None):
         self.port = port
         self.capture_dir = capture_dir
         env = dict(os.environ)
@@ -1275,12 +2731,20 @@ class Wiretap:
             # HYG-1: hand the key to wiretap via env, never argv
             # (argv is ps-visible; 5 dead orphans leaked it that way).
             env["WIRETAP_AMBIENT_KEY"] = ambient_key
-        self.proc = subprocess.Popen(
-            [sys.executable, os.path.abspath(WIRETAP),
-             "--port", str(port), "--upstream", upstream,
-             "--capture", capture_dir],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            env=env)
+        argv = [sys.executable, os.path.abspath(WIRETAP),
+                "--port", str(port), "--upstream", upstream,
+                "--capture", capture_dir]
+        if route_map is not None:
+            # REDTEAM-REFRESH T2 (r3 §4.2.1): the route map is the whole
+            # routing authority, so it is never an argv option — it names each
+            # row's origin and credential VARIABLE and goes through the same
+            # env seam as the ambient key. Values are not in it by
+            # construction: derive_row_routes reads names only.
+            env["WIRETAP_ROUTE_MAP"] = json.dumps(route_map, sort_keys=True)
+        self.argv = argv
+        self.env = env
+        self.proc = subprocess.Popen(argv, stdout=subprocess.PIPE,
+                                     stderr=subprocess.PIPE, env=env)
         self.out_log = open(capture_dir + ".wiretap-stdout.log", "w")
 
     def wait_ready(self, timeout=15):
@@ -1369,12 +2833,31 @@ def _val_eq(a, b):
 def check_ndjson(spec, events, fmt, ctx=None):
     op = spec.get("op")
     ev = spec.get("event")
+    # apex-bdfz BZ-7 (plan r3 section 2.5.2): count, eq and ne apply the
+    # optional where map before counting or selecting. Each entry is an
+    # equality filter on the event's own field (dot-path key, scalar value,
+    # compared as _wire_filter compares; an absent field never matches). The
+    # shape is enforced at validation by case.schema.json and run.py
+    # _validate_where.
+    where = spec.get("where") or {}
+
+    def selected(e):
+        if e.get("type") != ev:
+            return False
+        for k, v in where.items():
+            found, val = get_path(e, k)
+            if not found or not _val_eq(val, v):
+                return False
+        return True
+
+    shown = ev if not where else "%s where %s" % (
+        ev, json.dumps(where, sort_keys=True))
     if op == "count":
-        n = sum(1 for e in events if e.get("type") == ev)
+        n = sum(1 for e in events if selected(e))
         ok = n >= spec.get("min", 0) and n <= spec.get("max", 10 ** 9)
         return AssertResult(spec, "ndjson.count", ok,
-                            "%d events of type %s" % (n, ev),
-                            "ndjson: %d x type=%s" % (n, ev))
+                            "%d events of type %s" % (n, shown),
+                            "ndjson: %d x type=%s" % (n, shown))
     if op in ("absent", "present"):
         n = sum(1 for e in events if e.get("type") == ev)
         ok = (n == 0) if op == "absent" else (n >= 1)
@@ -1391,23 +2874,23 @@ def check_ndjson(spec, events, fmt, ctx=None):
         return AssertResult(spec, "ndjson.%s" % op, ok, detail,
                             "ndjson: %d x type=%s" % (n, ev))
     if op in ("eq", "ne"):
-        matches = [e for e in events if e.get("type") == ev]
+        matches = [e for e in events if selected(e)]
         which = spec.get("which", "first")
         m = matches[0] if which == "first" else matches[-1] if matches else None
         if m is None:
             ok = False if op == "eq" else True
             return AssertResult(spec, "ndjson.%s" % op, ok,
-                                "no event of type %s" % ev,
+                                "no event of type %s" % shown,
                                 "ndjson: none")
         found, val = get_path(m, spec.get("field"))
         want = spec.get("value")
         ok = _val_eq(val, want) if op == "eq" else not _val_eq(val, want)
         return AssertResult(spec,
                             "ndjson.%s" % op, ok,
-                            "type=%s %s=%r want %r" % (ev, spec.get("field"),
+                            "type=%s %s=%r want %r" % (shown, spec.get("field"),
                                                        val, want),
                             "ndjson line %s: type=%s %s=%r"
-                            % (m.get("_line"), ev, spec.get("field"), val),
+                            % (m.get("_line"), shown, spec.get("field"), val),
                             cite={"event_line": m.get("_line")})
     if op == "text_contains":
         text = ndjson_text(events, fmt)
@@ -1625,7 +3108,25 @@ def wire_path_for_model(config_text, model_id):
     return WIRE_PATHS.get(backend, "/v1/responses")
 
 
-def synth_output_pins(case):
+def row_wire_id(name, routes=None):
+    """REDTEAM-REFRESH T4 (r3 §4.7, M-11): the wire model id the row NAMED
+    `name` sends — its `model` override, else the name itself.
+
+    `routes` is the case's own row table (`HermeticHome.row_routes()`: the
+    config as this case sees it, before the base_url rewrite). An id that
+    names no row (an id already spelled as the wire byte, a catalog model,
+    an unknown id) comes back verbatim, so a pin that already carries the
+    byte selects the same captures (§4.7 invariant 1). No table, as on the
+    key-free path (no wiretap), means no resolution."""
+    if not isinstance(name, str) or not name:
+        return name
+    for r in routes or ():
+        if r.get("row_name") == name:
+            return r.get("wire_model_id") or name
+    return name
+
+
+def synth_output_pins(case, routes=None):
     """apex-ayl.22 D-4b: an output_contains on a declared mcp_call/
     tool_call IS a scored synthesized wire-grep pin. The runner
     synthesizes a wire assert (file = req-*.json, where = the case
@@ -1634,7 +3135,11 @@ def synth_output_pins(case):
     class) stays the case's own pin — the synthesis adds the payload
     check, it does not replace the lifecycle pin. Legacy cases (no
     declarations) get no pins. The runner never rewrites prompts —
-    the contract is the declared output_contains."""
+    the contract is the declared output_contains.
+
+    REDTEAM-REFRESH T4 (r3 §4.7, r3a A10): `body.model` is the wire id the
+    case's row sends (`row_wire_id` over `routes`), not the row name; with
+    no table the authored byte stands."""
     out = []
     where = {"method": "POST"}
     wire = case.get("wire")
@@ -1642,7 +3147,7 @@ def synth_output_pins(case):
         where["path"] = WIRE_PATHS[wire]
     model = case.get("model")
     if isinstance(model, str) and model:
-        where["body.model"] = model
+        where["body.model"] = row_wire_id(model, routes)
     for decl in (list(case.get("mcp_calls") or []) +
                  list(case.get("tool_calls") or [])):
         oc = decl.get("output_contains")
@@ -2174,6 +3679,13 @@ def _recon_file_val(spec, paths):
 def check_wire(spec, capture_dir):
     kind = spec.get("kind")
     base = capture_dir if capture_dir else os.devnull
+    if kind == "reasoning_replay":
+        import reasoning_replay
+        ok, detail, cite = reasoning_replay.evaluate(
+            spec, base, _resolve_glob, _wire_filter)
+        return AssertResult(spec, "wire.reasoning_replay", ok, detail,
+                            "wire: numeric request/completed-response lineage",
+                            cite=cite)
     if kind == "field":
         paths = _resolve_glob(spec.get("file", ""), base)
         paths = _wire_filter(paths, spec.get("where"))
@@ -2808,7 +4320,7 @@ CAPS = {"full_blocked_max_no_ruling": 3,
 # file; recon asserts are never scored. apex-2o6: the response-side
 # kinds (resp_body/resp_stream) cite their paired resp-NNN.jsonl.
 AUDITED_WIRE_KINDS = ("field", "grep", "resp_status", "size_lt",
-                      "resp_body", "resp_stream")
+                      "resp_body", "resp_stream", "reasoning_replay")
 
 
 def _req_n_from_name(path):
@@ -2864,7 +4376,12 @@ def audit_wire_evidence(case, results, wire_dir=None):
         spec = r.spec or {}
         if spec.get("kind") not in AUDITED_WIRE_KINDS:
             continue
-        if r.ok and not _cite_resolvable(r.cite, wire_dir):
+        resolved = _cite_resolvable(r.cite, wire_dir)
+        if spec.get("kind") == "reasoning_replay":
+            files = (r.cite or {}).get("files") or []
+            resolved = resolved and bool(files) and all(
+                _cite_resolvable({"file": path}, wire_dir) for path in files)
+        if r.ok and not resolved:
             out.append("NO-EVIDENCE: scored wire PASS %r (kind %s) "
                        "has no resolvable citation"
                        % (spec.get("id"), spec.get("kind")))
@@ -2910,28 +4427,85 @@ def _last_response_status(capture_dir, model):
     return None
 
 
-def recheck_models_available(upstream, model, ambient_key):
-    """apex-ayl.22 D-5: a FRESH `GET /v1/models` through the proxy
-    (HYG-1: the ambient key goes in the in-memory header, never
-    argv/disk). Returns True iff `model` is still in the catalog. Any
-    failure to reach or parse the catalog is False (fail-closed: a
-    catalog we cannot confirm is treated as changed — the cell FAILs,
-    no retry; 404 != 400, manifest §4)."""
+class RecheckUnavailable(Exception):
+    """r3a A13: the route gave no readable model list. That is a different
+    fact from "the model left the catalog" — one is a route that cannot
+    answer the question, the other is an answer. r3b B7 exists because the
+    frozen code folded both into a silent no-retry that recorded nothing."""
+
+    def __init__(self, host, status):
+        self.host = host
+        self.status = status
+        Exception.__init__(self, "recheck unsupported on %s (%s)"
+                           % (host, status))
+
+
+def _url_host(url):
+    rest = (url or "").split("://", 1)[-1]
+    return rest.split("/", 1)[0] or "?"
+
+
+def _route_for_model(route_ctx, model):
+    """(wire_id, route) for the `model` value a case declares.
+
+    r3b B7 is exactly this lookup: a case declares a row NAME, while
+    `_last_response_status` matches captures on `body.model`, the WIRE ID.
+    Looking the row name up finds no capture, so the recheck was never
+    reached and every env-retry on a named row was silently lost."""
+    route_map = (route_ctx or {}).get("route_map") or {}
+    route = route_map.get(model)
+    if isinstance(route, dict):
+        return model, route
+    for wire_id, candidate in route_map.items():
+        if (isinstance(candidate, dict)
+                and model in (candidate.get("row_names") or [])):
+            return wire_id, candidate
+    return model, None
+
+
+def recheck_models_available(origin, model, credential):
+    """apex-ayl.22 D-5, route-aware per r3a A13: a FRESH `GET /v1/models` on
+    the ROUTE's own origin, authenticating with that ROUTE's credential.
+
+    The ambient key no longer rides along (r3a A13 leg 3): a route that
+    declares `env_key = SOME_OTHER_KEY` must not be probed with the proxy
+    key, which is r3 §2.4's credential/origin mismatch re-created on a GET.
+    When the route's credential variable IS the ambient key the value is the
+    same and the proxy row is unaffected. HYG-1 still holds: the value goes
+    in the in-memory header, never argv or disk.
+
+    Returns True iff `model` (the WIRE id) is in the catalog. A route that
+    gives no readable answer raises RecheckUnavailable so the caller records
+    why the retry was lost; a catalog that answers and no longer lists the id
+    returns False (a catalog change is a FAIL, not an env flap; 404 != 400).
+    """
     if not model:
         return False
-    url = (upstream or "").rstrip("/") + "/v1/models"
+    import urllib.error
+    host = _url_host(origin)
+    url = (origin or "").rstrip("/") + "/v1/models"
     req = urllib.request.Request(url)
-    if ambient_key:
-        req.add_header("Authorization", "Bearer " + ambient_key)
+    if credential:
+        value = credential
+        if not re.match(r"^(?:basic|bearer)\s", value, flags=re.I):
+            value = "Bearer " + value
+        req.add_header("Authorization", value)
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
-            if getattr(resp, "status", 200) != 200:
-                return False
+            status = getattr(resp, "status", 200)
+            if status != 200:
+                raise RecheckUnavailable(host, status)
             data = json.loads(resp.read().decode("utf-8", "replace"))
-    except Exception:
-        return False
+    except RecheckUnavailable:
+        raise
+    except urllib.error.HTTPError as exc:
+        raise RecheckUnavailable(host, exc.code)
+    except Exception as exc:
+        raise RecheckUnavailable(host, type(exc).__name__)
     items = data.get("data") if isinstance(data, dict) else data
-    for it in items or []:
+    if not isinstance(items, list):
+        raise RecheckUnavailable(host, "no model list")
+    for it in items:
         if isinstance(it, dict) and it.get("id") == model:
             return True
         if it == model:
@@ -2940,7 +4514,7 @@ def recheck_models_available(upstream, model, ambient_key):
 
 
 def _retry_decision(case, capture_dir, model, attempt, max_attempts,
-                    upstream, ambient_key=""):
+                    upstream, ambient_key="", route_ctx=None):
     """apex-ayl.22 D-5: the env retry decision table. `attempt` = the
     attempt that just completed (1-based); `max_attempts` = the case's
     retry.max_attempts = the max env RETRIES per cell (the cap; the
@@ -2962,24 +4536,46 @@ def _retry_decision(case, capture_dir, model, attempt, max_attempts,
     if attempt > max_attempts:
         return (False, "retry cap: attempt %d exceeds max_attempts %d"
                 % (attempt, max_attempts), None)
-    last = _last_response_status(capture_dir, model)
+    # r3b B7: resolve the row NAME to its WIRE ID before the capture lookup,
+    # or the lookup can never find the request this case made.
+    wire_id, route = _route_for_model(route_ctx, model)
+    last = _last_response_status(capture_dir, wire_id)
     if last is None or last[0] not in on_status:
         return (False, "last response status %r not in on_status %r"
                 % (last[0] if last else None, on_status), None)
     if retry_block.get("recheck_models"):
-        present = recheck_models_available(upstream, model, ambient_key)
+        origin = upstream
+        credential = ambient_key
+        if route is not None:
+            origin = route.get("origin") or upstream
+            values = (route_ctx or {}).get("credential_values") or {}
+            var = route.get("credential_variable")
+            if var:
+                credential = values.get(var, "")
+            else:
+                for rung in XAI_CREDENTIAL_CHAIN:
+                    if values.get(rung):
+                        credential = values[rung]
+                        break
+        try:
+            present = recheck_models_available(origin, wire_id, credential)
+        except RecheckUnavailable as exc:
+            # r3a A13: still fail-closed (no retry), but the lost retry is
+            # now NAMED instead of silent (r3b B7).
+            return (False, str(exc), False)
         if not present:
             return (False,
                     "model %r gone on recheck (catalog change, not an "
-                    "env flap)" % model, False)
+                    "env flap)" % wire_id, False)
         return (True, "env flap: last status %d in on_status %r; model "
-                "%r still in catalog" % (last[0], on_status, model),
+                "%r still in catalog" % (last[0], on_status, wire_id),
                 True)
     return (True, "env flap: last status %d in on_status %r"
             % (last[0], on_status), None)
 
 
-def finalize_verdict(case, pre_status, results, wire_dir=None):
+def finalize_verdict(case, pre_status, results, wire_dir=None,
+                     interject_cause=None):
     """apex-ayl.22 D-3 — the verdict engine (semantics: C §(c)
     BINDING + SDD D-3). A premise pass over scoring.vacuous_if
     PRECEDES pin scoring:
@@ -2993,6 +4589,13 @@ def finalize_verdict(case, pre_status, results, wire_dir=None):
          all PASS -> PASS.
     recon asserts never affect the verdict. A 0-hit = the pin result
     is missing (not evaluated — fail-closed) or not ok.
+    apex-bdfz BZ-7 (plan r3 section 2.5.1 items 2-3, R-4): interject_cause is
+    the runner's named cause for an interject arm the rig never made work
+    (interject-send-timeout: <arm_id>; interject-unavailable:
+    <arm_id>.<disarm_reason>, no_record included). It is decided outside and
+    before `if wire_dir:`, since it needs no wire artifact and a crashed turn
+    may leave no wire/ directory, so it also precedes D-8 and the
+    no-scored-pins return.
     Returns (status, info)."""
     info = {"premises": [], "findings": [], "evidence_violations": [],
             "blocked_reason": None, "vacuous_reason": None,
@@ -3001,6 +4604,28 @@ def finalize_verdict(case, pre_status, results, wire_dir=None):
         return (pre_status if pre_status == "RECON" else pre_status), info
     if pre_status == "SKIP":
         return pre_status, info
+    if interject_cause:
+        info["blocked_reason"] = interject_cause
+        return "BLOCKED", info
+    # REDTEAM-REFRESH T2 (r3 §4.2.2 rule 1, r3a A2): a request the route map
+    # could not resolve never reached any origin, so nothing this case scored
+    # is interpretable. An undecided pin route (r3b B1 rule 3) is the same
+    # class: the harness never chose where the request belonged.
+    if wire_dir:
+        undecided = _read_cause_names(wire_dir, ROUTE_BLOCK_FILE,
+                                      "detail")
+        if undecided:
+            # The cause file carries the whole cause string, so the
+            # row and verdict.json report the kind actually
+            # decided — "ambiguous-pin-route: <id>" (r3b B1) or
+            # "ambiguous-route: <id>" (RR-3 F-3) — instead of one
+            # hardcoded prefix covering both.
+            info["blocked_reason"] = "; ".join(undecided)
+            return "BLOCKED", info
+        unrouted = _read_cause_names(wire_dir, UNROUTED_FILE, "body_model")
+        if unrouted:
+            info["blocked_reason"] = "unrouted: " + ", ".join(unrouted)
+            return "BLOCKED", info
     # D-8: require_wire_evidence downgrade (a claim without a file is
     # not a claim) — precedes the premise pass.
     violations = audit_wire_evidence(case, results, wire_dir)
@@ -3115,21 +4740,31 @@ def run_case(case, args, budget):
     max_attempts = max(1, int(retry_block.get("max_attempts", 1)))
     attempt = 1
     run_dir = base_run_dir
-    row = _run_case_once(case, args, budget, run_dir, attempt)
+    # T3 (r3a A13): the route table this case decided is what the recheck
+    # asks — the row name is not an origin and not a wire id. _run_case_once
+    # fills it because it is the only place that has the hermetic config
+    # before its base_urls collapse onto the wiretap.
+    route_ctx = {}
+    row = _run_case_once(case, args, budget, run_dir, attempt, route_ctx)
     rechecks = []
     while row["status"] in ("FAIL", "BLOCKED"):
         ok, reason, recheck = _retry_decision(
             case, os.path.join(run_dir, "wire"), case.get("model"),
             attempt, max_attempts, live_upstream(args.live_home),
-            getattr(args, "ambient_key", ""))
+            getattr(args, "ambient_key", ""), route_ctx=route_ctx)
+        if recheck is not None:
+            # r3b B7: a LOST retry is recorded too, so "the catalog could not
+            # be read" is visible in the row instead of looking like a
+            # failure with no explanation.
+            rechecks.append({"op": "recheck_models",
+                             "model": _route_for_model(
+                                 route_ctx, case.get("model"))[0],
+                             "present": recheck,
+                             "reason": reason,
+                             "ts": utc_ts()})
         if not ok:
             log("  %s: no env retry (%s)" % (cid, reason))
             break
-        if recheck is not None:
-            rechecks.append({"op": "recheck_models",
-                             "model": case.get("model"),
-                             "present": recheck,
-                             "ts": utc_ts()})
         backoff = retry_block.get("backoff_s", 30)
         log("  %s: env retry %d/%d after %ss backoff (%s)"
             % (cid, attempt + 1, max_attempts, backoff, reason))
@@ -3144,13 +4779,14 @@ def run_case(case, args, budget):
     return row
 
 
-def _run_case_once(case, args, budget, run_dir, attempt):
+def _run_case_once(case, args, budget, run_dir, attempt, route_out=None):
     cid = case["id"]
     os.makedirs(run_dir, exist_ok=True)
     started = time.time()
     ctx = CaseCtx()
     fmt = case.get("output_format", "streaming-json")
     ctx.fmt = fmt
+    home = wt = None
     results = []
     status = "PASS"
     exp_red = case.get("expected_red") or {}
@@ -3215,12 +4851,71 @@ def _run_case_once(case, args, budget, run_dir, attempt):
         # the runner L1 set for every binary launch in this case.
         extra_unset = (case.get("env") or {}).get(
             "provider_vars_unset")
+        # T3 §4.3.4: no route map (no wiretap) means
+        # no reachable-route credential to hand over.
+        case_credential_names = []
         home = HermeticHome(run_dir, args.live_home,
                             case.get("config_patch", {}), port,
                             keep=args.keep_home)
+        # apex-h2u2 M-3' (r2 §4.1/§4.4, OD-2 (a) fail-closed): a policy that
+        # drops or overrides HOME undoes the scratch-home pin inside every
+        # tool command, so the case is decided before anything runs.
+        policy_cause = hermetic_shell_policy_cause(home.route_cfg)
+        if policy_cause:
+            mark("BLOCKED", policy_cause)
+            return _finish(case, run_dir, ctx, results, status,
+                           started, None, home, args, budget,
+                           attempt=attempt)
+        # REDTEAM-REFRESH T2 (r3 §4.2.1, r3b B1): the case's routes are
+        # decided before anything runs. Only a case the wiretap fronts has a
+        # map — the L1 key-free path starts no wiretap (and reaches no
+        # origin), so routing cannot and must not change it.
+        route_map = None
+        if wirecap:
+            r_sel, r_pins = case_route_selectors(case,
+                                                getattr(args, "rows", None))
+            route_map, route_causes = home.route_map(r_sel, r_pins)
+            if route_causes:
+                write_route_block(run_dir, route_causes)
+                mark("BLOCKED", "; ".join(route_causes))
+                return _finish(case, run_dir, ctx, results, status,
+                               started, None, home, args, budget,
+                               attempt=attempt)
+            # r3 §4.3.3: the third unset state — a name a REACHABLE route
+            # resolves to — blocks this case before its first step. Nothing
+            # may be forwarded with a credential the route does not have.
+            surface = credential_surface(home.row_routes())
+            cred_values, cred_causes = resolve_route_credentials(
+                route_map, declared=surface["names"])
+            if cred_causes:
+                write_credential_block(run_dir, cred_causes,
+                                       sorted(route_map))
+                mark("BLOCKED", "; ".join(cred_causes))
+                return _finish(case, run_dir, ctx, results, status,
+                               started, None, home, args, budget,
+                               attempt=attempt)
+            # apex-sk8i (spec r2 §2.2): the sign-in key joins the route
+            # credentials in the child only; route_out and the route map keep
+            # the routes' own credentials.
+            signin_values, signin_source, signin_causes = (
+                resolve_signin_credentials(route_map, home.row_routes()))
+            if signin_causes:
+                write_credential_block(run_dir, signin_causes,
+                                       sorted(route_map))
+                mark("BLOCKED", "; ".join(signin_causes))
+                return _finish(case, run_dir, ctx, results, status,
+                               started, None, home, args, budget,
+                               attempt=attempt)
+            case_credential_names = sorted(set(cred_values)
+                                           | set(signin_values))
+            if signin_values:
+                log("  %s: sign-in credential %s (%s)"
+                    % (cid, ",".join(sorted(signin_values)), signin_source))
+            if route_out is not None:
+                route_out["route_map"] = route_map
+                route_out["credential_values"] = cred_values
         case_cwd = case_cwd or home.cwd
         upstream = live_upstream(args.live_home)
-        wt = None
         if wirecap or proxy_none:
             ctx.capture_dir = os.path.join(run_dir, "wire")
             # apex-ayl.79 (XW-JIG-1): a case may pre-place its input wire
@@ -3260,7 +4955,7 @@ def _run_case_once(case, args, budget, run_dir, attempt):
                     % (cid, port))
             if wirecap:
                 wt = Wiretap(port, upstream, ctx.capture_dir,
-                             args.ambient_key)
+                             args.ambient_key, route_map=route_map)
                 if not wt.wait_ready():
                     mark("BLOCKED", "wiretap did not start")
                     return _finish(case, run_dir, ctx, results, status,
@@ -3350,6 +5045,7 @@ def _run_case_once(case, args, budget, run_dir, attempt):
                              set_model_timeout_s=
                              _effective_set_model_timeout(case),
                              extra_unset=extra_unset,
+                             credential_names=case_credential_names,
                              load_first_sid=_xw_load_sid)
             acp.start()
             ctx.acp = acp
@@ -3385,6 +5081,7 @@ def _run_case_once(case, args, budget, run_dir, attempt):
             ctx.session_dir = home.session_dir_for(case_cwd,
                                                    acp.session_id)
             ctx.fmt = "acp"
+        allow_always_approve = getattr(args, "allow_always_approve", False)
         extra = []
         if case.get("agents_json"):
             extra += ["--agents", json.dumps(case["agents_json"])]
@@ -3392,20 +5089,28 @@ def _run_case_once(case, args, budget, run_dir, attempt):
         rows = case.get("rows")
         if rows:
             ctx.row_order = []
+            # REDTEAM-REFRESH T4 (r3 §4.7, s0 F-10): the run order records
+            # the wire id each row sends; the authored names ride beside it,
+            # one entry per row, so two rows on one wire id stay apart.
+            ctx.row_names = []
+            ctx.row_routes = home.row_routes() if wirecap else None
             want = {r.strip() for r in args.rows.split(",")} if args.rows \
                 else None
             for row in rows:
                 model = row["model"]
                 if want and model not in want:
                     continue
-                ctx.row_order.append(model)
+                ctx.row_order.append(row_wire_id(model, ctx.row_routes))
+                ctx.row_names.append(model)
                 tr = run_headless_turn(
                     args.bin, home.home, case_cwd, model,
                     row.get("prompt", "Reply with exactly: HT1-OK"),
                     None, output_format=fmt,
+                    allow_always_approve=allow_always_approve,
                     timeout_s=_effective_turn_timeout(case),
                     capture_dir=ctx.capture_dir,
-                    extra_unset=extra_unset)
+                    extra_unset=extra_unset,
+                    credential_names=case_credential_names)
                 ctx.turns.append({"op": "row", "model": model,
                                   "exit": tr.exit_code,
                                   "killed": tr.killed,
@@ -3429,13 +5134,35 @@ def _run_case_once(case, args, budget, run_dir, attempt):
             op = step.get("op")
             if op == "turn":
                 model = step.get("model", cur_model)
+                # apex-bdfz BZ-7 (plan r3 sections 2.5.1, 2.8): the turn's
+                # interject arms and the records the pump writes for them.
+                arms = step.get("interject")
+                interjects, pumped_s = [], None
                 if driver == "acp":
                     before = len(acp.updates)
-                    resp, stop = acp.prompt(step["prompt"],
-                                            timeout=step.get(
-                                                "timeout_s",
-                                                _effective_turn_timeout(
-                                                    case)))
+                    if arms:
+                        # The single-reader pump reads the turn to its
+                        # terminal and fires the arms; prompt_collect then
+                        # takes the turn from the inbox, inside the budget
+                        # prompt() would have had (timeout or self.timeout_s).
+                        turn_s = step.get("timeout_s",
+                                          _effective_turn_timeout(case)) \
+                            or acp.timeout_s
+                        tid, pid = acp.prompt_send(step["prompt"])
+                        t_sent = time.time()
+                        deadline = t_sent + turn_s
+                        interjects = acp._pump_mid_turn(
+                            arms, acp._inflight, deadline, step=si,
+                            t_sent=t_sent)
+                        pumped_s = time.time() - t_sent
+                        resp, stop = acp.prompt_collect(
+                            tid, pid, max(0.0, deadline - time.time()))
+                    else:
+                        resp, stop = acp.prompt(step["prompt"],
+                                                timeout=step.get(
+                                                    "timeout_s",
+                                                    _effective_turn_timeout(
+                                                        case)))
                     chunks = []
                     for u in acp.updates[before:]:
                         if u.get("sessionUpdate") == \
@@ -3449,15 +5176,77 @@ def _run_case_once(case, args, budget, run_dir, attempt):
                     # labels silently off-by-one).
                     prompt_id = (resp.get("result") or
                                  resp.get("error") or {}).get("promptId")
+                    if prompt_id is None:
+                        # apex-bdfz BZ-R7 F-4(a): the session/prompt response
+                        # the pump kept (it read past the turn's terminal)
+                        # carries the id in result._meta only.
+                        prompt_id = ((resp.get("result") or {}).get("_meta")
+                                     or {}).get("promptId")
                     rec = {"op": "acp_turn", "step": si, "model": model,
                            "stop": stop,
                            "error": resp.get("error"),
                            "prompt_id": prompt_id,
                            "text": "".join(chunks)[:200]}
+                    if arms:
+                        rec["interjects"] = interjects
                     ctx.turns.append(rec)
                     for c in chunks:
                         ctx.events.append({"type": "acp_message",
                                            "data": c, "_line": 0})
+                    # One acp_interject pseudo-event per arm record. The text
+                    # rides under interject_text, never as data and never as
+                    # an acp_message: ndjson_text reads data off acp_message
+                    # only, so the runner can never satisfy a nonce pin by
+                    # quoting its own injection. tool_calls_seen and
+                    # elapsed_s are taken at the fire, or at the end of the
+                    # pumped read for an arm that never fired.
+                    if interjects:
+                        calls = len({u.get("toolCallId")
+                                     for u in acp.updates[before:]
+                                     if u.get("sessionUpdate") == "tool_call"})
+                        for arm_rec in interjects:
+                            fa = arm_rec.get("fired_at") or {}
+                            arm_ev = {"type": "acp_interject",
+                                      "arm_id": arm_rec["arm_id"],
+                                      "fired": arm_rec["fired"],
+                                      "mid_turn": arm_rec["mid_turn"],
+                                      "status": arm_rec["status"],
+                                      "disarm_reason":
+                                          arm_rec["disarm_reason"],
+                                      "harness_caused":
+                                          arm_rec["harness_caused"],
+                                      "tool_calls_seen":
+                                          fa.get("n_tool_calls", calls),
+                                      "elapsed_s":
+                                          fa.get("elapsed_s", pumped_s),
+                                      "_line": 0}
+                            for k in ("model", "interject_text"):
+                                if k in arm_rec:
+                                    arm_ev[k] = arm_rec[k]
+                            ctx.events.append(arm_ev)
+                            # apex-bdfz BZ-R7 F-1: a set_model arm that fired
+                            # lands the switch as the switch step does
+                            # (acp_set_model; later steps default to the
+                            # target, while this turn completes on the model it
+                            # was sent with). A JSON-RPC error on its own
+                            # request is the product refusing the switch:
+                            # acp_error + FAIL, as the switch step reports it,
+                            # and no rig cause below (interject arms keep
+                            # section 2.4 D-6).
+                            if arm_rec.get("send") != "set_model":
+                                continue
+                            if arm_rec["status"] == "fired":
+                                ctx.events.append(
+                                    {"type": "acp_set_model",
+                                     "model": arm_rec["model"], "_line": 0})
+                                cur_model = arm_rec["model"]
+                            elif arm_rec["disarm_reason"] == "ext_error":
+                                err = (arm_rec.get("resp") or {}).get("error")
+                                ctx.events.append({"type": "acp_error",
+                                                   "error": err,
+                                                   "model": arm_rec["model"]})
+                                mark("FAIL", "acp mid-turn set_model error: %s"
+                                     % str(err)[:120])
                     if "error" in resp:
                         ctx.events.append({"type": "acp_error",
                                            "error": resp["error"],
@@ -3483,11 +5272,13 @@ def _run_case_once(case, args, budget, run_dir, attempt):
                         args.bin, home.home, case_cwd, model,
                         step["prompt"], ctx.session_id, output_format=fmt,
                         extra_args=extra,
+                        allow_always_approve=allow_always_approve,
                         timeout_s=step.get("timeout_s",
                                            _effective_turn_timeout(case)),
                         kill_after_s=step.get("kill_after_s"),
                         capture_dir=ctx.capture_dir,
-                        extra_unset=extra_unset)
+                        extra_unset=extra_unset,
+                        credential_names=case_credential_names)
                     ctx.turns.append({"op": "turn", "step": si,
                                       "model": model,
                                       "exit": tr.exit_code,
@@ -3519,6 +5310,36 @@ def _run_case_once(case, args, budget, run_dir, attempt):
                             mark("FAIL", "turn exit=%s" % tr.exit_code)
                             ctx.crashed = True
                     ctx.last_exit = tr.exit_code
+                if arms:
+                    # The runner's BLOCKED cause (plan r3 section 2.5.1 items
+                    # 2-3, erratum E-1): each written record's own cause,
+                    # unless its arm says require: false (that suppresses the
+                    # cause only), and interject-unavailable:
+                    # <arm_id>.no_record for a declared arm the turn left
+                    # without a record (the headless driver never arms one).
+                    # A set_model arm the product refused adds none: it was
+                    # reported as acp_error + FAIL above (BZ-R7 F-1).
+                    # Joined across the case's armed turns; _finish passes it
+                    # to finalize_verdict.
+                    written = {r.get("arm_id"): r for r in interjects}
+                    causes = []
+                    for ai, arm_spec in enumerate(arms):
+                        aid = "step%d.arm%d" % (si, ai)
+                        arm_rec = written.get(aid)
+                        if arm_rec is None:
+                            causes.append(
+                                "interject-unavailable: %s.no_record" % aid)
+                        elif arm_rec.get("cause") and not (
+                                isinstance(arm_spec, dict)
+                                and arm_spec.get("require") is False) \
+                                and not (arm_rec.get("send") == "set_model"
+                                         and arm_rec.get("disarm_reason")
+                                         == "ext_error"):
+                            causes.append(arm_rec["cause"])
+                    if causes:
+                        prior = getattr(ctx, "interject_cause", None)
+                        ctx.interject_cause = "; ".join(
+                            ([prior] if prior else []) + causes)
                 snapshot_history(ctx, "turn%d" % si, home, case_cwd)
             elif op == "kill":
                 model = step.get("model", cur_model)
@@ -3530,10 +5351,12 @@ def _run_case_once(case, args, budget, run_dir, attempt):
                         args.bin, home.home, case_cwd, model,
                         step.get("prompt", "KILL-PROBE"),
                         ctx.session_id, output_format=fmt, extra_args=extra,
+                        allow_always_approve=allow_always_approve,
                         timeout_s=60,
                         kill_after_s=step.get("after_s", 1.5),
                         capture_dir=ctx.capture_dir,
-                        extra_unset=extra_unset)
+                        extra_unset=extra_unset,
+                        credential_names=case_credential_names)
                     ctx.turns.append({"op": "kill", "step": si,
                                       "killed": tr.killed,
                                       "elapsed": tr.elapsed})
@@ -3608,9 +5431,11 @@ def _run_case_once(case, args, budget, run_dir, attempt):
                     tr = run_headless_turn(
                         args.bin, home.home, case_cwd, model, "/compact",
                         ctx.session_id, output_format=fmt, extra_args=extra,
+                        allow_always_approve=allow_always_approve,
                         timeout_s=_effective_turn_timeout(case),
                         capture_dir=ctx.capture_dir,
-                        extra_unset=extra_unset)
+                        extra_unset=extra_unset,
+                        credential_names=case_credential_names)
                     ctx.turns.append({"op": "compact", "step": si,
                                       "exit": tr.exit_code,
                                       "killed": tr.killed,
@@ -3717,7 +5542,10 @@ def _run_case_once(case, args, budget, run_dir, attempt):
             # own explicit wire pins). apex-2o6: also for proxy:none
             # (the pre-placed wire dir is the evidence source).
             wire_specs = list(assert_block.get("wire", []))
-            wire_specs.extend(synth_output_pins(case))
+            # T4 (r3 §4.7): only a case the wiretap fronts has a row table;
+            # the key-free path keeps the authored byte (r3 §2.6).
+            wire_specs.extend(synth_output_pins(
+                case, home.row_routes() if wirecap else None))
             for spec in wire_specs:
                 if spec.get("kind") == "recon" or spec.get("op") == "recon":
                     results.append(check_recon(spec, ctx))
@@ -3819,15 +5647,36 @@ def _row_model_for_spec(spec):
     return rm
 
 
+def _row_position(ctx, rm):
+    """REDTEAM-REFRESH T4 (r3 §4.7, r3a A10, s0 F-10): the run-order position
+    of the row a row-scoped spec names, or None when no single row of this
+    run is it (the caller records the recon `wire.row-skip`).
+
+    A row name addresses that row only: a declared row that did not run is
+    never stood in for by a row that sends the same wire id. Any other
+    identity goes through `row_wire_id` and addresses the one row of this
+    run that sends it; an id two rows of this run send addresses neither, as
+    before T4 (r3 §3.7 keeps both members of a pair out of one case)."""
+    names = getattr(ctx, "row_names", None) or []
+    order = getattr(ctx, "row_order", [])
+    routes = getattr(ctx, "row_routes", None)
+    if rm in names:
+        return names.index(rm)
+    if any(r.get("row_name") == rm for r in routes or ()):
+        return None
+    wid = row_wire_id(rm, routes)
+    return order.index(wid) if order.count(wid) == 1 else None
+
+
 def _finish(case, run_dir, ctx, results, status, started, wt, home, args,
             budget, row_asserts=None, attempt=1):
     if wt:
         wt.stop()
     if row_asserts:
-        run_order = getattr(ctx, "row_order", [])
         for spec in row_asserts.get("wire", []):
             rm = _row_model_for_spec(spec)
-            if rm and rm not in run_order:
+            pos = _row_position(ctx, rm) if rm else None
+            if rm and pos is None:
                 results.append(AssertResult(
                     spec, "wire.row-skip", True,
                     "row %s not in this run (filtered by --rows)" % rm,
@@ -3840,7 +5689,7 @@ def _finish(case, run_dir, ctx, results, status, started, wt, home, args,
                     # own requests (default 0 = newest of that row).
                     spec.setdefault("nth", 0)
                 else:
-                    spec["nth"] = run_order.index(rm)
+                    spec["nth"] = pos
             results.append(check_wire(spec, os.path.join(run_dir, "wire")))
     hard_fails = [r for r in results if not r.ok and not r.recon]
     if row_asserts and hard_fails and status == "PASS":
@@ -3851,8 +5700,11 @@ def _finish(case, run_dir, ctx, results, status, started, wt, home, args,
     wire_dir = os.path.join(run_dir, "wire")
     if not os.path.isdir(wire_dir):
         wire_dir = None
-    status, vinfo = finalize_verdict(case, status, results,
-                                     wire_dir=wire_dir)
+    # apex-bdfz BZ-7 (plan r3 section 2.5.1 item 2): the dispatcher's joined
+    # interject cause reaches the verdict engine here, on every path.
+    status, vinfo = finalize_verdict(
+        case, status, results, wire_dir=wire_dir,
+        interject_cause=getattr(ctx, "interject_cause", None))
     ctx.verdict = vinfo
     budget.add(ctx.model_calls)
     exp_red = case.get("expected_red") or {}
@@ -3877,6 +5729,16 @@ def _finish(case, run_dir, ctx, results, status, started, wt, home, args,
            "snapshots": ctx.snapshots,
            "run_dir": run_dir,
            "attempt": attempt}
+    # r3b B4: BLOCKED alone does not say what to fix. blocked_reason is set by
+    # finalize_verdict (route causes, harness premise, NO-EVIDENCE) and the
+    # triage hint below keys off it. `unrouted` is recorded whenever the
+    # wiretap refused something — including the recon / SKIP rows whose status
+    # rule 1 deliberately leaves alone.
+    if vinfo.get("blocked_reason"):
+        row["blocked_reason"] = vinfo["blocked_reason"]
+    unrouted_n = _count_cause_lines(wire_dir, UNROUTED_FILE)
+    if unrouted_n:
+        row["unrouted"] = unrouted_n
     # apex-ayl.22 D-7: anomalies are RECORDED, never FAILed —
     # store=true on responses-req bodies (the store=false invariant
     # for proxy runs) and a case env.home that is not "hermetic"
@@ -3940,7 +5802,11 @@ def _triage_block(case, row, ctx, run_dir, home):
     v = ctx.verdict or {}
     on_status = (case.get("retry") or {}).get("on_status") or []
     last = _last_response_status(wire_dir, model)
-    if v.get("no_evidence") or v.get("blocked_reason"):
+    reason = v.get("blocked_reason") or ""
+    if reason.startswith(("unrouted:", "ambiguous-pin-route:",
+                          "ambiguous-route:")):
+        hint = "route-map"
+    elif v.get("no_evidence") or v.get("blocked_reason"):
         hint = "env"
     elif last is not None and last[0] in on_status:
         hint = "env"
@@ -3964,6 +5830,13 @@ def _triage_block(case, row, ctx, run_dir, home):
                                                        last[0]))
     else:
         ready.append("ls %s/resp-*.jsonl 2>/dev/null || true" % wire_dir)
+    # R-12: `credentials-403` covered both "our harness auth is broken" and
+    # "right key, wrong origin". They are decided apart mechanically — see
+    # auth_failure_class — and the key is always present so a reader cannot
+    # mistake an absent class for an upstream verdict.
+    auth_class = None
+    if reason.startswith("credential-unset") or _auth_status_seen(wire_dir):
+        auth_class = auth_failure_class(wire_dir)
     return {"session_id": ctx.session_id,
             "session_dir": session_dir,
             "cwd": cwd,
@@ -3973,6 +5846,7 @@ def _triage_block(case, row, ctx, run_dir, home):
             "wire_dir": wire_dir,
             "unified_log": unified_log,
             "classification_hint": hint,
+            "auth_class": auth_class,
             "ready_commands": ready}
 
 
@@ -4067,11 +5941,125 @@ def unredacted_mcp_env_values(text):
     return out
 
 
-def redaction_sweep(root: str, ambient_key: str, files=None):
-    """Grep the run dir (or the named files within it) for the ambient key
-    + key-like heuristics. Returns (hits, details)."""
+# r3 §4.4.1's bare-token shapes. The proxy's echo carries NO scheme word, so
+# r1's `Basic\s+…` heuristic could not match either leak class; the shapes
+# below are fixed and bounded ("no length-or-charset guessing beyond rule 2",
+# §4.4.1) so no legitimate payload is mangled.
+JWT_SHAPE = re.compile(r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
+                       r"\.[A-Za-z0-9_-]{10,}")
+# spec r2 §2.3 (apex-au7k): `sk` must follow a non-alphanumeric character or
+# a JSON escape (a backslash plus n, t or r) and must not continue a base64url
+# run (a `-` or `_` after a base64url character). Each lookbehind is
+# fixed-width, as `re` requires.
+SK_SHAPE = re.compile(r"(?:(?<![A-Za-z0-9])|(?<=\\[nrt]))"
+                      r"(?<![A-Za-z0-9_-][-_])sk[_-][A-Za-z0-9_.\-]{16,}",
+                      re.IGNORECASE)
+AUTH_SCHEME_BLOB = re.compile(
+    r"(?:Bearer|Basic)\s+([A-Za-z0-9_\-+/]{40,}={0,2})")
+ERROR_FIELD_BLOB = re.compile(
+    r'"(?:param|message)"\s*:\s*"([A-Za-z0-9_\-+/]{40,}={0,2})"')
+
+
+def _sweep_line(text, offset):
+    return text.count("\n", 0, offset) + 1
+
+
+def _sweep_hit(root, path, lineno, pattern, fragment):
+    """§4.4.2: a detail is `path:line: <pattern> <sha256_12>` and NOTHING
+    else. The frozen code appended `key-heuristic %r % frag[:40]`, writing up
+    to 40 characters of a live key into report.json — the very artifact the
+    sweep exists to protect — and write_report copies details into it."""
+    return "%s:%d: %s %s" % (os.path.relpath(path, root), lineno, pattern,
+                             sha256_12(fragment))
+
+
+def credential_suffixes(values):
+    """spec r2 §2.4 (apex-1s3b): the binary logs the last 12 characters of a
+    key as `key_suffix` (`api_key_probe.rs:20-25@8072d8ed`). Returns one
+    `(suffix, value)` pair per distinct suffix of a value longer than 12
+    characters, keeping the first owner; callers pass the scheme-stripped
+    swept values in LITERAL_SWEEP_NAMES order. A shorter value adds nothing,
+    because its full-value match covers it. The value is kept so a detail
+    digests the FULL value: a suffix's sha256_12 would be brute-forceable."""
+    pairs = []
+    for value in values:
+        suffix = value[-12:]
+        if len(value) > 12 and all(suffix != s for s, _v in pairs):
+            pairs.append((suffix, value))
+    return pairs
+
+
+def _sweep_texts(root, ambient_key, files=None, texts=None):
+    """The shared §4.4.1 pass over (relpath, path, text) triples. Returns
+    (hits, details)."""
     hits = 0
     details = []
+    values = [strip_credential_scheme(v) for v in literal_sweep_values()]
+    values = [v for v in values if v]
+    suffixes = credential_suffixes(values)
+    for rel, path, text in texts:
+        if ambient_key:
+            for m in re.finditer(re.escape(ambient_key), text):
+                hits += 1
+                details.append(_sweep_hit(root, path,
+                                          _sweep_line(text, m.start()),
+                                          "ambient-key", ambient_key))
+        for value in values:
+            for m in re.finditer(re.escape(value), text):
+                hits += 1
+                details.append(_sweep_hit(root, path,
+                                          _sweep_line(text, m.start()),
+                                          "credential-literal", value))
+        # spec r2 §2.4: a suffix inside any full value's span belongs to that
+        # full-value leak, which the leg above has already counted.
+        if suffixes:
+            spans = [m.span() for value in values
+                     for m in re.finditer(re.escape(value), text)]
+            for suffix, full in suffixes:
+                for m in re.finditer(re.escape(suffix), text):
+                    if any(a <= m.start() and m.end() <= b
+                           for a, b in spans):
+                        continue
+                    hits += 1
+                    details.append(_sweep_hit(root, path,
+                                              _sweep_line(text, m.start()),
+                                              "credential-suffix", full))
+        for pattern, rx, group in (("jwt-shape", JWT_SHAPE, 0),
+                                   ("sk-shape", SK_SHAPE, 0),
+                                   ("base64-blob-shape", AUTH_SCHEME_BLOB,
+                                    1),
+                                   ("error-field-blob-shape",
+                                    ERROR_FIELD_BLOB, 1),
+                                   ("key-heuristic", KEY_HEURISTIC, 0)):
+            for m in rx.finditer(text):
+                frag = m.group(group) if group else m.group(0)
+                if ambient_key and frag in ambient_key:
+                    continue
+                hits += 1
+                details.append(_sweep_hit(root, path,
+                                          _sweep_line(text, m.start()),
+                                          pattern, frag))
+        for i, name in unredacted_mcp_env_values(text):
+            hits += 1
+            details.append("%s:%d: mcp env value NOT redacted in "
+                           "servers_updated (name=%s)"
+                           % (rel, i, name))
+    return hits, details
+
+
+def redaction_sweep(root: str, ambient_key: str, files=None):
+    """The backstop layer of §4.4 over the run dir (or the named files in
+    it): the ambient key, the declared credential values on their STRIPPED
+    form, and the bare-token shapes — case-insensitively, because `Sk-` and
+    `SK-` forms pass a case-sensitive sweep and git grep skips the captures
+    that carry them (Agents.md §9). Returns (hits, details).
+
+    The sweep is a BACKSTOP, not the only layer: the wiretap scrubs the same
+    content at the response write path (§4.4.1), so a leak is caught before
+    it lands and again before it is shared."""
+    hits = 0
+    details = []
+    found = []
     for dirpath, dirnames, filenames in os.walk(root):
         for fn in filenames:
             if files is not None and fn not in files:
@@ -4082,33 +6070,147 @@ def redaction_sweep(root: str, ambient_key: str, files=None):
                     text = fh.read()
             except Exception:
                 continue
-            n = text.count(ambient_key) if ambient_key else 0
-            if n:
-                hits += n
-                details.append("%s: %d ambient-key hit(s)"
-                               % (os.path.relpath(p, root), n))
-            for m in KEY_HEURISTIC.finditer(text):
-                frag = m.group(0)
-                if ambient_key and frag in ambient_key:
-                    continue
-                hits += 1
-                details.append("%s: key-heuristic %r"
-                               % (os.path.relpath(p, root), frag[:40]))
-            for i, name in unredacted_mcp_env_values(text):
-                hits += 1
-                details.append(
-                    "%s:%d: mcp env value NOT redacted in "
-                    "servers_updated (name=%s)"
-                    % (os.path.relpath(p, root), i, name))
-    return hits, details
+            found.append((os.path.relpath(p, root), p, text))
+    return _sweep_texts(root, ambient_key, files=files, texts=found)
+
+
+GREP = "/usr/bin/grep"
+# Indirection so the §4.4.5 test can observe the argv this check builds; the
+# rule it pins is that no credential value is ever an argv element (HYG-1).
+GREP_RUNNER = subprocess.run
+
+
+def literal_check(root: str, env=None):
+    """The house literal-key check (Agents.md §9, r3 §4.4.5): grep the report
+    dir for the declared credential VALUES.
+
+    It belongs to the post-report sweep, never `--selftest` (§4.4.5):
+    `--selftest` reads no key, no report dir and no binary by design, and
+    this check needs the values. The patterns reach grep through a **file**
+    (`grep -rlF -f`), never `-e`: argv is ps-visible, and 5 dead wiretap
+    orphans leaked the ambient key that way (HYG-1). The patterns file is
+    0600 and unlinked as soon as grep returns.
+
+    An unset declared name contributes no pattern and is not an error —
+    §4.3.3's states, not an abort. Returns (hits, details)."""
+    values = literal_sweep_values(env)
+    if not values:
+        return 0, ["literal check: no declared credential value set "
+                   "(skipped — nothing to match)"]
+    # spec r2 §2.4 (RR-32 F-1): the suffix grep runs first, through its own
+    # 0600 patterns file, so the full-value grep below stays the last
+    # GREP_RUNNER call; the two results merge after both greps.
+    suffixes = credential_suffixes(
+        [strip_credential_scheme(value) for value in values])
+    suffix_names, suffix_note = [], None
+    if suffixes:
+        sfd, spat = tempfile.mkstemp(prefix="rt-literal-suffix-",
+                                     suffix=".patterns",
+                                     dir=os.environ.get("TMPDIR") or None)
+        try:
+            os.fchmod(sfd, 0o600)
+            with os.fdopen(sfd, "w") as fh:
+                for suffix, _full in suffixes:
+                    fh.write(suffix + "\n")
+            sproc = GREP_RUNNER([GREP, "-rlF", "-f", spat, root],
+                                capture_output=True, text=True)
+        finally:
+            try:
+                os.unlink(spat)
+            except OSError:
+                pass
+        if sproc.returncode == 0:
+            suffix_names = [n for n in sproc.stdout.splitlines()
+                            if n.strip()]
+        elif sproc.returncode != 1:
+            suffix_note = ("literal check: suffix grep rc %d (check did not "
+                           "run)" % sproc.returncode)
+    fd, pat = tempfile.mkstemp(prefix="rt-literal-", suffix=".patterns",
+                               dir=os.environ.get("TMPDIR") or None)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w") as fh:
+            for value in values:
+                fh.write(value + "\n")
+                stripped = strip_credential_scheme(value)
+                if stripped != value:
+                    fh.write(stripped + "\n")
+        proc = GREP_RUNNER([GREP, "-rlF", "-f", pat, root],
+                           capture_output=True, text=True)
+    finally:
+        try:
+            os.unlink(pat)
+        except OSError:
+            pass
+    details = []
+    names = []
+    if proc.returncode == 0:
+        names = [n for n in proc.stdout.splitlines() if n.strip()]
+    elif proc.returncode != 1:
+        details.append("literal check: grep rc %d (check did not run)"
+                       % proc.returncode)
+    if names:
+        digests = sorted(sha256_12(n) for n in names)
+        details.append("literal check: %d file(s) match a credential value "
+                       "(names sha256_12 %s)" % (len(names), digests))
+    only = [n for n in suffix_names if n not in names]
+    if only:
+        digests = sorted(sha256_12(n) for n in only)
+        details.append("literal check: %d file(s) match a credential suffix "
+                       "(last 12 chars) (names sha256_12 %s)"
+                       % (len(only), digests))
+    if suffix_note:
+        details.append(suffix_note)
+    return len(names) + len(only), details
+
+
+def run_verdict_code(bad=0, sweep_hits=0):
+    """§4.4.3: the leak count joins the verdict. The frozen code returned
+    `1 if bad else 0` over FAIL/BLOCKED rows only, so a run that published a
+    live credential exited 0. The sweep may ADD a failure and never mask one
+    that the rows already found."""
+    return 1 if (bad or sweep_hits) else 0
+
+
+def persist_run_verdict(out: str, rows, sweep_hits=0, code=0):
+    """§4.4.3 / s0 F-8: `--daemon` self-daemonizes and the ORIGINAL process
+    exits 0, so even a correct exit code never reaches the caller's `$?`. The
+    verdict is therefore also written into the report dir, with a FIXED key
+    set and no captured text, for a caller that cannot see `$?` to read a
+    false green as one."""
+    statuses = [r.get("status") for r in rows or []]
+    doc = {"status": "PASS" if not code else "FAIL",
+           "exit_code": code,
+           "sweep_hits": sweep_hits,
+           "rows_total": len(statuses),
+           "rows_pass": sum(1 for s in statuses if s == "PASS"),
+           "rows_fail": sum(1 for s in statuses if s == "FAIL"),
+           "rows_blocked": sum(1 for s in statuses if s == "BLOCKED")}
+    path = os.path.join(out, "run-verdict.json")
+    tmp = path + ".tmp"
+    with open(tmp, "w") as fh:
+        json.dump(doc, fh, indent=2)
+        fh.write("\n")
+    os.replace(tmp, path)
+    os.chmod(path, 0o600)
+    return doc
 
 
 # ---------------------------------------------------------------------------
 # Report
 # ---------------------------------------------------------------------------
 
-def slice_evidence(row, limit=10, secrets=()):
-    """For FAIL rows: the 10-line log/wire slice around the broken assert."""
+def slice_evidence(row, limit=10, secrets=None):
+    """For FAIL rows: the 10-line log/wire slice around the broken assert.
+
+    §4.4.4: the frozen call site passed `secrets=(args.ambient_key,)`, so a
+    TrueFoundry or on-prem credential inside a FAIL row's slice rode into
+    report.md untouched — which is how a 403-heavy run turns its own report
+    into a leak. The default is now the whole swept set; `redact` is a
+    byte-exact replacement, so the excluded placeholder changes no real
+    secret's coverage by being absent from it."""
+    if secrets is None:
+        secrets = tuple(literal_sweep_values())
     run_dir = row.get("run_dir")
     if not run_dir or not os.path.isdir(run_dir):
         return []
@@ -4235,6 +6337,24 @@ def write_report(out: str, rows, env_meta, args, sweep_hits, sweep_details):
             if t.get("text"):
                 bits.append("text=%r" % t["text"][:80])
             md.append("- " + " ".join(bits))
+            if "interjects" in t:
+                # apex-bdfz BZ-R7 F-2 (plan r3 section 2.8): one line per
+                # armed turn naming each arm's send and status, so the arms of
+                # a VACUOUS or BLOCKED row read here too; report.json keeps
+                # the whole records.
+                arms = []
+                for a in t["interjects"]:
+                    send = a.get("send")
+                    if send == "set_model":
+                        send = "set_model %s" % a.get("model")
+                    status = a.get("status")
+                    if a.get("disarm_reason"):
+                        status = "%s(%s)" % (status, a["disarm_reason"])
+                    arms.append("%s %s %s%s" % (
+                        a.get("arm_id"), send, status,
+                        " mid_turn" if a.get("mid_turn") else ""))
+                md.append("  - interject arms: %s"
+                          % ("; ".join(arms) or "none recorded"))
         for s in r.get("snapshots", []):
             md.append("- snapshot %s: lines=%s bytes=%s" % (
                 s.get("op"), s.get("chat_history_lines", "-"),
@@ -4255,7 +6375,8 @@ def write_report(out: str, rows, env_meta, args, sweep_hits, sweep_details):
         for anom in r.get("anomalies") or []:
             md.append("- anomaly: %s" % anom)
         if r["status"] == "FAIL":
-            md.extend(slice_evidence(r, secrets=(args.ambient_key,)))
+            md.extend(slice_evidence(
+                r, secrets=(args.ambient_key,) + tuple(literal_sweep_values())))
         md.append("")
     if sweep_details:
         md.append("## Redaction sweep details")
@@ -4285,11 +6406,24 @@ def write_report(out: str, rows, env_meta, args, sweep_hits, sweep_details):
 # Main
 # ---------------------------------------------------------------------------
 
+def _resolve_case_paths(value):
+    # Prompts and declared MCP arguments must name the same absolute project.
+    # Only expand the case root, never arbitrary variables from the environment.
+    if isinstance(value, dict):
+        return {key: _resolve_case_paths(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_resolve_case_paths(item) for item in value]
+    if isinstance(value, str) and "${GROK_REDTEAM_ROOT}" in value:
+        root = os.path.abspath(os.environ.get("GROK_REDTEAM_ROOT") or REPO_ROOT)
+        return value.replace("${GROK_REDTEAM_ROOT}", root)
+    return value
+
+
 def load_cases(args):
     cases = []
     for f in sorted(globmod.glob(os.path.join(CASES_DIR, "*.json"))):
         with open(f) as fh:
-            c = json.load(fh)
+            c = _resolve_case_paths(json.load(fh))
         cases.append(c)
     if args.case_ids:
         # F-ORD (Wave-S campaign 20260917T102912Z): preserve the positional
@@ -4318,7 +6452,7 @@ STEP_OPS = ("turn", "switch", "switch_model", "kill", "compact", "idle",
 NDJSON_OPS = ("count", "absent", "present", "eq", "ne", "text_contains",
               "tools_absent", "tools_present", "recon")
 WIRE_KINDS = ("field", "grep", "size_lt", "count", "resp_status", "recon",
-              "golden", "resp_body", "resp_stream")
+              "golden", "resp_body", "resp_stream", "reasoning_replay")
 # apex-2o6: the step ops that fire a LIVE model call — a proxy:none
 # (L1 key-free) case may carry none of these (validate_case_file
 # gate + _run_case_once runtime backstop).
@@ -4327,7 +6461,13 @@ LIVE_MODEL_OPS = ("turn", "switch", "switch_model", "kill", "compact",
 ARTIFACT_OPS = ("count", "grep", "recon")
 
 
-def _validate_where(ctx, where, errs):
+def _validate_where(ctx, where, errs, ndjson_op=None):
+    # apex-bdfz BZ-R7 F-5(a): check_ndjson applies an ndjson where on count, eq
+    # and ne only, so on any other ndjson op it is refused rather than silently
+    # ignored. Wire and artifact asserts pass no op.
+    if ndjson_op is not None and ndjson_op not in ("count", "eq", "ne"):
+        errs.append("%s: where filters only ndjson ops count, eq and ne "
+                    "(op %r would ignore it)" % (ctx, ndjson_op))
     if not isinstance(where, dict):
         errs.append("%s: 'where' must be an object" % ctx)
         return
@@ -4387,6 +6527,61 @@ def _validate_step(ctx, st, errs):
     if op in ("turn", "compact") and "timeout_s" in st \
             and not isinstance(st["timeout_s"], (int, float)):
         errs.append("%s: timeout_s must be a number" % ctx)
+    # apex-bdfz BZ-6 (plan r3 section 2.7, R-7): the step-local half of the
+    # interject mirror; the driver and echo rules need the whole case and
+    # live in _validate_new_case. The schema subset has no oneOf, so
+    # "exactly one trigger key" is enforced here, not by the schema.
+    if "interject" in st:
+        if op != "turn":
+            errs.append("%s: interject is only legal on op turn (got %r)"
+                        % (ctx, op))
+        if "kill_after_s" in st or "expect_kill" in st:
+            errs.append("%s: interject cannot ride a step carrying "
+                        "kill_after_s or expect_kill" % ctx)
+        arms = st["interject"]
+        if not (isinstance(arms, list) and arms):
+            errs.append("%s: interject must be a non-empty list of arms"
+                        % ctx)
+            arms = []
+        for j, arm in enumerate(arms):
+            actx = "%s interject[%d]" % (ctx, j)
+            if not isinstance(arm, dict):
+                errs.append("%s: arm must be an object" % actx)
+                continue
+            at = arm.get("at")
+            if not (isinstance(at, dict) and len(at) == 1 and set(at)
+                    <= {"after_tool_calls", "after_tool", "after_s"}):
+                errs.append("%s: at needs exactly one trigger key "
+                            "(after_tool_calls | after_tool | after_s), "
+                            "got %r" % (actx, sorted(at)
+                                        if isinstance(at, dict) else at))
+            send = arm.get("send", "interject")
+            # apex-bdfz BZ-R7 F-6: the step-local half of the schema's send
+            # enum, so a legacy-form case (which never reaches the schema gate)
+            # cannot carry a send the pump would send as x.ai/interject.
+            if send not in ("interject", "set_model"):
+                errs.append("%s: send must be interject or set_model (got "
+                            "%r)" % (actx, send))
+            text = arm.get("text")
+            if send == "interject" and not (
+                    isinstance(text, str) and text and "model" not in arm):
+                errs.append("%s: send interject needs a non-empty string "
+                            "'text' and no 'model'" % actx)
+            if send == "set_model" and not (
+                    isinstance(arm.get("model"), str) and "text" not in arm):
+                errs.append("%s: send set_model needs a string 'model' "
+                            "and no 'text'" % actx)
+            if isinstance(text, str):
+                if text == st.get("prompt"):
+                    errs.append("%s: text is a copy of the step prompt (a "
+                                "copy is not an interjection)" % actx)
+                # surrogatepass: a lone surrogate from a JSON escape counts
+                # instead of raising.
+                size = len(text.encode("utf-8", "surrogatepass"))
+                if size > 4096:
+                    errs.append("%s: text is %d bytes, over the 4096-byte "
+                                "bound (the product truncates a long "
+                                "interjection silently)" % (actx, size))
 
 
 # apex-ayl.22 D-1/D-2 — draft-07 dual-path engine + NEW-case gate.
@@ -4677,7 +6872,10 @@ def _validate_new_case(name, case, engine=None):
         declared-call id; exactly one harness-class premise when
         mcp_calls is declared (D-4a);
       - env.provider_vars_unset is a superset of the runner L1 set
-        (D-7; a subset declaration is rejected).
+        (D-7; a subset declaration is rejected);
+      - an interject block needs driver acp, and each send:interject text
+        carries a scored text_contains nonce and asks for it back
+        verbatim (apex-bdfz BZ-6, the echo rule F-3).
     """
     errs = []
     schema = _load_schema()
@@ -4700,7 +6898,7 @@ def _validate_new_case(name, case, engine=None):
                      and case.get("tool_calls")):
         errs.append("%s: suite %s needs non-empty 'tool_calls'"
                     % (name, suite))
-    cwd = case.get("cwd")
+    cwd = _resolve_case_paths(case.get("cwd"))
     if cwd is not None and \
             (not isinstance(cwd, str) or not os.path.isabs(cwd)):
         errs.append("%s: NEW case 'cwd' must be an absolute path "
@@ -4775,10 +6973,22 @@ def _validate_new_case(name, case, engine=None):
                 "%s: mcp_calls case needs exactly one harness-class "
                 "vacuous_if premise (got %d)" % (name, harness_count))
     elif harness_count:
-        errs.append(
-            "%s: harness-class premise without mcp_calls (plain tools "
-            "are always offered by the binary; no harness premise "
-            "exists)" % name)
+        # Non-MCP rig premises must bind to scored wire evidence.
+        scored_wire_ids = {
+            spec["id"] for spec in ab.get("wire") or []
+            if isinstance(spec, dict) and isinstance(spec.get("id"), str)
+            and spec.get("kind") in WIRE_KINDS
+            and spec.get("kind") != "recon" and spec.get("op") != "recon"}
+        for j, entry in enumerate(vif):
+            if not isinstance(entry, dict) or entry.get("class") != "harness":
+                continue
+            pin = entry.get("pin")
+            if not (isinstance(pin, str) and pin in scored_wire_ids
+                    and scoring.get("require_wire_evidence") is True):
+                errs.append(
+                    "%s: scoring.vacuous_if[%d] harness-class premise "
+                    "without mcp_calls must name a scored wire assert "
+                    "and require_wire_evidence=true" % (name, j))
     env = case.get("env") or {}
     pvs = env.get("provider_vars_unset")
     if pvs is not None:
@@ -4792,6 +7002,36 @@ def _validate_new_case(name, case, engine=None):
                 errs.append(
                     "%s: env.provider_vars_unset must be a superset of "
                     "the runner L1 set; missing %s" % (name, missing))
+    # apex-bdfz BZ-6 (plan r3 section 2.7, R-7): the case-level half of the
+    # interject mirror. The text_contains pin reads only model-authored
+    # chunks, so a nonce the model was never asked to repeat is never
+    # produced (F-3); the check is greppable: the nonce as a substring plus
+    # the word "verbatim".
+    nd = ab.get("ndjson")
+    nonces = [spec.get("value") for spec in (nd if isinstance(nd, list)
+                                             else [])
+              if isinstance(spec, dict) and spec.get("op") == "text_contains"
+              and isinstance(spec.get("value"), str) and spec.get("value")]
+    steps = case.get("steps")
+    for i, st in enumerate(steps if isinstance(steps, list) else []):
+        if not (isinstance(st, dict) and "interject" in st):
+            continue
+        if case.get("driver", "headless") != "acp":
+            errs.append("%s steps[%d]: interject needs driver acp (headless "
+                        "is one process per turn)" % (name, i))
+        arms = st["interject"]
+        for j, arm in enumerate(arms if isinstance(arms, list) else []):
+            if not isinstance(arm, dict) \
+                    or arm.get("send", "interject") != "interject":
+                continue
+            text = arm.get("text")
+            if not (isinstance(text, str)
+                    and any(n in text for n in nonces)
+                    and re.search(r"\bverbatim\b", text, re.I)):
+                errs.append(
+                    "%s steps[%d].interject[%d]: echo rule (F-3): the text "
+                    "must carry a nonce the case scores with text_contains "
+                    "and ask for it back verbatim" % (name, i, j))
     # apex-ayl.22 D-4c (T-S3): the prompt<->declaration drift check
     # (last turn prompt must carry the declared names/args/done line).
     _validate_drift(name, case, errs)
@@ -4928,6 +7168,10 @@ def validate_case_file(path, engine=None):
                                     if b in spec):
                     errs.append("%s: count min/max must be ints" % ctx)
             elif block == "wire":
+                if kind == "reasoning_replay":
+                    import reasoning_replay
+                    errs.extend("%s: %s" % (ctx, error)
+                                for error in reasoning_replay.validate_spec(spec))
                 if kind == "field" and "path" not in spec:
                     errs.append("%s: field needs 'path'" % ctx)
                 if kind == "grep" \
@@ -5035,7 +7279,8 @@ def validate_case_file(path, engine=None):
                         errs.append("%s: artifact ne_null must be true"
                                     % ctx)
             if "where" in spec:
-                _validate_where(ctx, spec["where"], errs)
+                _validate_where(ctx, spec["where"], errs,
+                                ndjson_op=kind if block == "ndjson" else None)
     # apex-ayl.22 D-2: NEW (schema_version) files take the full gate;
     # legacy files stop here (back-compat, no new failures).
     if case.get("schema_version") is not None:
@@ -5566,7 +7811,8 @@ def selftest_contract_pins():
 
 
 def main(argv=None):
-    p = argparse.ArgumentParser(description="HT-1 L3 red-team runner")
+    p = argparse.ArgumentParser(description="HT-1 L3 red-team runner",
+                                allow_abbrev=False)
     p.add_argument("case_ids", nargs="*",
                    help="case ids (RT-C1 ...); none = full matrix")
     p.add_argument("--selftest", action="store_true",
@@ -5581,6 +7827,8 @@ def main(argv=None):
                    help="model-call budget (abort remaining cases past it)")
     p.add_argument("--no-wirecap", action="store_true",
                    help="disable wire capture (default: on)")
+    p.add_argument("--allow-always-approve", action="store_true",
+                   help="pass --always-approve to headless turns")
     p.add_argument("--rows", default=None,
                    help="for row-based cases (RT-M5): comma model list")
     p.add_argument("--keep-home", action="store_true",
@@ -5670,18 +7918,19 @@ def main(argv=None):
         if HERE not in sys.path:
             sys.path.insert(0, HERE)
         import test_run
-        suite = unittest.defaultTestLoader.loadTestsFromModule(test_run)
+        import test_reasoning_replay
+        suite = unittest.TestSuite(
+            unittest.defaultTestLoader.loadTestsFromModule(module)
+            for module in (test_run, test_reasoning_replay))
         result = unittest.TextTestRunner(verbosity=2).run(suite)
         log("selftest: %s (%d run, %d failures, %d errors)"
             % ("PASS" if result.wasSuccessful() else "FAIL",
                result.testsRun, len(result.failures),
                len(result.errors)))
-        # cut 0.5 (D-4): fold the sweepctl ST-SURV survival suite into the
-        # offline gate (3/3 hermetic; pass count 73 -> 76).
         import test_sweepctl
         sweep_ok = test_sweepctl.main() == 0
         log("selftest: sweepctl ST-SURV suite %s"
-            % ("PASS (3/3)" if sweep_ok else "FAIL (see lines above)"))
+            % ("PASS" if sweep_ok else "FAIL (see lines above)"))
         return 0 if (result.wasSuccessful() and sweep_ok) else 1
     if a.aggregate:
         # apex-ayl.22 D-14: the offline campaign lane — no proxy key,
@@ -5781,6 +8030,15 @@ def main(argv=None):
     for case in cases:
         log("=== %s: %s" % (case["id"], case.get("title", "")))
         rows.append(run_case(case, a, budget))
+    unrouted_total = 0
+    for _unr in globmod.glob(os.path.join(a.out, "**", UNROUTED_FILE),
+                             recursive=True):
+        unrouted_total += _count_cause_lines(os.path.dirname(_unr),
+                                             UNROUTED_FILE)
+    env_meta["wiretap_unrouted"] = unrouted_total
+    if unrouted_total:
+        log("HT-1: %d request(s) refused by the route map "
+            "(wiretap_unrouted)" % unrouted_total)
     sweep_hits, sweep_details = redaction_sweep(a.out, ambient)
     md = write_report(a.out, rows, env_meta, a, sweep_hits, sweep_details)
     # G4 contract covers the run dir INCLUDING the generated reports, so
@@ -5795,10 +8053,26 @@ def main(argv=None):
             % sweep_hits)
     else:
         log("redaction sweep: 0 hits")
+    # r3 §4.4.5: the literal-key check belongs HERE (post-report, over the
+    # report dir), never in --selftest. Key-free mode has no credential to
+    # check, so it is skipped with a printed reason rather than passing
+    # silently.
+    if ambient:
+        lit_hits, lit_details = literal_check(a.out)
+        sweep_hits += lit_hits
+        sweep_details.extend(lit_details)
+    else:
+        log("literal check: skipped (key-free run — no credential set)")
     log("report: %s" % md)
     log("calls used: %d / %d" % (budget.used, budget.limit))
     bad = [r for r in rows if r["status"] in ("FAIL", "BLOCKED")]
-    return 1 if bad else 0
+    # §4.4.3: a leaked credential fails the run, and the verdict is persisted
+    # because --daemon swallows the exit status (s0 F-8).
+    code = run_verdict_code(bad=len(bad), sweep_hits=sweep_hits)
+    persist_run_verdict(a.out, rows, sweep_hits=sweep_hits, code=code)
+    log("verdict: %s exit=%d sweep_hits=%d (run-verdict.json)"
+        % ("FAIL" if code else "PASS", code, sweep_hits))
+    return code
 
 
 if __name__ == "__main__":

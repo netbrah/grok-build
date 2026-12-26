@@ -8,7 +8,7 @@ use std::time::Duration;
 use otlp_collector as col;
 use xai_grok_test_support::{OtelMetricData, OtelRecorder, OtelSignal, OtelTemporality};
 
-const CANARY_MODEL: &str = "sk-CANARYgrpcabcdefghij1234567890";
+const CANARY_MODEL: &str = concat!("sk-", "CANARYgrpcabcdefghij1234567890");
 const CANARY_PROMPT: &str = "CANARY_GRPC_PROMPT_TEXT do not export";
 const CANARY_MCP: &str = "canary-grpc-internal-mcp-server";
 

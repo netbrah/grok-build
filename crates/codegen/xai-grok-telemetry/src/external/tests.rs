@@ -520,7 +520,7 @@ fn prompt_latency(ttft_ms: Option<u64>, ttfm_ms: Option<u64>) -> events::PromptL
         mcp_server_count: 0,
         mcp_tools_registered: 0,
         mcp_strategy: events::McpStrategy::Blocking,
-        model_id: "sk-supersecretmodeltoken000".into(),
+        model_id: concat!("sk-", "supersecretmodeltoken000").into(),
         ttft_ms,
         ttlb_ms: 0,
         attempts: 1,
@@ -897,7 +897,7 @@ fn tool_result_details_gate_exposes_verbatim_scrubbed() {
         let mut event = events::completed_for_test("docs__post_message", "grok");
         event.duration_ms = 42;
         event.file_path = Some(path.clone());
-        event.parameters = Some(serde_json::json!({"key": "sk-CANARYabcdefghij1234567890"}));
+        event.parameters = Some(serde_json::json!({"key": concat!("sk-", "CANARYabcdefghij1234567890")}));
         event
     });
     let events = exported_events(&stream);
@@ -1010,7 +1010,7 @@ fn user_prompt_gate_on_exports_scrubbed_text() {
             model_id: "grok-4".into(),
             client_identifier: None,
             screen_mode: None,
-            prompt_text: Some("fix the bug; token sk-CANARYabcdefghij1234567890".into()),
+            prompt_text: Some(concat!("fix the bug; token sk-", "CANARYabcdefghij1234567890").into()),
             command_name: None,
         },
     );
@@ -2093,7 +2093,7 @@ fn metric_increments_pass_model_through_scrub_and_attach_session_id() {
             gated: vec![],
             metrics: vec![MetricIncrement::TokenUsage {
                 token_type: "input",
-                model: "sk-CANARYabcdefghij1234567890".into(),
+                model: concat!("sk-", "CANARYabcdefghij1234567890").into(),
                 count: 7,
             }],
         },

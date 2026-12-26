@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: use `executing-plans` (or `subagent-driven-development` when Delta explicitly authorizes delegation) and execute the checkboxes in order. Read the APEX fleet, harness, auth, settings, SCS, and headless-smoke skills before touching NFS.
 
-**Goal:** Build this Grok-derived Rust harness for Linux, deploy it as the independent `apexai` fleet harness under `/x/eng/apex/apexai`, and prove a headless Grok 4.6 turn through the redacted.invalid LiteLLM/Vertex route.
+**Goal:** Build this Grok-derived Rust harness for Linux, deploy it as the independent `apexai` fleet harness under `/x/eng/apex/apexai`, and prove a headless Grok 4.6 turn through the deployment LiteLLM/Vertex route.
 
 **Architecture:** A thin NFS launcher imports user-owned tokens from `~/.bashrc`, reuses only the production APEX OPSEC decoder, exports the ApexAI identity and inference settings, and execs an immutable Linux binary. A launcher-selected full-power managed TOML defines the model, shared skills, fleet rules, and all 19 MCP servers without embedding secrets. The source changes add the two missing runtime seams: `GROK_MANAGED_CONFIG_PATH` and actual discovery of `[paths].extra_rule_dirs`.
 
@@ -41,7 +41,7 @@ No `fleet.env` exists. No secret value is stored in TOML, source control, the NF
 - `GROK_HOME="$HOME/.apexai"` isolates sessions and user preferences from upstream Grok. Project `.grok` discovery remains repository/cwd based and is unchanged.
 - `GROK_MANAGED_CONFIG_PATH=/x/eng/apex/apexai/managed_config.toml` selects the fleet layer.
 - `APEX_LLM_PROXY_KEY` is the managed model's `env_key`; the launcher also exports `XAI_API_KEY="$APEX_LLM_PROXY_KEY"` for native fallback paths.
-- `GROK_XAI_API_BASE_URL=https://llm-proxy-api.ai.eng.redacted.invalid.com/v1` selects the LiteLLM/Vertex route.
+- The launcher uses `APEXAI_API_BASE_URL` for its precheck and exports it as `GROK_XAI_API_BASE_URL`. The public default `https://api.example.invalid/v1` is non-routable. Set the deployment URL including `/v1` and replace the corresponding `base_url` in the deployed copy of `managed_config.toml`.
 - `GROK_CLIENT_NAME=Apex` and `GROK_CLIENT_VERSION=apexai` produce `User-Agent: Apex/apexai grok-shell/<binary-version> (linux; x86_64)` without a UA code fork. The Apex prefix is required by the corporate LLM-proxy key gate.
 - MCP `initialize.clientInfo.name` is exactly `apex-mcp-client`; the MCP gate requires that literal identity.
 - `[skills].paths = ["/x/eng/apex/apexai/bundled"]`, where `bundled` is a symlink to `/x/eng/ai_engineering/APEX/apex-ontap/canonical/bundled-skills`.
@@ -77,12 +77,12 @@ The launcher must:
 
 1. Resolve its own NFS directory through symlinks.
 2. Import only known credential exports from `~/.bashrc`; never source arbitrary interactive shell content.
-3. Set `APEX_FAILOVER_COPILOT=false` and `APEX_OPSEC_TEST_MODE=1`, source `/u/redacted.invalid/tools/apex/apex`, then unset test mode.
-4. Call `_opsec_mcp_env_decode /u/redacted.invalid/tools/apex/opsec/bin/.apex-mcp-env.dat`.
+3. Set `APEX_FAILOVER_COPILOT=false` and `APEX_OPSEC_TEST_MODE=1`, source `/opt/apex/apex`, then unset test mode.
+4. Call `_opsec_mcp_env_decode /opt/apex/opsec/bin/.apex-mcp-env.dat`.
 5. Accept decoded text only when it contains an `export` line, then `eval` it without logging it.
 6. Never invoke `_apex_loc_check`, `_apex_host_check`, the APEX token banner, or the APEX launch loop.
 7. Derive `MASTRA_SSO`, `MASTRA_CREDENTIAL`, and a missing `CONFLUENCE_USERNAME`; pass through user service tokens.
-8. Optionally run `/u/redacted.invalid/tools/apex/apex-cse/refresh-aiq-token.sh` and export a non-empty `AIQ_ACCESS_TOKEN`.
+8. Optionally run `/opt/apex/apex-cse/refresh-aiq-token.sh` and export a non-empty `AIQ_ACCESS_TOKEN`.
 9. Export GHE defaults and CA/proxy variables needed by MCP children.
 10. Require a non-empty `APEX_LLM_PROXY_KEY`, set `XAI_API_KEY` from it, and never print either value.
 11. Export the ApexAI variables listed under Fixed decisions and `exec` the binary with the original argv.
@@ -93,7 +93,7 @@ Model:
 
 ```toml
 [model."grok-4.6"]
-base_url = "https://llm-proxy-api.ai.eng.redacted.invalid.com/v1"
+base_url = "https://api.example.invalid/v1"
 api_backend = "responses"
 env_key = "APEX_LLM_PROXY_KEY"
 context_window = 500000
@@ -118,7 +118,7 @@ new_session_worktree_mode = "never"
 fork_worktree_mode = "never"
 ```
 
-MCP conversion from live `/u/redacted.invalid/tools/apex/system-settings.json`:
+MCP conversion from live `/opt/apex/system-settings.json`:
 
 - Preserve the 19 names: `activeiq`, `asup`, `brewbot`, `cit`, `clangd-rs`, `confluence`, `coretool`, `coverage-rs`, `ghe`, `jira-ngage`, `lore`, `mastra-search`, `ontap-cluster`, `ontap-dev`, `ontap-sdk`, `presubmit-validate`, `pyrefly`, `reviewboard`, and `smartsolve`.
 - Map `command`, `args`, `env`, `url`, and `headers` directly.
@@ -226,7 +226,7 @@ MCP conversion from live `/u/redacted.invalid/tools/apex/system-settings.json`:
 - [ ] Verify hashes, executable modes, `bash -n`, TOML parse, and exactly 19 MCP entries on SCS.
 - [ ] Create `/x/eng/apex/apexai/bundled` as a symlink to `/x/eng/ai_engineering/APEX/apex-ontap/canonical/bundled-skills`.
 - [ ] Promote the tested staging tree atomically to `/x/eng/apex/apexai`.
-- [ ] Keep `/u/redacted.invalid/tools/apex` read-only; consume its launcher decoder, OPSEC blob, binaries, and token refresh helper only.
+- [ ] Keep `/opt/apex` read-only; consume its launcher decoder, OPSEC blob, binaries, and token refresh helper only.
 
 ### Task 7: Headless acceptance test
 
@@ -290,8 +290,8 @@ Initial deployment is live at `/x/eng/apex/apexai`.
 Build reproduction requires both ripgrep bundle variables:
 
 ```bash
-export GROK_TOOLS_BUNDLE_RG_PATH=/u/redacted.invalid/.spectre/bin/rg
-export GROK_SHELL_BUNDLE_RG_PATH=/u/redacted.invalid/.spectre/bin/rg
+export GROK_TOOLS_BUNDLE_RG_PATH=/opt/spectre/bin/rg
+export GROK_SHELL_BUNDLE_RG_PATH=/opt/spectre/bin/rg
 ```
 
 GitHub was unavailable during this build. Cargo dependencies were transferred as a clean vendor archive and the release was built offline. When recreating that archive on macOS, use `COPYFILE_DISABLE=1 tar --no-xattrs` to avoid AppleDouble files.

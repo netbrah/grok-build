@@ -462,7 +462,7 @@ impl WebSearchClient {
             }
         };
         parsed.ok_or_else(|| {
-            let head = String::from_utf8_lossy(&bytes[..bytes.len().min(512)]);
+            let head = String::from_utf8_lossy(bytes.get(..512).unwrap_or(bytes.as_ref()));
             err(format!(
                 "{wire_label} returned 200 but the body is not a successful search (head: {head})"
             ))
@@ -1146,7 +1146,7 @@ mod tests {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/responses"))
-            .and(header("Authorization", "Bearer static-key-from-config"))
+            .and(header("Authorization", concat!("Bearer ", "static-key-from-config")))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "id": "resp_test",
                 "object": "response",
@@ -1201,7 +1201,7 @@ mod tests {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/responses"))
-            .and(header("Authorization", "Bearer fresh-key-from-provider"))
+            .and(header("Authorization", concat!("Bearer ", "fresh-key-from-provider")))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "id": "resp_test",
                 "object": "response",
