@@ -23257,5 +23257,506 @@ async fn fleet_r2_not_intact_plain_no_authority_stale_before_stays_failed_closed
     worker.abort();
 }
 
+/// Hold-boost regression: `native_primary_capture_status` reports the actor-side capture
+/// failure even after `End` + FIFO reload clears `unavailable` and C4 rejects the orphan
+/// Pending primary, while still returning `Ok(())` when the shell's 6 s timeout fired on
+/// a slow capture write that succeeded in the actor.
+#[tokio::test]
+async fn fleet_r2_capture_status_preserves_failure_across_reload_and_allows_slow_success() {
+    use xai_grok_sampling_types::conversation::native_search_history::*;
 
+    // Case 1: capture write times out (`Indeterminate`), lands late on disk, `End` + FIFO
+    // reload clears `unavailable`, yet `native_primary_capture_status` still reports
+    // `Err(Indeterminate)` so the shell refuses before pushing unlinked Discovery items.
+    {
+        let disk = KpbDisk::default();
+        let (control, handle, token, worker) = fleet_fifo_spawn(
+            &disk,
+            crate::actor::NativeTimeouts {
+                capture_write: KPIH_SHORT_LIMIT,
+                reload_read: KPIH_SHORT_LIMIT,
+                ..crate::actor::NativeTimeouts::PRODUCTION
+            },
+        );
+        handle.push_user_message(ConversationItem::user("capture fail turn 1"));
+        let lease = handle
+            .begin_native_primary_capture("mock".into(), "fleet-cap-status-1".into(), 1, None)
+            .await
+            .unwrap();
+        let (attempt, _items) = fleet_attempt_and_items("cap_status_fail");
+        let (entered, release) = control.arm_native_write();
+        let refused = handle
+            .append_native_evidence(
+                "fleet-cap-status-1".into(),
+                lease.clone(),
+                NativeEvidenceEvent::Attempt(std::sync::Arc::new(attempt)),
+            )
+            .await;
+        assert_eq!(refused.err(), Some(NativeUnavailable::Indeterminate));
+        entered.await.unwrap();
+        release.send(FleetGateAction::Land).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while kpih_stored_generation(&disk) != Some(1) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
 
+        // Stream End triggers FIFO reload (clearing `unavailable` and C4-rejecting gen 1 -> 2).
+        let end = handle
+            .append_native_evidence(
+                "fleet-cap-status-1".into(),
+                lease.clone(),
+                NativeEvidenceEvent::End,
+            )
+            .await;
+        assert!(end.is_ok(), "End must succeed after reload: {end:?}");
+        let (read, epoch_after_reload) = handle.read_native_history_with_epoch().await;
+        assert!(read.is_ok(), "round 2 reload must clear unavailable: {read:?}");
+        assert_eq!(read.unwrap().checkpoint.unwrap().record.generation, 2);
+        assert!(
+            epoch_after_reload > 0,
+            "unavailable_epoch must advance across Indeterminate + reload clear"
+        );
+
+        // Even though `unavailable` is now cleared, this lease's capture failed!
+        let status = handle.native_primary_capture_status(lease.clone(), true).await;
+        assert_eq!(
+            status,
+            Err(NativeUnavailable::Indeterminate),
+            "capture failure must remain visible to the owning turn after FIFO reload"
+        );
+        // resolve_native_primary also surfaces the recorded capture failure (not StaleHistory).
+        let resolve_err = handle
+            .resolve_native_primary(
+                lease,
+                crate::persistence::native::NativePrimaryDecision::Rejected,
+            )
+            .await
+            .err();
+        assert_eq!(resolve_err, Some(NativeUnavailable::Indeterminate));
+        token.cancel();
+        worker.abort();
+    }
+
+    // Case 2: shell's 6 s wait marks `lease.unavailable(Indeterminate)`, but the actor's
+    // 30 s capture write succeeds -> `native_primary_capture_status` must return `Ok(())`
+    // and `unavailable_epoch` must remain 0.
+    {
+        let disk = KpbDisk::default();
+        let (control, handle, token, worker) = fleet_fifo_spawn(
+            &disk,
+            crate::actor::NativeTimeouts {
+                capture_write: Duration::from_secs(5),
+                reload_read: KPIH_SHORT_LIMIT,
+                ..crate::actor::NativeTimeouts::PRODUCTION
+            },
+        );
+        handle.push_user_message(ConversationItem::user("slow capture ok turn 1"));
+        let lease = handle
+            .begin_native_primary_capture("mock".into(), "fleet-cap-status-2".into(), 1, None)
+            .await
+            .unwrap();
+        let (attempt, _items) = fleet_attempt_and_items("cap_status_ok");
+        let (entered, release) = control.arm_native_write();
+        let cap_task = tokio::spawn({
+            let handle = handle.clone();
+            let lease = lease.clone();
+            async move {
+                handle
+                    .append_native_evidence(
+                        "fleet-cap-status-2".into(),
+                        lease,
+                        NativeEvidenceEvent::Attempt(std::sync::Arc::new(attempt)),
+                    )
+                    .await
+            }
+        });
+        entered.await.unwrap();
+        lease.unavailable(NativeUnavailable::Indeterminate);
+        release.send(FleetGateAction::Land).unwrap();
+        assert!(cap_task.await.unwrap().is_ok());
+
+        let (read, epoch) = handle.read_native_history_with_epoch().await;
+        assert!(read.is_ok());
+        assert_eq!(epoch, 0, "slow-but-succeeding capture must not bump unavailable_epoch");
+        let status = handle.native_primary_capture_status(lease, true).await;
+        assert_eq!(
+            status,
+            Ok(()),
+            "slow capture write that succeeded in actor must report Ok(())"
+        );
+        token.cancel();
+        worker.abort();
+    }
+
+    // Case 3: `ConflictingObservation` records `owner.capture_failure` even though
+    // `self.state.native.unavailable` stays `None`, so both `native_primary_capture_status`
+    // and `resolve_native_primary` surface `ConflictingObservation`.
+    {
+        let disk = KpbDisk::default();
+        let (_control, handle, token, worker) =
+            fleet_fifo_spawn(&disk, crate::actor::NativeTimeouts::PRODUCTION);
+        handle.push_user_message(ConversationItem::user("conflicting observation capture status"));
+        let lease = handle
+            .begin_native_primary_capture("mock".into(), "fleet-cap-conflict".into(), 1, None)
+            .await
+            .unwrap();
+        let (mut attempt1, _items1) = fleet_attempt_and_items("cap_conflict_1");
+        attempt1.attempt = 1;
+        attempt1.admitted = false;
+        assert!(
+            handle
+                .append_native_evidence(
+                    "fleet-cap-conflict".into(),
+                    lease.clone(),
+                    NativeEvidenceEvent::Attempt(std::sync::Arc::new(attempt1)),
+                )
+                .await
+                .is_ok()
+        );
+        let (mut attempt1_diff, _items2) = fleet_attempt_and_items("cap_conflict_2");
+        attempt1_diff.attempt = 1;
+        attempt1_diff.admitted = false;
+        let conflict = handle
+            .append_native_evidence(
+                "fleet-cap-conflict".into(),
+                lease.clone(),
+                NativeEvidenceEvent::Attempt(std::sync::Arc::new(attempt1_diff)),
+            )
+            .await;
+        assert_eq!(conflict.err(), Some(NativeUnavailable::ConflictingObservation));
+        assert!(
+            handle.read_native_history().await.is_ok(),
+            "ConflictingObservation does not poison global native history"
+        );
+        assert_eq!(
+            handle.native_primary_capture_status(lease.clone(), false).await,
+            Err(NativeUnavailable::ConflictingObservation),
+            "native_primary_capture_status must report ConflictingObservation"
+        );
+        assert_eq!(
+            handle
+                .resolve_native_primary(
+                    lease,
+                    crate::persistence::native::NativePrimaryDecision::Rejected,
+                )
+                .await
+                .err(),
+            Some(NativeUnavailable::ConflictingObservation)
+        );
+        token.cancel();
+        worker.abort();
+    }
+
+    // Case 4: Cleanly finished non-admitted lease returns `Ok(())` when `expects_primary == false`,
+    // whereas an uncaptured `expects_primary == true` lease (e.g., sampler dropped attempt on
+    // `Capacity`) must refuse with `Err(...)`.
+    {
+        let disk = KpbDisk::default();
+        let (_control, handle, token, worker) =
+            fleet_fifo_spawn(&disk, crate::actor::NativeTimeouts::PRODUCTION);
+        handle.push_user_message(ConversationItem::user("plain vs uncaptured discovery"));
+        let plain_lease = handle
+            .begin_native_primary_capture("mock".into(), "fleet-cap-plain".into(), 1, None)
+            .await
+            .unwrap();
+        assert!(
+            handle
+                .append_native_evidence(
+                    "fleet-cap-plain".into(),
+                    plain_lease.clone(),
+                    NativeEvidenceEvent::End,
+                )
+                .await
+                .is_ok()
+        );
+        assert_eq!(
+            handle.native_primary_capture_status(plain_lease, false).await,
+            Ok(()),
+            "cleanly finished non-admitted lease must succeed when expects_primary is false"
+        );
+
+        let dropped_lease = handle
+            .begin_native_primary_capture("mock".into(), "fleet-cap-dropped".into(), 1, None)
+            .await
+            .unwrap();
+        dropped_lease.unavailable(NativeUnavailable::Capacity);
+        assert!(
+            handle
+                .append_native_evidence(
+                    "fleet-cap-dropped".into(),
+                    dropped_lease.clone(),
+                    NativeEvidenceEvent::End,
+                )
+                .await
+                .is_ok()
+        );
+        assert_eq!(
+            handle.native_primary_capture_status(dropped_lease, true).await,
+            Err(NativeUnavailable::Indeterminate),
+            "uncaptured discovery primary must refuse even if actor never saw Attempt"
+        );
+        token.cancel();
+        worker.abort();
+    }
+
+    // Case 5: If attempt 1 installed `owner.primary_pending` cleanly and a later conflicting
+    // observation on the same lease sets `owner.capture_failure`, `native_primary_capture_status`
+    // refuses AND resolving the lease as `Rejected` cleanly rejects the live `Pending` primary
+    // on disk rather than stranding it.
+    {
+        let disk = KpbDisk::default();
+        let (_control, handle, token, worker) =
+            fleet_fifo_spawn(&disk, crate::actor::NativeTimeouts::PRODUCTION);
+        handle.push_user_message(ConversationItem::user(
+            "pending primary rejected after late conflict",
+        ));
+        let lease = handle
+            .begin_native_primary_capture("mock".into(), "fleet-cap-pending-conflict".into(), 1, None)
+            .await
+            .unwrap();
+        let (mut attempt1, _items1) = fleet_attempt_and_items("cap_pending_1");
+        attempt1.attempt = 1;
+        attempt1.admitted = true;
+        assert!(
+            handle
+                .append_native_evidence(
+                    "fleet-cap-pending-conflict".into(),
+                    lease.clone(),
+                    NativeEvidenceEvent::Attempt(std::sync::Arc::new(attempt1)),
+                )
+                .await
+                .is_ok()
+        );
+        let (mut attempt1_conflict, _items2) = fleet_attempt_and_items("cap_pending_2");
+        attempt1_conflict.attempt = 1;
+        attempt1_conflict.admitted = true;
+        assert_eq!(
+            handle
+                .append_native_evidence(
+                    "fleet-cap-pending-conflict".into(),
+                    lease.clone(),
+                    NativeEvidenceEvent::Attempt(std::sync::Arc::new(attempt1_conflict)),
+                )
+                .await
+                .err(),
+            Some(NativeUnavailable::ConflictingObservation)
+        );
+        assert_eq!(
+            handle.native_primary_capture_status(lease.clone(), true).await,
+            Err(NativeUnavailable::ConflictingObservation)
+        );
+        assert!(
+            handle
+                .resolve_native_primary(
+                    lease,
+                    crate::persistence::native::NativePrimaryDecision::Rejected,
+                )
+                .await
+                .is_ok(),
+            "early-return rejection must clear an installed primary_pending"
+        );
+        let read = handle.read_native_history().await.unwrap();
+        let checkpoint = read.checkpoint.expect("checkpoint should exist");
+        assert!(
+            checkpoint.pending_primary_keys().is_empty(),
+            "rejected primary must not remain Pending on disk"
+        );
+        token.cancel();
+        worker.abort();
+    }
+
+    // Case 6: Non-clearable `Capacity` on attempt 1 (which does not set `lease.unavailable` or
+    // global `self.state.native.unavailable`) must NOT be wiped if a subsequent attempt 2 on the
+    // same lease installs `owner.primary_pending` cleanly; and calling `lease.finish()` +
+    // `resolve_native_primary(..., Rejected)` still cleanly rejects attempt 2's `Pending` primary.
+    {
+        let disk = KpbDisk::default();
+        let (_control, handle, token, worker) =
+            fleet_fifo_spawn(&disk, crate::actor::NativeTimeouts::PRODUCTION);
+        handle.push_user_message(ConversationItem::user(
+            "non-clearable capacity failure preserved across later attempt",
+        ));
+        let lease = handle
+            .begin_native_primary_capture("mock".into(), "fleet-cap-capacity-sticky".into(), 1, None)
+            .await
+            .unwrap();
+        let (mut oversized_attempt1, _items1) = fleet_attempt_and_items("cap_sticky_1");
+        oversized_attempt1.attempt = 1;
+        oversized_attempt1.admitted = false;
+        oversized_attempt1.source_stop_reason = Some("x".repeat((NATIVE_RESPONSE_BYTES as usize) + 64));
+        assert_eq!(
+            handle
+                .append_native_evidence(
+                    "fleet-cap-capacity-sticky".into(),
+                    lease.clone(),
+                    NativeEvidenceEvent::Attempt(std::sync::Arc::new(oversized_attempt1)),
+                )
+                .await
+                .err(),
+            Some(NativeUnavailable::Capacity)
+        );
+        // Attempt 2 on the same lease installs cleanly, yet must NOT wipe non-clearable Capacity.
+        let (mut attempt2, _items2) = fleet_attempt_and_items("cap_sticky_2");
+        attempt2.attempt = 2;
+        attempt2.admitted = true;
+        let a2_res = handle
+            .append_native_evidence(
+                "fleet-cap-capacity-sticky".into(),
+                lease.clone(),
+                NativeEvidenceEvent::Attempt(std::sync::Arc::new(attempt2)),
+            )
+            .await;
+        assert!(a2_res.is_ok(), "attempt 2 install failed unexpectedly: {a2_res:?}");
+        assert_eq!(
+            handle.native_primary_capture_status(lease.clone(), true).await,
+            Err(NativeUnavailable::Capacity),
+            "subsequent attempt install must not wipe non-clearable Capacity"
+        );
+        lease.finish();
+        assert!(
+            handle
+                .resolve_native_primary(
+                    lease,
+                    crate::persistence::native::NativePrimaryDecision::Rejected,
+                )
+                .await
+                .is_ok(),
+            "finished lease must still reject its installed primary_pending on disk"
+        );
+        let read = handle.read_native_history().await.unwrap();
+        let checkpoint = read.checkpoint.expect("checkpoint should exist");
+        assert!(
+            checkpoint.pending_primary_keys().is_empty(),
+            "attempt 2 primary must not remain Pending on disk"
+        );
+        token.cancel();
+        worker.abort();
+    }
+
+    // Case 7: If `native_primary_capture_status(..., true)` refuses before any `Attempt` reaches
+    // the actor (e.g. `STREAM_DRAIN_TIMEOUT` while `Attempt` is still in `sampler_event_rx`),
+    // calling `lease.finish()` fences off a late `Attempt` so it cannot strand a `Pending` primary.
+    {
+        let disk = KpbDisk::default();
+        let (_control, handle, token, worker) =
+            fleet_fifo_spawn(&disk, crate::actor::NativeTimeouts::PRODUCTION);
+        handle.push_user_message(ConversationItem::user(
+            "late attempt fenced after early-return finish",
+        ));
+        let lease = handle
+            .begin_native_primary_capture("mock".into(), "fleet-cap-late-fence".into(), 1, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            handle.native_primary_capture_status(lease.clone(), true).await,
+            Err(NativeUnavailable::Indeterminate)
+        );
+        lease.finish();
+        assert_eq!(
+            handle
+                .resolve_native_primary(
+                    lease.clone(),
+                    crate::persistence::native::NativePrimaryDecision::Rejected,
+                )
+                .await
+                .err(),
+            Some(NativeUnavailable::StaleHistory)
+        );
+        let (mut late_attempt, _items) = fleet_attempt_and_items("cap_late_fence");
+        late_attempt.attempt = 1;
+        late_attempt.admitted = true;
+        assert_eq!(
+            handle
+                .append_native_evidence(
+                    "fleet-cap-late-fence".into(),
+                    lease.clone(),
+                    NativeEvidenceEvent::Attempt(std::sync::Arc::new(late_attempt)),
+                )
+                .await
+                .err(),
+            Some(NativeUnavailable::StaleHistory),
+            "late Attempt after lease.finish() must be rejected before writing Pending primary"
+        );
+        let read = handle.read_native_history().await.unwrap();
+        assert!(
+            read.checkpoint
+                .as_ref()
+                .is_none_or(|cp| cp.pending_primary_keys().is_empty()),
+            "fenced late Attempt must never leave a Pending primary on disk"
+        );
+        token.cancel();
+        worker.abort();
+    }
+}
+
+/// Formal hold-boost finding 1: a non-admitted lease that buffered an attempt and then
+/// recorded a capture failure is kept past `End` so the status query can read the failure.
+/// Its buffered attempts can never be published once the lease is finished, so they must
+/// not keep `native_source_unretained()` true and block compaction.
+#[tokio::test]
+async fn fleet_hold_boost_failed_lease_kept_past_end_does_not_strand_pending() {
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    {
+        let disk = KpbDisk::default();
+        let (_control, handle, token, worker) =
+            fleet_fifo_spawn(&disk, crate::actor::NativeTimeouts::PRODUCTION);
+        handle.push_user_message(ConversationItem::user("failed lease pending conflict"));
+        let lease = handle
+            .begin_native_primary_capture("mock".into(), "fleet-hb-pending-conflict".into(), 1, None)
+            .await
+            .unwrap();
+        let (mut attempt1, _items1) = fleet_attempt_and_items("hb_pending_1");
+        attempt1.attempt = 1;
+        attempt1.admitted = false;
+        handle
+            .append_native_evidence(
+                "fleet-hb-pending-conflict".into(),
+                lease.clone(),
+                NativeEvidenceEvent::Attempt(std::sync::Arc::new(attempt1)),
+            )
+            .await
+            .unwrap();
+        assert!(
+            handle.native_source_unretained().await,
+            "precondition: a buffered attempt is unretained source"
+        );
+        let (mut attempt1_diff, _items2) = fleet_attempt_and_items("hb_pending_2");
+        attempt1_diff.attempt = 1;
+        attempt1_diff.admitted = false;
+        let conflict = handle
+            .append_native_evidence(
+                "fleet-hb-pending-conflict".into(),
+                lease.clone(),
+                NativeEvidenceEvent::Attempt(std::sync::Arc::new(attempt1_diff)),
+            )
+            .await;
+        assert_eq!(conflict.err(), Some(NativeUnavailable::ConflictingObservation));
+        let end = handle
+            .append_native_evidence(
+                "fleet-hb-pending-conflict".into(),
+                lease.clone(),
+                NativeEvidenceEvent::End,
+            )
+            .await;
+        assert!(end.is_ok(), "End: {end:?}");
+        assert_eq!(
+            handle.native_primary_capture_status(lease.clone(), false).await,
+            Err(NativeUnavailable::ConflictingObservation),
+            "the kept lease must still report its capture failure after End"
+        );
+        assert!(
+            !handle.native_source_unretained().await,
+            "a finished failed lease's buffered attempts can never be published"
+        );
+        token.cancel();
+        worker.abort();
+    }
+
+    // Known-bad is not driven here: a second open primary lease is refused with
+    // Capacity, and the End rule does not depend on why `capture_failure` is set.
+    // Under known-bad, begin returns before collecting finished leases, so a
+    // stranded pending would refuse compaction until the latch clears.
+}

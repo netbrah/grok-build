@@ -157,6 +157,8 @@ impl ChatStateActor {
             self.state.native.unavailable = Some(reason);
         }
         self.state.native.unavailable_clearable = false;
+        self.state.native.unavailable_epoch =
+            self.state.native.unavailable_epoch.saturating_add(1);
         self.state.native.reload_after_reject |= needs_reload;
     }
 
@@ -176,7 +178,49 @@ impl ChatStateActor {
             self.state.native.unavailable = Some(reason);
             self.state.native.unavailable_clearable = true;
         }
+        self.state.native.unavailable_epoch =
+            self.state.native.unavailable_epoch.saturating_add(1);
         self.state.native.reload_after_reject |= needs_reload;
+    }
+
+    fn record_lease_capture_failure(
+        slot: &mut Option<
+            xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+        >,
+        reason: xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+    ) {
+        if slot.is_none()
+            || (!Self::is_clearable_io_reason(reason)
+                && slot.is_some_and(Self::is_clearable_io_reason))
+        {
+            *slot = Some(reason);
+        }
+    }
+
+    pub(super) fn read_native_history_result(
+        &self,
+    ) -> Result<
+        crate::persistence::native::NativeRead,
+        xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+    > {
+        use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
+        if let Some(reason) = self.state.native.unavailable {
+            Err(reason)
+        } else if self.state.native.reload_after_reject {
+            // q2: transient; memory may lag the disk. Does not set `unavailable`.
+            Err(NativeUnavailable::Indeterminate)
+        } else if let Some(checkpoint) = &self.state.native.checkpoint
+            && let Err(reason) = checkpoint.matches_history(&self.state.conversation)
+        {
+            Err(reason)
+        } else if let Some(lineage) = &self.state.native.lineage {
+            Ok(crate::persistence::native::NativeRead {
+                lineage: lineage.clone(),
+                checkpoint: self.state.native.checkpoint.clone(),
+            })
+        } else {
+            Err(NativeUnavailable::Persistence)
+        }
     }
 
     /// Raise `install_generation` and `binding_generation` above any producing/compound
@@ -1104,6 +1148,7 @@ impl ChatStateActor {
                 publication,
                 primary_pending: None,
                 primary_decision: None,
+                capture_failure: None,
                 origin: None,
                 receipt: None,
             },
@@ -1195,11 +1240,26 @@ impl ChatStateActor {
                 owner.inputs = None;
             }
             if !owner.admitted {
-                self.state.native.leases.remove(&lease.ordinal());
+                if owner.capture_failure.is_none() {
+                    self.state.native.leases.remove(&lease.ordinal());
+                } else {
+                    // The lease stays so the status query can still read its capture
+                    // failure, but a finished lease rejects every later attempt, so its
+                    // buffered attempts can never be published. Keeping them would make
+                    // `native_source_unretained` true and refuse compaction, for good
+                    // under a known-bad latch that stops begin from collecting the lease.
+                    owner.pending.clear();
+                }
             }
             return Ok(NativeAppendAck::Released);
         };
-        let encoded = encode_native(attempt.as_ref(), NATIVE_RESPONSE_BYTES)?;
+        let encoded = match encode_native(attempt.as_ref(), NATIVE_RESPONSE_BYTES) {
+            Ok(encoded) => encoded,
+            Err(reason) => {
+                Self::record_lease_capture_failure(&mut owner.capture_failure, reason);
+                return Err(reason);
+            }
+        };
         let observation_digest = digest(&encoded);
         if let Some(checkpoint) = &self.state.native.checkpoint
             && let Some(old) = checkpoint.ledger.observations.iter().find(|old| {
@@ -1211,6 +1271,10 @@ impl ChatStateActor {
             if old.digest == observation_digest {
                 return Ok(NativeAppendAck::Unchanged);
             }
+            Self::record_lease_capture_failure(
+                &mut owner.capture_failure,
+                NativeUnavailable::ConflictingObservation,
+            );
             lease.unavailable(NativeUnavailable::ConflictingObservation);
             return Err(NativeUnavailable::ConflictingObservation);
         }
@@ -1222,34 +1286,61 @@ impl ChatStateActor {
             .iter()
             .find(|old| old.attempt == attempt.attempt)
         {
-            if encode_native(old.as_ref(), NATIVE_RESPONSE_BYTES)? == encoded {
+            let old_encoded = match encode_native(old.as_ref(), NATIVE_RESPONSE_BYTES) {
+                Ok(encoded) => encoded,
+                Err(reason) => {
+                    Self::record_lease_capture_failure(&mut owner.capture_failure, reason);
+                    return Err(reason);
+                }
+            };
+            if old_encoded == encoded {
                 return Ok(NativeAppendAck::Unchanged);
             }
+            Self::record_lease_capture_failure(
+                &mut owner.capture_failure,
+                NativeUnavailable::ConflictingObservation,
+            );
             lease.unavailable(NativeUnavailable::ConflictingObservation);
             return Err(NativeUnavailable::ConflictingObservation);
         }
         // Guard pre-issued leases against writing under an active unavailable latch or pending
         // reload: never bypass known-bad states or overwrite them with Indeterminate (Finding 1/3).
         if let Some(reason) = self.state.native.unavailable {
+            Self::record_lease_capture_failure(&mut owner.capture_failure, reason);
             lease.unavailable(reason);
             return Err(reason);
         }
         if self.state.native.reload_after_reject {
+            Self::record_lease_capture_failure(
+                &mut owner.capture_failure,
+                NativeUnavailable::Indeterminate,
+            );
             return Err(NativeUnavailable::Indeterminate);
         }
         if !attempt.admitted && !owner.admitted {
-            let pending_bytes = owner
-                .pending
-                .iter()
-                .try_fold(encoded.len() as u64, |total, item| {
-                    total.checked_add(
-                        encode_native(item.as_ref(), NATIVE_RESPONSE_BYTES)
-                            .ok()?
-                            .len() as u64,
-                    )
-                })
-                .ok_or(NativeUnavailable::Capacity)?;
+            let Some(pending_bytes) =
+                owner
+                    .pending
+                    .iter()
+                    .try_fold(encoded.len() as u64, |total, item| {
+                        total.checked_add(
+                            encode_native(item.as_ref(), NATIVE_RESPONSE_BYTES)
+                                .ok()?
+                                .len() as u64,
+                        )
+                    })
+            else {
+                Self::record_lease_capture_failure(
+                    &mut owner.capture_failure,
+                    NativeUnavailable::Capacity,
+                );
+                return Err(NativeUnavailable::Capacity);
+            };
             if pending_bytes > NATIVE_CONTROL_BYTES {
+                Self::record_lease_capture_failure(
+                    &mut owner.capture_failure,
+                    NativeUnavailable::Capacity,
+                );
                 return Err(NativeUnavailable::Capacity);
             }
             owner.pending.push(attempt);
@@ -1289,6 +1380,7 @@ impl ChatStateActor {
                 std::sync::Arc::new(candidate)
             }
             Err(reason) => {
+                Self::record_lease_capture_failure(&mut owner.capture_failure, reason);
                 lease.unavailable(reason);
                 self.fail_native_known_bad(reason, false);
                 return Err(reason);
@@ -1359,7 +1451,15 @@ impl ChatStateActor {
                         candidate.pending_primary(&lease, &attempts, &self.state.conversation)
                     });
                 match installed {
-                    Ok(pending) => owner.primary_pending = pending,
+                    Ok(pending) => {
+                        owner.primary_pending = pending;
+                        if owner
+                            .capture_failure
+                            .is_some_and(Self::is_clearable_io_reason)
+                        {
+                            owner.capture_failure = None;
+                        }
+                    }
                     Err(reason) => {
                         tracing::warn!(
                             site = "capture_install",
@@ -1370,6 +1470,9 @@ impl ChatStateActor {
                         // C6: disk already advanced to `candidate.record.generation`, so reload
                         // disk for compaction, but NEVER clear `unavailable` (even for
                         // `Indeterminate` — preserves `InstallFailClosed`).
+                        if let Some(owner) = self.state.native.leases.get_mut(&lease.ordinal()) {
+                            Self::record_lease_capture_failure(&mut owner.capture_failure, reason);
+                        }
                         self.fail_native_known_bad(reason, true);
                         lease.unavailable(reason);
                         return Err(reason);
@@ -1382,16 +1485,62 @@ impl ChatStateActor {
                 Ok(NativeAppendAck::Applied { generation, digest })
             }
             Ok(Ok(Err(reason))) => {
+                if let Some(owner) = self.state.native.leases.get_mut(&lease.ordinal()) {
+                    Self::record_lease_capture_failure(&mut owner.capture_failure, reason);
+                }
                 self.fail_native_io(reason, true);
                 lease.unavailable(reason);
                 Err(reason)
             }
             _ => {
+                if let Some(owner) = self.state.native.leases.get_mut(&lease.ordinal()) {
+                    Self::record_lease_capture_failure(
+                        &mut owner.capture_failure,
+                        NativeUnavailable::Indeterminate,
+                    );
+                }
                 self.fail_native_io(NativeUnavailable::Indeterminate, true);
                 lease.unavailable(NativeUnavailable::Indeterminate);
                 Err(NativeUnavailable::Indeterminate)
             }
         }
+    }
+
+    pub(super) fn native_primary_capture_status(
+        &self,
+        lease: &xai_grok_sampling_types::conversation::native_search_history::NativeCaptureLease,
+        expects_primary: bool,
+    ) -> Result<(), xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable>
+    {
+        use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
+        if let Some(reason) = self.state.native.unavailable {
+            return Err(reason);
+        }
+        if self.state.native.reload_after_reject {
+            return Err(NativeUnavailable::Indeterminate);
+        }
+        let Some(owner) = self.state.native.leases.get(&lease.ordinal()) else {
+            if !expects_primary && !lease.is_unavailable() && lease.is_finished() {
+                return Ok(());
+            }
+            return Err(if lease.is_unavailable() {
+                NativeUnavailable::Indeterminate
+            } else {
+                NativeUnavailable::StaleHistory
+            });
+        };
+        if !owner.capability.same_lease(lease)
+            || self.state.native.lineage.as_deref() != Some(lease.lineage())
+        {
+            return Err(NativeUnavailable::StaleHistory);
+        }
+        if let Some(reason) = owner.capture_failure {
+            return Err(reason);
+        }
+        if expects_primary && owner.primary_pending.is_none() {
+            return Err(NativeUnavailable::Indeterminate);
+        }
+        Ok(())
     }
 
     pub(super) async fn resolve_native_primary(
@@ -1426,6 +1575,7 @@ impl ChatStateActor {
             };
         }
         let pending = owner.primary_pending.clone();
+        let capture_failure = owner.capture_failure;
         let refusal = self.state.native.unavailable.or_else(|| {
             self.state
                 .native
@@ -1449,7 +1599,7 @@ impl ChatStateActor {
             lease.unavailable(reason);
             return Err(reason);
         }
-        let pending = pending.ok_or(NativeUnavailable::StaleHistory)?;
+        let pending = pending.ok_or(capture_failure.unwrap_or(NativeUnavailable::StaleHistory))?;
         if decision == NativePrimaryDecision::Committed && !pending.authorized() {
             return Err(NativeUnavailable::Cancelled);
         }

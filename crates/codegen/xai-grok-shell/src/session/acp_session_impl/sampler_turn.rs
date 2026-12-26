@@ -381,7 +381,8 @@ impl PreparedTurnTools {
 }
 
 pub(super) struct PrimaryNativeReceipt {
-    lease: xai_grok_sampling_types::conversation::native_search_history::NativeCaptureLease,
+    pub(super) lease:
+        xai_grok_sampling_types::conversation::native_search_history::NativeCaptureLease,
     phase: u64,
 }
 
@@ -3460,10 +3461,17 @@ impl SessionActor {
             Ok(Ok(_)) => {}
             Ok(Err(reason)) => {
                 receipt.lease.unavailable(reason);
+                if !matches!(
+                    reason,
+                    NativeUnavailable::StaleHistory | NativeUnavailable::Cancelled
+                ) {
+                    self.pin_native_hold_for_owning_turn().await;
+                }
                 tracing::warn!(?reason, "native primary resolution unavailable");
             }
             Err(_) => {
                 receipt.lease.unavailable(NativeUnavailable::Indeterminate);
+                self.pin_native_hold_for_owning_turn().await;
                 tracing::warn!("native primary resolution acknowledgement timed out");
                 xai_grok_telemetry::unified_log::warn(
                     "shell.native_history.timeout",

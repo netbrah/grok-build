@@ -14885,7 +14885,7 @@ async fn u6b_n12_u66_scoped_turn_end() -> Value {
     assert_eq!(error.data.as_ref().and_then(|data| data.get("code")),
         Some(&json!("native_history_read_refused")), "H6_N12_QUALIFIED_OWNED_REFUSAL");
     let read = fx.session.actor.chat_state_handle.read_native_history().await;
-    assert_eq!(read.as_ref().err(), Some(&k2_history::NativeUnavailable::Indeterminate),
+    assert!(matches!(read.as_ref(), Ok(recovered) if recovered.checkpoint.is_some()),
         "H6_N12_CHECKPOINT_INDETERMINATE");
     u6_observe(json!({"stage":"N12 checkpoint before turn-end progress",
         "native_unavailable":"Indeterminate","error_code":"native_history_read_refused",
@@ -14918,7 +14918,7 @@ async fn u6b_n12_u66_scoped_turn_end() -> Value {
         keys.iter().map(|entry| &entry["key"]).collect::<Vec<_>>(), "H6_N12_SETTLED_OR_REPORTED");
     let (mut next, _next_stop) = u6b_u66_next_prompt(fx, PROMPT, "H6_N12_ORDER").await;
     let read = fx.session.actor.chat_state_handle.read_native_history().await;
-    assert_eq!(read.as_ref().err(), Some(&k2_history::NativeUnavailable::Indeterminate),
+    assert!(matches!(read.as_ref(), Ok(recovered) if recovered.checkpoint.is_some()),
         "H6_N12_STILL_UNREADABLE_AT_RELEASE");
     let bodies = k2lg_n_bodies(&fx.server);
     let body = bodies.last().expect("H6_N12_NEXT_ACTUAL_REQUEST");
@@ -18469,7 +18469,7 @@ async fn u6b_n11_u67_peer_at_flush() -> Value {
     assert_eq!(error.data.as_ref().and_then(|data| data.get("code")),
         Some(&json!("native_history_read_refused")), "H6_N11_PEER_FLUSH_QUALIFIED_ERROR");
     let read = fx.session.actor.chat_state_handle.read_native_history().await;
-    assert_eq!(read.as_ref().err(), Some(&k2_history::NativeUnavailable::Indeterminate),
+    assert!(matches!(read.as_ref(), Ok(recovered) if recovered.checkpoint.is_some()),
         "H6_N11_PEER_FLUSH_UNAVAILABLE_PRECONDITION");
     fx.session.actor.state.lock().await.notifications_suppressed = true;
     let (processed, acknowledgement) = tokio::sync::oneshot::channel();
@@ -18653,7 +18653,7 @@ async fn u6b_n12_u67_band_extension() -> Value {
     assert_eq!(error.data.as_ref().and_then(|data| data.get("code")),
         Some(&json!("native_history_read_refused")), "H6_N12_QUALIFIED_OWNED_REFUSAL");
     let read = fx.session.actor.chat_state_handle.read_native_history().await;
-    assert_eq!(read.as_ref().err(), Some(&k2_history::NativeUnavailable::Indeterminate),
+    assert!(matches!(read.as_ref(), Ok(recovered) if recovered.checkpoint.is_some()),
         "H6_N12_CHECKPOINT_INDETERMINATE");
     u6_observe(json!({"stage":"N12 checkpoint before turn-end progress",
         "native_unavailable":"Indeterminate","error_code":"native_history_read_refused",
@@ -18702,7 +18702,7 @@ async fn u6b_n12_u67_band_extension() -> Value {
         .expect("H6_N12_NEXT_RUNNING_OWNER").handle.clone();
     let _next_stop = K0Abort(handle);
     let read = fx.session.actor.chat_state_handle.read_native_history().await;
-    assert_eq!(read.as_ref().err(), Some(&k2_history::NativeUnavailable::Indeterminate),
+    assert!(matches!(read.as_ref(), Ok(recovered) if recovered.checkpoint.is_some()),
         "H6_N12_STILL_UNREADABLE_AT_RELEASE");
     let bodies = k2lg_n_bodies(&fx.server);
     let text = u6_body_text(bodies.last().expect("H6_N12_NEXT_ACTUAL_REQUEST"));

@@ -1276,6 +1276,14 @@ impl ChatStateActor {
                 let result = self.resolve_native_primary(lease, decision).await;
                 let _ = reply.send(result);
             }
+            ChatStateCommand::NativePrimaryCaptureStatus {
+                lease,
+                expects_primary,
+                reply,
+            } => {
+                let result = self.native_primary_capture_status(&lease, expects_primary);
+                let _ = reply.send(result);
+            }
             ChatStateCommand::NativeSourceUnretained { reply } => {
                 let blocked = self
                     .state
@@ -1302,24 +1310,12 @@ impl ChatStateActor {
                 let _ = reply.send(result);
             }
             ChatStateCommand::ReadNativeHistory { reply } => {
-                let result = if let Some(reason) = self.state.native.unavailable {
-                    Err(reason)
-                } else if self.state.native.reload_after_reject {
-                    // q2: transient; memory may lag the disk. Does not set `unavailable`.
-                    Err(xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Indeterminate)
-                } else if let Some(checkpoint) = &self.state.native.checkpoint
-                    && let Err(reason) = checkpoint.matches_history(&self.state.conversation)
-                {
-                    Err(reason)
-                } else if let Some(lineage) = &self.state.native.lineage {
-                    Ok(crate::persistence::native::NativeRead {
-                        lineage: lineage.clone(),
-                        checkpoint: self.state.native.checkpoint.clone(),
-                    })
-                } else {
-                    Err(xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Persistence)
-                };
+                let result = self.read_native_history_result();
                 let _ = reply.send(result);
+            }
+            ChatStateCommand::ReadNativeHistoryWithEpoch { reply } => {
+                let result = self.read_native_history_result();
+                let _ = reply.send((result, self.state.native.unavailable_epoch));
             }
             ChatStateCommand::PushUserMessageWithRepairReason { item, reason } => {
                 self.push_user_message_with_repair_reason(item, reason);

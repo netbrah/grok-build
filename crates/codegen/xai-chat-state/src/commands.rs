@@ -624,6 +624,16 @@ pub enum ChatStateCommand {
             >,
         >,
     },
+    NativePrimaryCaptureStatus {
+        lease: xai_grok_sampling_types::conversation::native_search_history::NativeCaptureLease,
+        expects_primary: bool,
+        reply: oneshot::Sender<
+            Result<
+                (),
+                xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+            >,
+        >,
+    },
     ReadNativeHistory {
         reply: oneshot::Sender<
             Result<
@@ -631,6 +641,15 @@ pub enum ChatStateCommand {
                 xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
             >,
         >,
+    },
+    ReadNativeHistoryWithEpoch {
+        reply: oneshot::Sender<(
+            Result<
+                crate::persistence::native::NativeRead,
+                xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+            >,
+            u64,
+        )>,
     },
     /// Read the checkpoint from disk and install it when one is present.
     /// `Ok(false)` means the read succeeded and disk has no checkpoint.

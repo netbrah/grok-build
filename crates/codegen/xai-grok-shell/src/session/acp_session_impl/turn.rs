@@ -4304,6 +4304,34 @@ impl SessionActor {
                         _ => None,
                     })
                     .collect();
+            if native_requirement
+                == xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Selected
+                && let Some(lease) = primary_receipt.as_ref().map(|receipt| receipt.lease.clone())
+            {
+                let expects_primary = response
+                    .items
+                    .iter()
+                    .any(|item| matches!(item, ConversationItem::Discovery { .. }));
+                if let Err(reason) = self
+                    .chat_state_handle
+                    .native_primary_capture_status(lease.clone(), expects_primary)
+                    .await
+                {
+                    // Fence off any not-yet-delivered Attempt still queued in `sampler_event_rx`
+                    // so it cannot later write a stranded `"Pending"` primary after this early return.
+                    lease.finish();
+                    self.resolve_primary_native(
+                        primary_receipt,
+                        xai_chat_state::persistence::native::NativePrimaryDecision::Rejected,
+                    )
+                    .await;
+                    self.pin_native_hold_for_owning_turn().await;
+                    return Err(crate::sampling::error::local_error(
+                        "native_history_read_refused",
+                        format!("native history read refused: {reason:?}"),
+                    ));
+                }
+            }
             let record_response_span = xai_grok_telemetry::region::Region::from_span(
                 tracing::info_span!("turn.record_response", item_count = response_item_count),
             );

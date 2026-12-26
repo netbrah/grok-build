@@ -240,6 +240,10 @@ pub mod native {
         pub lineage: Option<String>,
         pub checkpoint: Option<Arc<NativeCheckpoint>>,
         pub unavailable: Option<NativeUnavailable>,
+        /// Monotonic count of transitions into native unavailability (both clearable and
+        /// known-bad). Allows owning-turn hold latches to observe that native continuity degraded
+        /// during the turn even after round 2's FIFO reload clears `unavailable = None`.
+        pub unavailable_epoch: u64,
         /// True only when `unavailable` was set from `None` by a clearable unknown-outcome
         /// failure (`Indeterminate`, see `is_clearable_io_reason`), never by a known-bad reason
         /// (including pre-publish `Persistence`) or post-ack install failure. Decouples disk
@@ -2374,6 +2378,7 @@ pub mod native {
         pub publication: NativePrimaryPublication,
         pub primary_pending: Option<NativePrimaryPending>,
         pub primary_decision: Option<NativePrimaryDecision>,
+        pub capture_failure: Option<NativeUnavailable>,
         pub origin: Option<serde_json::Value>,
         pub receipt: Option<String>,
     }

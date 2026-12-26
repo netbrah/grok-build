@@ -929,3 +929,496 @@ fn selected_catalog_resumed_session_first_commit_bounds_its_barriers_with_300_to
         "the resumed commit synced a directory per dependency: {first:?}"
     );
 }
+
+/// Hold-boost end-to-end regression on a Selected Messages row:
+/// 1. Dropping the capture ack (`Indeterminate`) while disk commits triggers round 2's FIFO
+///    re-read recovery (`read_native_history().await` clears `unavailable` and returns `Ok`
+///    with no remaining `Pending` primary).
+/// 2. The owned turn refuses cleanly (`native_history_read_refused`), does NOT execute the
+///    uncommitted client tool call, does NOT push unlinked `Discovery` items into chat state,
+///    and does NOT release held harness content early.
+/// 3. Turn-end `flush_stranded_interjections` retains all held items + late resident in custody
+///    with original arrival keys preserved and emits `retained_view_unavailable`.
+/// 4. The next prompt — ALSO on a Selected row — sends cleanly WITHOUT `InvalidHistory`,
+///    releases every held item once, in arrival-key order, after the new user prompt, empties
+///    custody and latch, and leaves compaction working.
+#[test]
+fn hold_boost_dropped_capture_ack_recovers_retains_held_inputs_and_next_selected_avoids_invalid_history() {
+    run_hold_boost_dropped_capture_ack_scenario(None);
+}
+
+/// Regression for the 5 s `STREAM_DRAIN_TIMEOUT` vs 6 s capture-wait race: when the capture
+/// ack drop occurs after `STREAM_DRAIN_TIMEOUT` (5.4 s) while `receipt.lease.is_unavailable()`
+/// is still `false`, `turn.rs` must still synchronize on `native_primary_capture_status`,
+/// refuse before pushing unlinked `Discovery` items, and keep held harness content in custody
+/// across round 2's reload clear via `unavailable_epoch`.
+#[test]
+fn hold_boost_slow_dropped_capture_ack_past_stream_drain_timeout_retains_and_avoids_invalid_history() {
+    run_hold_boost_dropped_capture_ack_scenario(Some(std::time::Duration::from_millis(5_400)));
+}
+
+fn run_hold_boost_dropped_capture_ack_scenario(drop_delay: Option<std::time::Duration>) {
+    use super::interjection::HeldSource;
+    const HUMAN: &str = "HOLD_BOOST held human interjection";
+    const DEFERRED: &str = "HOLD_BOOST held deferred followup";
+    const STATIONARITY: &str = "HOLD_BOOST held stationarity reminder";
+    const LATE_RESIDENT: &str = "HOLD_BOOST late resident before turn end";
+    const NEXT_PROMPT: &str = "HOLD_BOOST next selected prompt after recovery";
+
+    crate::session::acp_session::switch_projection::ROW_SELECTOR_OPT_IN.sync_scope((), move || {
+        super::length_salvage_tests::block_on_session(move || {
+            super::length_salvage_tests::current_thread_local(async move {
+                let server = MockInferenceServer::start().await.unwrap();
+                server.enqueue_response(
+                    "/v1/messages",
+                    native_history_script(catalog_first_response()),
+                );
+                server.enqueue_response(
+                    "/v1/messages",
+                    super::length_salvage_tests::messages_stop_sse("recovered selected turn ok"),
+                );
+
+                // Build a Selected Messages session whose persistence channel commits the first
+                // `PersistNativeCheckpointAndAck` cleanly to disk and then drops its ack reply
+                // (same Indeterminate fault model as `n12_drop_next_native_ack`).
+                let directory = tempfile::tempdir().unwrap();
+                let config = xai_grok_sampler::SamplerConfig {
+                    base_url: server.url(),
+                    model: "test".into(),
+                    api_key: Some("test-key".into()),
+                    api_backend: xai_grok_sampler::ApiBackend::Messages,
+                    max_completion_tokens: Some(4096),
+                    max_retries: Some(0),
+                    ..Default::default()
+                };
+                let info = crate::session::info::Info {
+                    id: acp::SessionId::new(format!(
+                        "hold-boost-{}",
+                        directory.path().file_name().unwrap().to_string_lossy()
+                    )),
+                    cwd: "/tmp".into(),
+                };
+                let persistence = crate::session::persistence::new_with_explicit_dir(
+                    &info,
+                    directory.path().to_path_buf(),
+                    acp::ModelId::new("test"),
+                    xai_grok_sampler::SamplingClient::new(config.clone()).unwrap(),
+                    "test".into(),
+                    crate::session::persistence::ExplicitSessionOpen::New {
+                        identity: None,
+                        next_trace_turn: None,
+                    },
+                )
+                .await
+                .unwrap();
+
+                let drop_next_checkpoint_ack =
+                    Arc::new(std::sync::atomic::AtomicBool::new(true));
+                let dropped_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let (proxy_tx, mut proxy_rx) =
+                    tokio::sync::mpsc::unbounded_channel::<PersistenceMsg>();
+                let real_tx = persistence.tx.clone();
+                let drop_flag = drop_next_checkpoint_ack.clone();
+                let dropped_counter = dropped_count.clone();
+                let mut tasks = Vec::new();
+                tasks.push(tokio::task::spawn_local(async move {
+                    while let Some(msg) = proxy_rx.recv().await {
+                        match msg {
+                            PersistenceMsg::PersistNativeCheckpointAndAck {
+                                write,
+                                pending,
+                                respond_to,
+                            } if drop_flag.swap(false, std::sync::atomic::Ordering::SeqCst) => {
+                                let (disk_tx, disk_rx) = tokio::sync::oneshot::channel();
+                                real_tx
+                                    .send(PersistenceMsg::PersistNativeCheckpointAndAck {
+                                        write,
+                                        pending,
+                                        respond_to: disk_tx,
+                                    })
+                                    .unwrap();
+                                let actual = disk_rx.await.unwrap();
+                                assert!(
+                                    actual.is_ok(),
+                                    "real adapter must commit before dropping ack: {actual:?}"
+                                );
+                                if let Some(delay) = drop_delay {
+                                    tokio::time::sleep(delay).await;
+                                }
+                                dropped_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                drop(respond_to);
+                            }
+                            other => {
+                                let _ = real_tx.send(other);
+                            }
+                        }
+                    }
+                }));
+
+                let (gateway_tx, mut gateway_rx) = tokio::sync::mpsc::unbounded_channel();
+                tasks.push(tokio::task::spawn_local(async move {
+                    while let Some(message) = gateway_rx.recv().await {
+                        if let xai_acp_lib::AcpClientMessage::SessionNotification(args) = message {
+                            let _ = args.response_tx.send(Ok(()));
+                        }
+                    }
+                }));
+                let (mut actor_owned, _) = create_test_actor_with_chat_persistence(
+                    0,
+                    256_000,
+                    85,
+                    gateway_tx,
+                    persistence.tx.clone(),
+                    Box::new(crate::session::chat_persistence::ChannelChatPersistence::new(
+                        proxy_tx,
+                    )),
+                )
+                .await;
+                actor_owned.session_info = info;
+                actor_owned.max_retries = 0;
+                actor_owned.transient_retry_enabled = false;
+                actor_owned.memory.flush_config.enabled = false;
+                actor_owned.memory.dream_config.enabled = false;
+                actor_owned.memory.save_on_end = false;
+                let (manager, _models) = manager_with_entries();
+                let mut entry = super::support::entry_with_search_flag("test", true);
+                entry.info.api_backend = xai_grok_sampling_types::ApiBackend::Messages;
+                entry.api_base_url = Some(server.url());
+                entry.api_key = Some("test-key".into());
+                manager.insert_test_entry("test", entry);
+                manager.set_current_model_id(acp::ModelId::new("test"));
+                actor_owned.models_manager = manager;
+                let mut sampling = actor_owned
+                    .chat_state_handle
+                    .get_sampling_config()
+                    .await
+                    .unwrap();
+                sampling.base_url = server.url();
+                sampling.model = "test".into();
+                sampling.api_backend = xai_grok_sampling_types::ApiBackend::Messages;
+                sampling.max_completion_tokens = Some(4096);
+                sampling.max_retries = Some(0);
+                sampling.supports_search_tool = true;
+                actor_owned.chat_state_handle.update_sampling_config(sampling);
+                let mut credentials = actor_owned.chat_state_handle.get_credentials().await;
+                credentials.api_key = Some("test-key".into());
+                actor_owned.chat_state_handle.update_credentials(credentials);
+                let (sampler_tx, mut sampler_rx) = tokio::sync::mpsc::unbounded_channel();
+                actor_owned.sampler_handle = xai_grok_sampler::SamplerActor::spawn(
+                    config,
+                    xai_grok_sampler::RetryPolicy {
+                        max_retries: 0,
+                        ..Default::default()
+                    },
+                    sampler_tx,
+                );
+                actor_owned.attach_non_interactive.set(true);
+                actor_owned.mcp_state.lock().await.finish_init();
+                actor_owned.mcp_state.lock().await.complete_init();
+                let executions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let schema = json!({"type":"object","properties":{"target":{"type":"string"}},
+                    "required":["target"],"additionalProperties":false});
+                actor_owned
+                    .agent
+                    .borrow()
+                    .tool_bridge()
+                    .register_mcp_tools(
+                        "catalog__lookup".into(),
+                        U5aClientTool {
+                            name: "catalog__lookup",
+                            kind: xai_grok_tools::types::tool::ToolKind::Other,
+                            executions: executions.clone(),
+                        },
+                        Some(schema),
+                    )
+                    .unwrap();
+                actor_owned
+                    .workspace_ops
+                    .bind_local_session(
+                        &actor_owned.session_id_string(),
+                        actor_owned.tool_context.cwd.as_path().to_path_buf(),
+                        actor_owned.tool_context.hunk_tracker_handle.clone(),
+                        actor_owned.agent.borrow().tool_bridge().toolset(),
+                        None,
+                    )
+                    .unwrap();
+                let actor = Arc::new(actor_owned);
+                let drainer = actor.clone();
+                tasks.push(tokio::task::spawn_local(async move {
+                    while let Some(event) = sampler_rx.recv().await {
+                        drainer.handle_sampling_event(event).await;
+                    }
+                }));
+
+                // Install running task for Turn 1 and arm the native hold latch.
+                let holder1 = tokio::task::spawn_local(std::future::pending::<()>());
+                let epoch1 = actor.turn_report.start_next_turn();
+                {
+                    let mut state = actor.state.lock().await;
+                    state.running_task = Some(AgentTask::new_at_epoch(
+                        "hold-boost-turn-1",
+                        epoch1,
+                        holder1.abort_handle(),
+                    ));
+                }
+                actor.arm_native_hold_latch().await;
+
+                // Queue held inputs while latched (checkpoint is None -> unavailable view ->
+                // held immediately, matching live/unavailable hold semantics).
+                actor
+                    .pending_interjections
+                    .push(PendingInterjection {
+                        text: HUMAN.into(),
+                        attachments: Vec::new(),
+                    });
+                assert!(
+                    !actor.drain_interjections_at_safe_point().await,
+                    "human interjection must be held in custody"
+                );
+                actor
+                    .hold_or_push_user_item(
+                        ConversationItem::system_reminder(DEFERRED),
+                        HeldSource::DeferredFollowUp,
+                    )
+                    .await
+                    .unwrap();
+                actor
+                    .hold_or_push_user_item(
+                        ConversationItem::system_reminder(STATIONARITY),
+                        HeldSource::StationarityReminder,
+                    )
+                    .await
+                    .unwrap();
+                actor
+                    .pending_interjections
+                    .push(PendingInterjection {
+                        text: LATE_RESIDENT.into(),
+                        attachments: Vec::new(),
+                    });
+
+                // Record expected arrival keys (custody + late resident).
+                let mut expected_keys: Vec<u64> = {
+                    let state = actor.state.lock().await;
+                    state
+                        .message_delivery
+                        .held_input
+                        .entries
+                        .iter()
+                        .map(|e| e.key.as_u64())
+                        .collect()
+                };
+                expected_keys.extend(
+                    actor
+                        .pending_interjections
+                        .release_view(
+                            xai_interjection_core::events::next_occurrence(),
+                            |_| true,
+                        )
+                        .iter()
+                        .map(|(k, _)| k.as_u64()),
+                );
+                expected_keys.sort_unstable();
+                assert_eq!(expected_keys.len(), 4);
+
+                // Run Turn 1: capture ack drops (`Indeterminate`), disk commits.
+                let turn1 = run_native_history_prompt(
+                    &actor,
+                    "look the row up in the catalog",
+                    "hold-boost-turn-1",
+                )
+                .await;
+                assert_eq!(
+                    dropped_count.load(std::sync::atomic::Ordering::SeqCst),
+                    1,
+                    "capture checkpoint ack must have been dropped once"
+                );
+                assert_eq!(
+                    catalog_error_field(&turn1, "code"),
+                    "native_history_read_refused",
+                    "Turn 1 must refuse cleanly, not InvalidHistory: code={} msg={}",
+                    catalog_error_field(&turn1, "code"),
+                    catalog_error_field(&turn1, "message")
+                );
+                assert_eq!(
+                    executions.load(std::sync::atomic::Ordering::SeqCst),
+                    0,
+                    "client tool must not execute after capture failure"
+                );
+
+                // Round 2 recovery: FIFO re-read clears `Indeterminate` and C4 rejects orphan.
+                let (recovered, epoch_after) = actor
+                    .chat_state_handle
+                    .read_native_history_with_epoch()
+                    .await;
+                let recovered = recovered
+                    .expect("round 2 FIFO re-read must clear Indeterminate and recover");
+                assert!(
+                    epoch_after > 0,
+                    "unavailable_epoch must have advanced after Indeterminate + reload clear"
+                );
+                let cp = recovered.checkpoint.expect("recovered checkpoint");
+                assert!(
+                    !cp.ledger.transitions.iter().any(|t| {
+                        t.get("primary_resolution").and_then(|v| v.as_str()) == Some("Pending")
+                    }),
+                    "C4 must leave no orphan Pending primary"
+                );
+
+                // Even after round 2 cleared `unavailable = None`, another safe-point drain on
+                // the owning turn MUST still hold (no early release) via `unavailable_epoch` /
+                // `retain_for_turn`.
+                assert!(
+                    !actor.drain_interjections_at_safe_point().await,
+                    "safe-point drain on owning turn after round 2 clear must NOT release early"
+                );
+
+                // Zero early release & zero unlinked Discovery items in conversation!
+                let conv_after_t1 = actor.chat_state_handle.get_conversation().await;
+                for needle in [HUMAN, DEFERRED, STATIONARITY, LATE_RESIDENT] {
+                    assert!(
+                        !conv_after_t1
+                            .iter()
+                            .any(|item| item.text_content().contains(needle)),
+                        "held item `{needle}` must NOT be released early into conversation"
+                    );
+                }
+                assert!(
+                    !conv_after_t1
+                        .iter()
+                        .any(|item| matches!(item, ConversationItem::Discovery { .. })),
+                    "uncommitted Discovery items must NOT enter conversation"
+                );
+
+                // Turn 1 ends -> flush_stranded_interjections retains all 4 items in custody
+                // and emits `retained_view_unavailable`.
+                holder1.abort();
+                actor.state.lock().await.running_task = None;
+                let flushed = actor.flush_stranded_interjections().await;
+                assert_eq!(flushed, 0, "custody must retain items, not flush them as prompts");
+                {
+                    let state = actor.state.lock().await;
+                    let mut retained_keys: Vec<u64> = state
+                        .message_delivery
+                        .held_input
+                        .entries
+                        .iter()
+                        .map(|e| e.key.as_u64())
+                        .collect();
+                    retained_keys.sort_unstable();
+                    assert_eq!(
+                        retained_keys, expected_keys,
+                        "all 4 held/resident keys must remain in custody at turn end"
+                    );
+                }
+                assert!(
+                    actor.pending_interjections.is_empty(),
+                    "late resident must be folded into custody at turn end"
+                );
+
+                // Verify `retained_view_unavailable` host record was persisted.
+                let (respond_to, ack) = tokio::sync::oneshot::channel();
+                persistence
+                    .tx
+                    .send(PersistenceMsg::FlushAndAck { respond_to })
+                    .unwrap();
+                ack.await.unwrap().unwrap();
+                let updates = tokio::fs::read_to_string(
+                    directory.path().join("updates.jsonl"),
+                )
+                .await
+                .unwrap();
+                assert!(
+                    updates.contains("retained_view_unavailable"),
+                    "turn-end retention must emit retained_view_unavailable host record"
+                );
+
+                // Turn 2 (ALSO on a Selected row!): must succeed WITHOUT InvalidHistory,
+                // releasing all 4 held items once, in arrival-key order, after NEXT_PROMPT.
+                let holder2 = tokio::task::spawn_local(std::future::pending::<()>());
+                let epoch2 = actor.turn_report.start_next_turn();
+                {
+                    let mut state = actor.state.lock().await;
+                    state.running_task = Some(AgentTask::new_at_epoch(
+                        "hold-boost-turn-2",
+                        epoch2,
+                        holder2.abort_handle(),
+                    ));
+                }
+                let turn2 =
+                    run_native_history_prompt(&actor, NEXT_PROMPT, "hold-boost-turn-2").await;
+                holder2.abort();
+                assert!(
+                    turn2.is_ok(),
+                    "next Selected prompt after recovery must succeed without InvalidHistory: code={} msg={}",
+                    catalog_error_field(&turn2, "code"),
+                    catalog_error_field(&turn2, "message")
+                );
+
+                let sent: Vec<_> = server
+                    .requests()
+                    .into_iter()
+                    .filter(|r| r.path == "/v1/messages")
+                    .collect();
+                assert_eq!(sent.len(), 2, "exactly 2 HTTP requests (Turn 1 + Turn 2)");
+                let t2_body = sent[1].body.as_ref().unwrap();
+                let t2_text: String = t2_body["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .flat_map(|m| m["content"].as_array().into_iter().flatten())
+                    .filter_map(|p| p["text"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let prompt_at = t2_text
+                    .find(NEXT_PROMPT)
+                    .expect("NEXT_PROMPT must be in Turn 2 request");
+                let mut positions = Vec::new();
+                for needle in [HUMAN, DEFERRED, STATIONARITY, LATE_RESIDENT] {
+                    assert_eq!(
+                        t2_text.matches(needle).count(),
+                        1,
+                        "held item `{needle}` must appear exactly once in Turn 2"
+                    );
+                    let pos = t2_text.find(needle).unwrap();
+                    assert!(
+                        pos > prompt_at,
+                        "held item `{needle}` must appear after NEXT_PROMPT"
+                    );
+                    positions.push(pos);
+                }
+                assert!(
+                    positions.windows(2).all(|w| w[0] < w[1]),
+                    "held items must be released in arrival-key order: {positions:?}"
+                );
+                {
+                    let state = actor.state.lock().await;
+                    assert!(
+                        state.message_delivery.held_input.entries.is_empty()
+                            && state.message_delivery.held_input.latch.is_none(),
+                        "custody and latch must be empty after release"
+                    );
+                }
+
+                // Compaction also succeeds cleanly after recovery!
+                let snap = xai_chat_state::CompactionSnapshot::of(
+                    &actor.chat_state_handle.get_conversation().await,
+                );
+                assert_eq!(
+                    actor
+                        .chat_state_handle
+                        .install_compaction(
+                            vec![ConversationItem::user("[compacted after hold-boost recovery]")],
+                            snap,
+                        )
+                        .await,
+                    xai_chat_state::CompactionInstall::Installed,
+                    "compaction must succeed cleanly after recovery"
+                );
+                for task in tasks {
+                    task.abort();
+                }
+                drop(persistence);
+            });
+        });
+    });
+}
