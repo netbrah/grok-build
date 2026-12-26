@@ -21,14 +21,7 @@ pub(crate) async fn carry_over_legacy_memory_into_v2(
     legacy_root: &Path,
     access: Arc<V2MemoryAccessPolicy>,
 ) {
-    let Some(workspace_dir_name) = storage
-        .workspace_dir()
-        .file_name()
-        .and_then(|name| name.to_str())
-        .map(str::to_owned)
-    else {
-        return;
-    };
+    let workspace_dir_name = storage.legacy_workspace_name();
     let mut scopes = vec![(storage.global_dir().to_path_buf(), V2MemoryScope::Global)];
     if !storage.is_ephemeral() {
         scopes.push((

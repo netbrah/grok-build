@@ -225,6 +225,10 @@ mod batch_memory_dream;
 mod goal_support;
 #[path = "acp_session_impl/memory_capture.rs"]
 mod memory_capture;
+#[path = "acp_session_impl/memory_route.rs"]
+pub(super) mod memory_route;
+#[path = "acp_session_impl/memory_embedding.rs"]
+mod memory_embedding;
 #[path = "acp_session_impl/memory_carryover.rs"]
 mod memory_carryover;
 #[path = "acp_session_impl/memory_control.rs"]
@@ -1389,6 +1393,8 @@ impl SessionActor {
             feedback: self.feedback_manager.is_enabled(),
             memory: self.memory.is_enabled() && can_read_memory,
             memory_configured: !self.memory.process_disabled
+                && !self.memory.v2_unavailable()
+                && !self.memory.is_read_only_child()
                 && (self.memory.backend_params.is_some()
                     || self.memory.configured_storage.is_some()),
             scheduler: tool_names.iter().any(|n| {

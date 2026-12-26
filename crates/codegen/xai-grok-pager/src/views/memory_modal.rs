@@ -108,6 +108,10 @@ remembered is kept on disk."
 This session's memory settings were pinned when it started, and they disable memory, so it \
 can't be turned on here. Press **s** for details."
         }
+        Some(MemoryDisabledReason::StorageUnavailable) => {
+            "**Memory storage is unavailable.** Memory v2 needs a local filesystem. \
+             Choose a local `XDG_STATE_HOME` and start a new session."
+        }
         Some(MemoryDisabledReason::NotConfigured) => {
             "\
 **Memory isn't configured.** Press **s** for details.

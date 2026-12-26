@@ -49,6 +49,10 @@ pub enum V2CarryoverError {
         actual_bytes: u64,
         limit_bytes: u64,
     },
+    #[error("memory-v2 storage access denied during legacy carry-over")]
+    Access(#[from] V2AccessError),
+    #[error("memory-v2 storage unavailable during legacy carry-over")]
+    Storage(#[from] crate::V2StorageError),
     #[error("v2 state database error during legacy carry-over")]
     Database(#[from] rusqlite::Error),
 }
@@ -79,8 +83,8 @@ pub fn default_legacy_memory_root() -> PathBuf {
 
 /// Path of the legacy curated file that corresponds to a v2 scope.
 ///
-/// Both pipelines derive the workspace directory name the same way, so the v2
-/// workspace directory name is the legacy one.
+/// Use the legacy workspace name computed from the original working
+/// directory. V2 identifies each checkout by its canonical working root.
 pub fn legacy_memory_file(
     legacy_root: &Path,
     scope: V2MemoryScope,
@@ -122,7 +126,9 @@ pub fn carry_over_legacy_memory(
     let source_hash = blake3::hash(content.as_bytes()).to_hex().to_string();
 
     let state_path = scope_dir.join("memory_state.sqlite");
-    let mut connection = JournalMode::for_db_path(&state_path).open(&state_path)?;
+    access.require_carryover_scope(scope_dir)?;
+    crate::v2_locality::check_database(&state_path)?;
+    let mut connection = JournalMode::Wal.open(&state_path)?;
     let transaction =
         connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let recorded_hash = transaction

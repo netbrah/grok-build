@@ -458,7 +458,8 @@ impl AgentBuilder {
             self.memory_global_path = Some(global_root.to_string_lossy().into_owned());
             self.memory_workspace_path = Some(workspace_root.to_string_lossy().into_owned());
         }
-        self.memory_v2_enabled = exposed && access.is_some();
+        self.memory_v2_enabled =
+            exposed && access.as_ref().is_some_and(|policy| policy.0.is_active());
         self.memory_v2_access = access;
         self
     }

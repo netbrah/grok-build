@@ -1,6 +1,8 @@
 //! Restricted memory-v2 consolidation runner and model-plan decoder.
 
+use super::memory_route::{AuxiliaryRole, MemoryRoute, capacity_error, transient};
 use super::*;
+use xai_grok_sampling_types::StopReason;
 
 const V2_DREAM_MODEL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 const V2_DREAM_MODEL_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15 * 60);
@@ -30,7 +32,15 @@ struct V2DreamPass {
     coalesced: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DreamFailure {
+    Capacity,
+    Terminal,
+    Retry,
+}
+
 struct V2DreamModelFailure {
+    kind: DreamFailure,
     class: xai_grok_telemetry::memory_telemetry::MemoryV2FailureClass,
     detail: String,
     usage: xai_grok_telemetry::memory_telemetry::MemoryV2ModelUsage,
@@ -46,6 +56,7 @@ fn classify_consolidation_error(
             MemoryV2FailureClass::Lease
         }
         V2ConsolidationError::Access(_) => MemoryV2FailureClass::AccessPolicy,
+        V2ConsolidationError::Capacity => MemoryV2FailureClass::Model,
         V2ConsolidationError::Invalid(_) => MemoryV2FailureClass::MalformedOutput,
         V2ConsolidationError::Conflict(_) | V2ConsolidationError::Convergence(_) => {
             MemoryV2FailureClass::Convergence
@@ -107,7 +118,7 @@ struct V2DreamDestination {
 
 /// Bare JSON schema for `ConversationRequest::json_schema`, mirroring `V2DreamPlan`. The sampling
 /// client adds the `{name, strict, schema}` envelope.
-fn dream_plan_schema() -> serde_json::Value {
+pub(super) fn dream_plan_schema() -> serde_json::Value {
     let strings = serde_json::json!({ "type": "array", "items": { "type": "string" } });
     let operation = |op: &str, fields: &[(&str, serde_json::Value)]| {
         let mut properties = serde_json::Map::new();
@@ -343,12 +354,7 @@ fn emit_v2_dream_lifecycle_with_usage(
 }
 
 fn parse_v2_dream_plan(response: &str) -> Result<Vec<xai_grok_memory::TopicOperation>, String> {
-    let response = response.trim();
-    let response = response
-        .strip_prefix("```json")
-        .or_else(|| response.strip_prefix("```"))
-        .unwrap_or(response);
-    let response = response.strip_suffix("```").unwrap_or(response).trim();
+    let response = crate::session::memory::v2_capture::extract_json_payload(response)?;
     let plan: V2DreamPlan =
         serde_json::from_str(response).map_err(|error| format!("invalid Dream plan: {error}"))?;
     if plan.operations.is_empty() {
@@ -427,10 +433,10 @@ impl SessionActor {
         retry_deferred: bool,
         clock: xai_grok_memory::SharedV2Clock,
     ) {
-        if !self.memory.can_expose_v2() {
+        if !self.memory.can_write_v2() || !self.memory.can_expose_v2() {
             return;
         }
-        let Some(storage) = self.memory.storage() else {
+        let Some(storage) = self.memory.writable_storage() else {
             return;
         };
         let workspace = storage.workspace_dir().to_path_buf();
@@ -489,7 +495,7 @@ impl SessionActor {
             MemoryV2Component, MemoryV2FailClosed, MemoryV2FailureClass,
         };
         let followups = v2_capture_followups(self.memory.v2_config);
-        let Some(storage) = self.memory.storage() else {
+        let Some(storage) = self.memory.writable_storage() else {
             return;
         };
         let global = storage.global_dir().to_path_buf();
@@ -562,7 +568,7 @@ impl SessionActor {
     pub(super) fn schedule_v2_dream_check_after_turn(self: &Arc<Self>) {
         if !self.memory.v2_config.can_run_automatic_dream()
             || self.startup_hints.is_subagent
-            || self.memory.storage().is_none()
+            || self.memory.writable_storage().is_none()
         {
             return;
         }
@@ -584,7 +590,7 @@ impl SessionActor {
         cancel: tokio_util::sync::CancellationToken,
         clock: xai_grok_memory::SharedV2Clock,
     ) {
-        let Some(storage) = self.memory.storage() else {
+        let Some(storage) = self.memory.writable_storage() else {
             return;
         };
         let global = storage.global_dir().to_path_buf();
@@ -678,7 +684,9 @@ impl SessionActor {
         use xai_grok_telemetry::memory_telemetry::{
             MemoryV2Component, MemoryV2FailClosed, MemoryV2FailureClass,
         };
-        if !v2_dream_invocation_enabled(self.memory.v2_config, invocation) {
+        if !self.memory.can_write_v2()
+            || !v2_dream_invocation_enabled(self.memory.v2_config, invocation)
+        {
             xai_grok_telemetry::session_ctx::log_event(MemoryV2FailClosed {
                 component: MemoryV2Component::Dream,
                 reason: MemoryV2FailureClass::Disabled,
@@ -692,13 +700,17 @@ impl SessionActor {
         let cancel_on_drop = V2DreamCancellationGuard(cancel.clone());
         let (completed_tx, completed_rx) = tokio::sync::oneshot::channel();
         let session = Arc::clone(self);
+        let route = self.memory_route(AuxiliaryRole::Consolidate).await.ok();
+        let manual = matches!(invocation, V2DreamInvocation::Manual);
         let task = xai_grok_telemetry::session_ctx::spawn_local_in_session_ctx(async move {
             let mut outcome = MemoryDreamResponse::new(MemoryDreamDisposition::Cancelled);
             loop {
                 if cancel.is_cancelled() {
                     break;
                 }
-                let pass = session.execute_v2_dream(&cancel, clock.clone()).await;
+                let pass = session
+                    .execute_v2_dream(&cancel, clock.clone(), route.as_ref(), manual)
+                    .await;
                 outcome = outcome.then(pass.outcome);
                 // Promotion can be deferred by the lease this Dream just released.
                 // Retrying here makes rollout activation converge without requiring
@@ -743,12 +755,41 @@ impl SessionActor {
         }
     }
 
+    async fn finish_batch_dream(
+        &self,
+        cancel: &tokio_util::sync::CancellationToken,
+        clock: xai_grok_memory::SharedV2Clock,
+        route: Option<&MemoryRoute>,
+        manual: bool,
+    ) -> V2DreamPass {
+        let outcome = match route {
+            Some(route)
+                if !self.memory.routes.batch_forbidden
+                    && self.memory.v2_config.rollout == crate::config::MemoryV2Rollout::Active
+                    && !cancel.is_cancelled() =>
+            {
+                self.execute_batch_v2_dream(cancel.clone(), clock, route, manual)
+                    .await
+            }
+            _ => MemoryDreamResponse::new(MemoryDreamDisposition::RetryRequired),
+        };
+        self.finish_v2_dream(
+            outcome.disposition,
+            outcome.observation_count,
+            outcome.topics_affected,
+            false,
+        )
+        .await
+    }
+
     /// Execute one claim. `coalesced` is set when a trigger that arrived during
     /// the pass requires another iteration in the same tracked caller task.
     async fn execute_v2_dream(
         &self,
         cancel: &tokio_util::sync::CancellationToken,
         clock: xai_grok_memory::SharedV2Clock,
+        route: Option<&MemoryRoute>,
+        manual: bool,
     ) -> V2DreamPass {
         use xai_grok_telemetry::memory_telemetry::{
             MemoryV2DreamDisposition, MemoryV2FailureClass,
@@ -761,20 +802,10 @@ impl SessionActor {
         if cancel.is_cancelled() {
             return cancelled(false);
         }
-        if self.memory.v2_config.batch_dream_enabled
-            && self.memory.v2_config.rollout == crate::config::MemoryV2Rollout::Active
-        {
-            let outcome = self.execute_batch_v2_dream(cancel.clone(), clock).await;
-            return self
-                .finish_v2_dream(
-                    outcome.disposition,
-                    outcome.observation_count,
-                    outcome.topics_affected,
-                    false,
-                )
-                .await;
-        }
-        let Some(storage) = self.memory.storage() else {
+        let eager_batch = self.memory.v2_config.batch_dream_enabled
+            && self.memory.v2_config.rollout == crate::config::MemoryV2Rollout::Active;
+        let automatic_route = route.filter(|_| !manual).map(|route| route.key.clone());
+        let Some(storage) = self.memory.writable_storage() else {
             return V2DreamPass {
                 outcome: MemoryDreamResponse::new(MemoryDreamDisposition::Disabled),
                 coalesced: false,
@@ -804,11 +835,12 @@ impl SessionActor {
                     now,
                     duration: V2_DREAM_MODEL_TIMEOUT.saturating_mul(2),
                 };
-                let lease = if is_shadow {
-                    store.claim_shadow(&request)?
-                } else {
-                    store.claim(&request)?
-                };
+                let lease = store.claim_for_route(
+                    &request,
+                    is_shadow,
+                    automatic_route.as_deref(),
+                    eager_batch,
+                )?;
                 let Some(lease) = lease else {
                     return Ok::<_, xai_grok_memory::V2ConsolidationError>(
                         V2DreamClaimOutcome::NoWork,
@@ -828,6 +860,11 @@ impl SessionActor {
                 }
                 let input = match guard.store().consolidation_input(guard.lease(), now) {
                     Ok(input) => input,
+                    Err(xai_grok_memory::V2ConsolidationError::Capacity) => {
+                        let (store, lease) = guard.into_parts();
+                        store.release_fresh(&lease, now, None)?;
+                        return Err(xai_grok_memory::V2ConsolidationError::Capacity);
+                    }
                     Err(error) => {
                         guard.fail_now(now, "Dream input preparation failed");
                         return Err(error);
@@ -839,6 +876,9 @@ impl SessionActor {
         .await;
         let outcome = match claimed {
             Ok(Ok(claimed)) => claimed,
+            Ok(Err(xai_grok_memory::V2ConsolidationError::Capacity)) => {
+                return self.finish_batch_dream(cancel, clock, route, manual).await;
+            }
             Ok(Err(xai_grok_memory::V2ConsolidationError::Busy)) => {
                 emit_v2_dream_lifecycle(
                     MemoryV2DreamDisposition::Busy,
@@ -879,6 +919,9 @@ impl SessionActor {
             }
         };
         let (guard, input) = match outcome {
+            V2DreamClaimOutcome::NoWork if eager_batch => {
+                return self.finish_batch_dream(cancel, clock, route, manual).await;
+            }
             V2DreamClaimOutcome::NoWork => {
                 emit_v2_dream_lifecycle(MemoryV2DreamDisposition::Noop, 0, 0, started_at, None);
                 self.memory.record_dream_neutral();
@@ -915,6 +958,15 @@ impl SessionActor {
         })
         .await;
 
+        let Some(route) = route else {
+            guard.fail_retryable("memory route unavailable").await;
+            return self
+                .finish_v2_dream(MemoryDreamDisposition::Failed, 0, 0, false)
+                .await;
+        };
+        if storage.preflight_v2().is_err() {
+            return cancelled(false);
+        }
         let prompt = serde_json::json!({
             "operation_id": input.operation_id,
             "claimed_observations": input.observations,
@@ -927,12 +979,13 @@ impl SessionActor {
                 guard.fail_retryable("Dream task cancelled").await;
                 return cancelled(true);
             },
-            response = self.run_v2_dream_model_call(&prompt) => response,
+            response = self.run_v2_dream_model_call(&prompt, route) => response,
         };
         let (operations, usage) = match response.and_then(|(text, usage)| {
             parse_v2_dream_plan(&text)
                 .map(|operations| (operations, usage.clone()))
                 .map_err(|detail| V2DreamModelFailure {
+                    kind: DreamFailure::Terminal,
                     class: MemoryV2FailureClass::MalformedOutput,
                     detail,
                     usage,
@@ -941,6 +994,39 @@ impl SessionActor {
             Ok(result) => result,
             Err(error) => {
                 let observation_count = guard.lease().observations.len();
+                if error.kind != DreamFailure::Retry {
+                    let (store, lease) = guard.into_parts();
+                    let terminal_key =
+                        (error.kind == DreamFailure::Terminal).then(|| route.key.clone());
+                    let now = clock.now_unix_seconds();
+                    let released = tokio::task::spawn_blocking(move || {
+                        store.release_fresh(&lease, now, terminal_key.as_deref())
+                    })
+                    .await;
+                    if matches!(released, Ok(Ok(()))) && error.kind == DreamFailure::Capacity {
+                        return self
+                            .finish_batch_dream(cancel, clock, Some(route), manual)
+                            .await;
+                    }
+                    emit_v2_dream_lifecycle_with_usage(
+                        self,
+                        MemoryV2DreamDisposition::Failed,
+                        observation_count,
+                        0,
+                        started_at,
+                        Some(error.class),
+                        error.usage,
+                    );
+                    self.memory.record_dream_result(false);
+                    return self
+                        .finish_v2_dream(
+                            MemoryDreamDisposition::Failed,
+                            observation_count,
+                            0,
+                            false,
+                        )
+                        .await;
+                }
                 emit_v2_dream_lifecycle_with_usage(
                     self,
                     MemoryV2DreamDisposition::Retry,
@@ -964,9 +1050,9 @@ impl SessionActor {
                     .await;
             }
         };
-        if cancel.is_cancelled() {
+        if cancel.is_cancelled() || !self.memory.can_write_v2() || storage.preflight_v2().is_err() {
             guard.fail_retryable("Dream task cancelled").await;
-            return cancelled(true);
+            return cancelled(false);
         }
         let (store, lease) = guard.into_parts();
         let observation_count = lease.observations.len();
@@ -1127,6 +1213,7 @@ impl SessionActor {
     async fn run_v2_dream_model_call(
         &self,
         input: &str,
+        route: &MemoryRoute,
     ) -> Result<
         (
             String,
@@ -1165,29 +1252,22 @@ impl SessionActor {
             Do not mention or attempt tools, shell, workspace files, MEMORY.md, databases, archive, \
             extraction, or another Dream.";
         let sampling_client =
-            self.prepare_chat_completion(false)
+            route
+                .client(16_384)
                 .await
-                .map_err(|error| V2DreamModelFailure {
-                    class: MemoryV2FailureClass::Model,
-                    detail: error.to_string(),
-                    usage: xai_grok_telemetry::memory_telemetry::MemoryV2ModelUsage::default(),
+                .map_err(|message| V2DreamModelFailure {
+                    kind: DreamFailure::Retry,
+                    class: MemoryV2FailureClass::AccessPolicy,
+                    detail: message.to_owned(),
+                    usage: Default::default(),
                 })?;
-        let model = self
-            .chat_state_handle
-            .get_sampling_config()
-            .await
-            .map(|config| config.model)
-            .unwrap_or_default();
-        let (model, reasoning_effort) =
-            super::memory_capture::resolve_memory_model_and_effort(&self.models_manager, model);
         let request = ConversationRequest {
             items: vec![
                 ConversationItem::system(V2_DREAM_SYSTEM_PROMPT),
                 ConversationItem::user(input),
             ],
             tools: vec![],
-            model: Some(model.clone()),
-            reasoning_effort,
+            max_output_tokens: Some(16_384),
             json_schema: Some(dream_plan_schema()),
             x_grok_conv_id: Some(format!("dream-v2-{}", uuid::Uuid::new_v4())),
             x_grok_req_id: Some(format!("xai-dream-v2-{}", uuid::Uuid::new_v4())),
@@ -1197,24 +1277,42 @@ impl SessionActor {
         };
         tokio::time::timeout(
             V2_DREAM_MODEL_TIMEOUT,
-            sampling_client
-                .conversation_collect_with_idle_timeout(request, V2_DREAM_MODEL_IDLE_TIMEOUT),
+            sampling_client.conversation_collect_with_idle_timeout(
+                route.prepare(request, 16_384),
+                V2_DREAM_MODEL_IDLE_TIMEOUT,
+            ),
         )
         .await
         .map_err(|_| V2DreamModelFailure {
+            kind: DreamFailure::Retry,
             class: MemoryV2FailureClass::Timeout,
             detail: "v2 Dream model call timed out".to_owned(),
             usage: xai_grok_telemetry::memory_telemetry::MemoryV2ModelUsage::default(),
         })?
-        .map(|response| {
-            let usage =
-                crate::session::memory_observation::memory_v2_model_usage(&model, &response);
-            (response.assistant_text(), usage)
-        })
         .map_err(|error| V2DreamModelFailure {
+            kind: if capacity_error(&error) {
+                DreamFailure::Capacity
+            } else if transient(&error) {
+                DreamFailure::Retry
+            } else {
+                DreamFailure::Terminal
+            },
             class: MemoryV2FailureClass::Model,
-            detail: format!("v2 Dream model call failed: {error}"),
-            usage: xai_grok_telemetry::memory_telemetry::MemoryV2ModelUsage::default(),
+            detail: "v2 Dream model call failed".to_owned(),
+            usage: Default::default(),
+        })
+        .and_then(|response| {
+            let usage =
+                crate::session::memory_observation::memory_v2_model_usage(&route.model, &response);
+            if response.stop_reason != Some(StopReason::Stop) {
+                return Err(V2DreamModelFailure {
+                    kind: DreamFailure::Terminal,
+                    class: MemoryV2FailureClass::Model,
+                    detail: "incomplete or refused Dream".to_owned(),
+                    usage,
+                });
+            }
+            Ok((response.assistant_text(), usage))
         })
     }
 }

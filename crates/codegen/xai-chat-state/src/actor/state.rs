@@ -147,6 +147,8 @@ pub fn estimate_messages_tokens(items: &[ConversationItem]) -> u64 {
 pub(crate) struct ChatState {
     /// The full conversation history.
     pub conversation: Vec<ConversationItem>,
+    /// A failed guarded privacy rewrite must not put the old memory back on the wire.
+    pub(super) memory_withheld: bool,
     pub(super) native: crate::persistence::native::NativeActorState,
     /// Current sampling configuration (model, context window, etc.).
     pub sampling_config: SamplingConfig,
@@ -265,6 +267,7 @@ impl ChatState {
 
         Self {
             conversation,
+            memory_withheld: false,
             native: crate::persistence::native::NativeActorState {
                 load_repaired,
                 ..Default::default()

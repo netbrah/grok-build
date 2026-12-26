@@ -55,9 +55,7 @@ pub(crate) fn compare_observations_newest_first(
 /// the scope's write lock is held longer than [`COUNT_BUSY_TIMEOUT`].
 pub(crate) fn record_topic_read(scope_dir: &Path, relative_path: &str) -> Result<()> {
     let state_path = scope_dir.join("memory_state.sqlite");
-    let journal_mode = JournalMode::for_db_path(&state_path);
-    let effective_path = journal_mode.effective_db_path(&state_path);
-    match std::fs::symlink_metadata(&effective_path) {
+    match std::fs::symlink_metadata(&state_path) {
         Ok(metadata) if metadata.file_type().is_symlink() => return Ok(()),
         Ok(_) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -69,13 +67,14 @@ pub(crate) fn record_topic_read(scope_dir: &Path, relative_path: &str) -> Result
             });
         }
     }
+    crate::v2_locality::check_database(&state_path)?;
     let database_error = |source| V2StorageError::Database {
         database: "state",
         path: state_path.clone(),
         source,
     };
     let connection = match rusqlite::Connection::open_with_flags(
-        &effective_path,
+        &state_path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     ) {
         Ok(connection) => connection,
@@ -86,7 +85,7 @@ pub(crate) fn record_topic_read(scope_dir: &Path, relative_path: &str) -> Result
         }
         Err(source) => return Err(database_error(source)),
     };
-    journal_mode
+    JournalMode::Wal
         .apply_with_retry_until(&connection, Instant::now() + COUNT_BUSY_TIMEOUT)
         .and_then(|()| connection.busy_timeout(COUNT_BUSY_TIMEOUT))
         .map_err(database_error)?;

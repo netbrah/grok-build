@@ -1,6 +1,8 @@
 //! Memory concern for `SessionActor`: memory flush, the dream pipeline, memory tool registration, and note rewriting.
 
+use super::memory_route::AuxiliaryRole;
 use super::*;
+use xai_grok_sampling_types::StopReason;
 use xai_grok_telemetry::session_end::{self, Phase};
 
 const DREAM_MODEL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
@@ -478,32 +480,31 @@ impl SessionActor {
 
     /// Make the dream model call using the session's sampling client.
     async fn run_dream_model_call(&self, user_message: &str) -> Result<String, acp::Error> {
-        let sampling_client = self.prepare_chat_completion(false).await?;
-        let model = self
-            .chat_state_handle
-            .get_sampling_config()
-            .await
-            .map(|c| c.model)
-            .unwrap_or_default();
+        let route = self.memory_route(AuxiliaryRole::Consolidate).await?;
         let session_id = self.session_info.id.to_string();
         let request = ConversationRequest {
             items: vec![
                 ConversationItem::system(crate::session::memory::dream::DREAM_SYSTEM_PROMPT),
                 ConversationItem::user(user_message),
             ],
-            model: Some(model),
             x_grok_conv_id: Some(format!("dream-{}", uuid::Uuid::new_v4())),
             x_grok_req_id: Some(format!("xai-dream-{}", uuid::Uuid::new_v4())),
             x_grok_session_id: Some(session_id),
             x_grok_agent_id: Some(xai_grok_telemetry::id::agent_id()),
             ..Default::default()
         };
-        let response = sampling_client
-            .conversation_collect(request)
+        let response = route
+            .client(16_384)
+            .await
+            .map_err(|message| acp::Error::internal_error().data(message))?
+            .conversation_collect(route.prepare(request, 16_384))
             .await
             .map_err(|e| {
                 acp::Error::internal_error().data(format!("dream model call failed: {e}"))
             })?;
+        if response.stop_reason != Some(StopReason::Stop) {
+            return Err(acp::Error::internal_error().data("incomplete memory Dream"));
+        }
         Ok(response.assistant_text())
     }
 
@@ -541,7 +542,7 @@ impl SessionActor {
             .await;
 
         let result = async {
-            let sampling_client = self.prepare_chat_completion(false).await?;
+            let route = self.memory_route(AuxiliaryRole::Flush).await?;
             let MemoryFlushSnapshot {
                 counts,
                 chat_history,
@@ -593,12 +594,7 @@ impl SessionActor {
                 "Now write the memory summary as described in the system prompt.",
             ));
 
-            let model = match self.memory.flush_config.flush_model.clone() {
-                Some(m) => m,
-                None => self.chat_state_handle.get_sampling_config().await
-                    .map(|c| c.model)
-                    .unwrap_or_default(),
-            };
+            let model = &route.model;
             tracing::info!(
                 target: xai_grok_telemetry::memory_log::TARGET,
                 "MEMORY_FLUSH: using model={model}"
@@ -606,7 +602,6 @@ impl SessionActor {
             let session_id = self.session_info.id.to_string();
             let request = ConversationRequest {
                 items,
-                model: Some(model),
                 x_grok_conv_id: Some(format!("flush-{}", uuid::Uuid::new_v4())),
                 x_grok_req_id: Some(format!("xai-flush-{}", uuid::Uuid::new_v4())),
                 x_grok_session_id: Some(session_id.clone()),
@@ -616,10 +611,13 @@ impl SessionActor {
 
             // Run on the multi-threaded runtime so it doesn't block the session's LocalSet
             let handle = tokio::spawn(async move {
-                let response = sampling_client
-                    .conversation_collect(request)
+                let response = route.client(16_384).await?
+                    .conversation_collect(route.prepare(request, 16_384))
                     .await
                     .map_err(|e| format!("flush model call failed: {e}"))?;
+                if response.stop_reason != Some(StopReason::Stop) {
+                    return Err("incomplete memory flush".to_owned());
+                }
                 Ok::<_, String>(response.assistant_text())
             });
             // Abort the spawned task if this future is dropped (session cancellation), preventing orphan HTTP streams
@@ -811,9 +809,7 @@ impl SessionActor {
         }
     }
 
-    /// Rewrite a raw memory note into well-structured markdown via a one-shot LLM call to `grok-4.6`.
-    ///
-    /// Same pattern as [`handle_ai_suggest`]: prepare a sampling client, build a system and user prompt, collect with a short idle timeout.
+    /// Rewrite a raw note using the session's configured utility route.
     pub(super) async fn handle_rewrite_memory_note(
         &self,
         raw_text: &str,
@@ -828,8 +824,11 @@ impl SessionActor {
             ));
         }
 
-        let sampling_client = self
-            .prepare_chat_completion(false)
+        if self.memory.is_read_only_child() || self.memory.v2_unavailable() {
+            return Err("memory is unavailable for writes".to_owned());
+        }
+        let route = self
+            .memory_route(AuxiliaryRole::Rewrite)
             .await
             .map_err(|e| format!("failed to prepare client: {e}"))?;
 
@@ -856,17 +855,21 @@ impl SessionActor {
         let request = ConversationRequest {
             items,
             tools: vec![],
-            model: Some("grok-4.6".to_owned()),
-            temperature: Some(0.3),
-            max_output_tokens: Some(1024),
             ..Default::default()
         };
 
-        // Collect via the client so the LengthPolicy gate applies: a note truncated at the 1024-token cap must not persist to MEMORY.md
-        match sampling_client
-            .conversation_collect_with_idle_timeout(request, std::time::Duration::from_secs(15))
+        match route
+            .client(4_096)
+            .await?
+            .conversation_collect_with_idle_timeout(
+                route.prepare(request, 4_096),
+                std::time::Duration::from_secs(15),
+            )
             .await
         {
+            Ok(response) if response.stop_reason != Some(StopReason::Stop) => {
+                Err("memory rewrite was refused or incomplete".to_string())
+            }
             Ok(response) => {
                 let text = response.assistant_text();
                 if text.is_empty() {

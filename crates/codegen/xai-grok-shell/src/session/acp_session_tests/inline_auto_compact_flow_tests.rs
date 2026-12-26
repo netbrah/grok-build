@@ -136,7 +136,10 @@ async fn create_test_actor(
         long_reasoning_turn_state: Default::default(),
         memory: crate::session::memory_state::SessionMemory {
             configured_mode: None,
+            routes: Default::default(),
+            capture_routes: Default::default(),
             v2_config: Default::default(),
+            v2_status: None,
             configured_storage: None,
             process_disabled: false,
             config_opt_out: false,
@@ -153,6 +156,9 @@ async fn create_test_actor(
             backend_params: None,
             initial_injection_config: Default::default(),
             context_injected: std::sync::atomic::AtomicBool::new(false),
+            transcript_reader: std::sync::Arc::new(
+                crate::session::memory::transcript_reader::JsonlTranscriptReader,
+            ),
             flush_count: std::sync::atomic::AtomicU64::new(0),
             last_flush_content: std::cell::RefCell::new(None),
             flush_success_count: std::sync::atomic::AtomicU64::new(0),
@@ -602,9 +608,12 @@ async fn create_test_actor_with_memory(
         long_reasoning_turn_state: Default::default(),
         memory: crate::session::memory_state::SessionMemory {
             configured_mode: memory_config.as_ref().map(|mc| mc.mode),
+            routes: Default::default(),
+            capture_routes: Default::default(),
             v2_config: memory_config
                 .as_ref()
                 .map_or_else(Default::default, |mc| mc.v2),
+            v2_status: None,
             configured_storage: None,
             process_disabled: false,
             config_opt_out: false,
@@ -623,6 +632,9 @@ async fn create_test_actor_with_memory(
             backend_params: None,
             initial_injection_config: memory_initial_injection_config,
             context_injected: std::sync::atomic::AtomicBool::new(false),
+            transcript_reader: std::sync::Arc::new(
+                crate::session::memory::transcript_reader::JsonlTranscriptReader,
+            ),
             flush_count: std::sync::atomic::AtomicU64::new(0),
             last_flush_content: std::cell::RefCell::new(None),
             flush_success_count: std::sync::atomic::AtomicU64::new(0),

@@ -979,7 +979,10 @@ impl SessionActor {
                 .ok();
         }
         // The aborted task skips the completion arm; no next turn starts before this returns.
-        if captures_cancelled_turn && let Some(session) = self.weak_self.upgrade() {
+        if captures_cancelled_turn
+            && self.memory.can_write_v2()
+            && let Some(session) = self.weak_self.upgrade()
+        {
             let source_prompt_index = *self.tool_context.prompt_index.lock().await;
             session.enqueue_v2_turn_capture(source_prompt_index).await;
             session.schedule_v2_dream_check_after_turn();

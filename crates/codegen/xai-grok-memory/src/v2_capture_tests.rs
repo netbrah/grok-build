@@ -287,7 +287,6 @@ fn schema_migrates_v1_and_reopen_is_idempotent() {
 fn network_mounted_capture_store_fails_before_creating_shared_state() {
     let temp = TempDir::new().unwrap();
     let scope = temp.path().join("scope");
-    std::fs::create_dir(&scope).unwrap();
 
     let error = match V2CaptureStore::open_with_journal_mode(
         &scope,
@@ -302,7 +301,7 @@ fn network_mounted_capture_store_fails_before_creating_shared_state() {
         error,
         V2CaptureError::UnsupportedNetworkFilesystem { path } if path == scope
     ));
-    assert!(!scope.join("observations").exists());
+    assert!(!scope.exists());
     assert!(!scope.join("memory_state.sqlite").exists());
     assert!(
         !JournalMode::Truncate
@@ -370,6 +369,37 @@ fn session_claims_are_independent_and_keep_lease_serialization() {
             .is_none(),
         "an unexpired lease remains exclusive"
     );
+}
+
+#[test]
+fn resource_model_ids_preserve_the_byte_limit_across_restart() {
+    for model in [
+        format!(
+            "projects/{}/locations/global/publishers/google/models/a",
+            "a".repeat(200)
+        ),
+        format!(
+            "arn:aws:bedrock:region:account:inference-profile/{}",
+            "a".repeat(180)
+        ),
+        "é".repeat(256),
+    ] {
+        let (temp, store) = setup();
+        let mut note = observation("Use a portable model identifier");
+        note.extraction_model = format!("{model}{}", "a".repeat(513 - model.len()));
+        assert!(note.validate().is_err());
+        note.extraction_model = model.clone();
+        store.enqueue("session", range(1, 1)).unwrap();
+        let lease = claim(&store, "worker", 100);
+        let result = store
+            .commit(&lease, &CaptureOutcomeDraft::Observations(vec![note]), 101)
+            .unwrap();
+        drop(store);
+        let scope = temp.path().join("scope");
+        let _reopened = V2CaptureStore::open(&scope, V2MemoryScope::Workspace).unwrap();
+        let content = std::fs::read_to_string(scope.join(&result.files[0])).unwrap();
+        assert!(content.contains(&format!("extraction_model: \"{model}\"")));
+    }
 }
 
 #[test]

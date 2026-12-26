@@ -1,5 +1,6 @@
 //! Memory-v2 end-turn extraction and `/flush` barrier.
 
+use super::memory_route::{AuxiliaryRole, CaptureRoute, capacity_error, transient};
 use super::*;
 use crate::session::memory::capture_transcript::{
     CondensationStats, CondensedTranscript, TranscriptBudget, condense_turn_transcript,
@@ -11,7 +12,7 @@ use crate::session::memory::v2_capture::{
 use xai_grok_memory::{
     CaptureLease, CaptureOutcomeDraft, ClaimRequest, SharedV2Clock, V2CaptureStore, V2MemoryScope,
 };
-use xai_grok_sampling_types::ReasoningEffort;
+use xai_grok_sampling_types::StopReason;
 use xai_grok_telemetry::memory_telemetry::MemoryV2FailureClass;
 
 const CAPTURE_LEASE: std::time::Duration = std::time::Duration::from_secs(5 * 60);
@@ -156,6 +157,15 @@ struct CaptureExtractionFailure {
 }
 
 impl CaptureExtractionFailure {
+    fn terminal(detail: &'static str) -> Self {
+        Self {
+            class: MemoryV2FailureClass::Model,
+            detail: detail.to_owned(),
+            retry: CaptureRetry::Never,
+            usage: Default::default(),
+        }
+    }
+
     fn retryable(
         class: xai_grok_telemetry::memory_telemetry::MemoryV2FailureClass,
         detail: impl Into<String>,
@@ -192,12 +202,12 @@ fn classify_capture_error(
 
 fn classify_extraction_output(
     text: &str,
-    stop_reason: &str,
+    stop_reason: Option<StopReason>,
     model: &str,
     created_at: i64,
 ) -> Result<xai_grok_memory::CaptureOutcomeDraft, CaptureExtractionFailure> {
     use xai_grok_telemetry::memory_telemetry::MemoryV2FailureClass;
-    if stop_reason == CONTENT_FILTER_STOP_REASON {
+    if stop_reason == Some(StopReason::ContentFilter) {
         // Deterministic on the input; resampling is a retry storm, and any
         // partial body the filter let through is not a complete outcome.
         return Err(CaptureExtractionFailure {
@@ -210,18 +220,19 @@ fn classify_extraction_output(
             usage: xai_grok_telemetry::memory_telemetry::MemoryV2ModelUsage::default(),
         });
     }
+    if stop_reason != Some(StopReason::Stop) {
+        return Err(CaptureExtractionFailure::terminal("incomplete extraction"));
+    }
     if text.trim().is_empty() {
         return Err(CaptureExtractionFailure::retryable(
             MemoryV2FailureClass::EmptyOutput,
-            format!("empty extraction output (stop reason: {stop_reason})"),
+            "empty extraction output (stop reason: stop)",
         ));
     }
     parse_model_outcome(text, model, created_at).map_err(|detail| {
         CaptureExtractionFailure::retryable(MemoryV2FailureClass::MalformedOutput, detail)
     })
 }
-
-const CONTENT_FILTER_STOP_REASON: &str = "content_filter";
 
 /// Class `/flush` reports when the queue still carries a failed job at its
 /// deadline. The durable queue keeps only sanitized error text, so a failure
@@ -276,41 +287,10 @@ fn capture_failure_is_terminal(attempt: u32, retry: CaptureRetry) -> bool {
     retry == CaptureRetry::Never || attempt >= MAX_CAPTURE_ATTEMPTS
 }
 
-fn resolve_capture_reasoning_effort(
-    supports_reasoning_effort: bool,
-    supports_low: bool,
-    default_effort: Option<ReasoningEffort>,
-) -> Option<ReasoningEffort> {
-    if !supports_reasoning_effort || !supports_low {
-        return None;
-    }
-    match default_effort {
-        Some(ReasoningEffort::None | ReasoningEffort::Minimal | ReasoningEffort::Low) => None,
-        _ => Some(ReasoningEffort::Low),
-    }
-}
-
-pub(super) fn resolve_memory_model_and_effort(
-    models_manager: &crate::agent::remote_config::ModelsManager,
-    model: String,
-) -> (String, Option<ReasoningEffort>) {
-    let reasoning_effort = resolve_capture_reasoning_effort(
-        models_manager.model_supports_reasoning_effort(&model),
-        models_manager.model_supports_reasoning_effort_value(&model, ReasoningEffort::Low),
-        models_manager.model_default_reasoning_effort(&model),
-    );
-    let model = reasoning_effort
-        .and_then(|effort| models_manager.model_for_effort(&model, effort))
-        .unwrap_or(model);
-    (model, reasoning_effort)
-}
-
 fn build_extraction_request(
     session_id: &str,
     range: xai_grok_memory::CaptureRange,
     transcript: CondensedTranscript,
-    model: String,
-    reasoning_effort: Option<ReasoningEffort>,
 ) -> ConversationRequest {
     let CondensedTranscript { json, stats } = transcript;
     let mut system = String::from(
@@ -337,9 +317,7 @@ fn build_extraction_request(
                 range.through_turn(),
             )),
         ],
-        model: Some(model),
         max_output_tokens: Some(EXTRACTION_MAX_OUTPUT_TOKENS),
-        reasoning_effort,
         json_schema: Some(extraction_schema()),
         x_grok_conv_id: Some(format!("memory-capture-{}", uuid::Uuid::new_v4())),
         x_grok_req_id: Some(format!("xai-memory-capture-{}", uuid::Uuid::new_v4())),
@@ -348,36 +326,9 @@ fn build_extraction_request(
     }
 }
 
-fn select_completed_turn_items(
-    items: Vec<ConversationItem>,
-    source_prompt_index: u32,
-) -> Result<Vec<ConversationItem>, String> {
-    let mut is_selected_turn = false;
-    let mut found_turn = false;
-    let mut selected = Vec::new();
-    for item in items {
-        if let ConversationItem::User(user) = &item {
-            if is_selected_turn && user.synthetic_reason.starts_prompt_turn() {
-                break;
-            }
-            if user.synthetic_reason.is_human()
-                && user.prompt_index == Some(source_prompt_index as usize)
-            {
-                is_selected_turn = true;
-                found_turn = true;
-            }
-        }
-        if is_selected_turn {
-            selected.push(item);
-        }
-    }
-    if !found_turn {
-        return Err(format!(
-            "durable transcript does not contain source prompt {source_prompt_index}"
-        ));
-    }
-    Ok(selected)
-}
+use crate::session::memory::transcript_reader::{
+    SessionTranscriptReader, TranscriptRead, TranscriptReadError,
+};
 
 fn log_condensation(range: xai_grok_memory::CaptureRange, attempt: u32, stats: &CondensationStats) {
     if !stats.is_condensed() {
@@ -398,27 +349,88 @@ fn log_condensation(range: xai_grok_memory::CaptureRange, attempt: u32, stats: &
         tool_args_trimmed = stats.tool_args_trimmed,
         steps_omitted = stats.steps_omitted,
         user_text_trimmed = stats.user_text_trimmed,
-        over_budget = stats.over_budget,
         "memory-v2 capture transcript condensed"
     );
 }
 
-fn select_completed_turn_transcript(
-    items: Vec<ConversationItem>,
-    source_prompt_index: u32,
-    attempt: u32,
-) -> Result<CondensedTranscript, String> {
-    let selected = select_completed_turn_items(items, source_prompt_index)?;
-    condense_turn_transcript(selected, TranscriptBudget::for_attempt(attempt))
-}
-
 async fn load_durable_capture_transcript(
-    persistence_tx: tokio::sync::mpsc::UnboundedSender<PersistenceMsg>,
+    session: &SessionActor,
+    session_id: &str,
     session_dir: std::path::PathBuf,
     source_prompt_index: u32,
-    attempt: u32,
+    budget: TranscriptBudget,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<CondensedTranscript, CaptureExtractionFailure> {
+    let stale = || {
+        CaptureExtractionFailure::retryable(
+            MemoryV2FailureClass::Convergence,
+            "capture transcript branch changed",
+        )
+    };
+    if session_id != session.session_info.id.to_string()
+        || session_dir != crate::session::persistence::session_dir(&session.session_info)
+    {
+        return Err(stale());
+    }
+    let head = session
+        .chat_state_handle
+        .capture_turn_snapshot()
+        .await
+        .ok_or_else(stale)?
+        .head;
+    let transcript = read_capture_transcript(
+        session.notifications.persistence_tx.clone(),
+        session.memory.transcript_reader.clone(),
+        TranscriptRead {
+            session_id: session_id.to_owned(),
+            session_dir,
+            head,
+            source_prompt_index,
+            max_bytes: MAX_DURABLE_TRANSCRIPT_BYTES,
+            max_items: MAX_DURABLE_TRANSCRIPT_ITEMS,
+            cancel: cancel.clone(),
+        },
+        budget,
+    )
+    .await;
+    let current = session
+        .chat_state_handle
+        .capture_turn_snapshot()
+        .await
+        .ok_or_else(stale)?
+        .head;
+    // A route publication changes the transport generation, not the
+    // accepted source turn. The caller already pinned its utility route.
+    if current.branch != head.branch
+        || current.item_count < head.item_count
+        || (current.install_generation != head.install_generation
+            && current.switch_gen == head.switch_gen)
+    {
+        return Err(stale());
+    }
+    if cancel.is_cancelled() {
+        return Err(cancelled_read());
+    }
+    transcript
+}
+
+fn cancelled_read() -> CaptureExtractionFailure {
+    CaptureExtractionFailure::retryable(
+        MemoryV2FailureClass::Convergence,
+        "capture worker cancelled",
+    )
+}
+
+async fn read_capture_transcript(
+    persistence_tx: tokio::sync::mpsc::UnboundedSender<PersistenceMsg>,
+    reader: std::sync::Arc<dyn SessionTranscriptReader>,
+    read: TranscriptRead,
+    budget: TranscriptBudget,
+) -> Result<CondensedTranscript, CaptureExtractionFailure> {
+    let cancel = read.cancel.clone();
+    if cancel.is_cancelled() {
+        return Err(cancelled_read());
+    }
     let (respond_to, response) = tokio::sync::oneshot::channel();
     persistence_tx
         .send(PersistenceMsg::FlushAndAck { respond_to })
@@ -430,10 +442,7 @@ async fn load_durable_capture_transcript(
         })?;
     let barrier = tokio::select! {
         biased;
-        _ = cancel.cancelled() => return Err(CaptureExtractionFailure::retryable(
-            MemoryV2FailureClass::Convergence,
-            "capture worker cancelled".to_owned(),
-        )),
+        _ = cancel.cancelled() => return Err(cancelled_read()),
         result = response => result
             .map_err(|_| CaptureExtractionFailure::retryable(
                 MemoryV2FailureClass::Storage,
@@ -446,47 +455,40 @@ async fn load_durable_capture_transcript(
             format!("persistence barrier failed: {error}"),
         )
     })?;
-    if cancel.is_cancelled() {
-        return Err(CaptureExtractionFailure::retryable(
-            MemoryV2FailureClass::Convergence,
-            "capture worker cancelled".to_owned(),
-        ));
-    }
-    tokio::task::spawn_blocking(move || {
-        let adapter =
-            crate::session::storage::jsonl::JsonlStorageAdapter::with_explicit_session_dir(
-                session_dir.clone(),
-            );
-        let items = adapter
-            .load_chat_history_bounded_from_dir(
-                &session_dir,
-                MAX_DURABLE_TRANSCRIPT_BYTES,
-                MAX_DURABLE_TRANSCRIPT_ITEMS,
-            )
-            .map_err(|error| {
-                CaptureExtractionFailure::retryable(
-                    MemoryV2FailureClass::Storage,
-                    format!("durable transcript read failed: {error}"),
-                )
-            })?;
-        // A missing source prompt means the durable log and the queue
-        // disagree; another read of the same log cannot fix that.
-        select_completed_turn_transcript(items, source_prompt_index, attempt).map_err(|detail| {
-            CaptureExtractionFailure {
+    let task = tokio::task::spawn_blocking(move || {
+        let selected = reader.read_turn(&read).map_err(|error| match error {
+            TranscriptReadError::Cancelled => cancelled_read(),
+            TranscriptReadError::Storage(_) => CaptureExtractionFailure::retryable(
+                MemoryV2FailureClass::Storage,
+                error.to_string(),
+            ),
+            TranscriptReadError::MissingSource(_) => CaptureExtractionFailure {
                 class: MemoryV2FailureClass::Storage,
-                detail,
+                detail: error.to_string(),
                 retry: CaptureRetry::Never,
-                usage: xai_grok_telemetry::memory_telemetry::MemoryV2ModelUsage::default(),
-            }
+                usage: Default::default(),
+            },
+        })?;
+        if read.cancel.is_cancelled() {
+            return Err(cancelled_read());
+        }
+        condense_turn_transcript(selected, budget).map_err(|detail| CaptureExtractionFailure {
+            class: MemoryV2FailureClass::Model,
+            detail,
+            retry: CaptureRetry::Never,
+            usage: Default::default(),
         })
-    })
-    .await
-    .map_err(|error| {
-        CaptureExtractionFailure::retryable(
-            MemoryV2FailureClass::Convergence,
-            format!("durable transcript read task failed: {error}"),
-        )
-    })?
+    });
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(cancelled_read()),
+        result = task => result.map_err(|_| {
+            CaptureExtractionFailure::retryable(
+                MemoryV2FailureClass::Convergence,
+                "durable transcript read task failed",
+            )
+        })?,
+    }
 }
 
 impl SessionActor {
@@ -511,9 +513,12 @@ impl SessionActor {
         if !self.v2_capture_enabled() {
             return;
         }
-        let Some(storage) = self.memory.storage() else {
+        let Some(storage) = self.memory.writable_storage() else {
             return;
         };
+        if storage.preflight_v2().is_err() {
+            return;
+        }
         let session_id = self.session_info.id.to_string();
         let workspace_dir = storage.workspace_dir().to_path_buf();
         let is_exposed = self.memory.can_expose_v2();
@@ -533,7 +538,19 @@ impl SessionActor {
                 return;
             }
         };
-        let range = match tokio::task::spawn_blocking(move || {
+        // Install the turn snapshot before enqueue makes the job visible to a running worker.
+        let route = match self.memory_route(AuxiliaryRole::Extract).await {
+            Ok(route) => CaptureRoute::Pinned(Box::new(route), None),
+            Err(_) => CaptureRoute::Unavailable,
+        };
+        if !self.memory.can_capture_v2() || storage.preflight_v2().is_err() {
+            return;
+        }
+        self.memory
+            .capture_routes
+            .borrow_mut()
+            .insert(source_prompt_index, route);
+        let queued = tokio::task::spawn_blocking(move || {
             let store = V2CaptureStore::open(workspace_dir, V2MemoryScope::Workspace)?;
             store.ensure_session(&session_id)?;
             let cursors = store.cursors(&session_id)?;
@@ -549,8 +566,14 @@ impl SessionActor {
             )?;
             Ok::<_, xai_grok_memory::V2CaptureError>(Some(range))
         })
-        .await
-        {
+        .await;
+        if !matches!(queued, Ok(Ok(Some(_)))) {
+            self.memory
+                .capture_routes
+                .borrow_mut()
+                .remove(&source_prompt_index);
+        }
+        let range = match queued {
             Ok(Ok(Some(range))) => range,
             Ok(Ok(None)) => return,
             Ok(Err(error)) => {
@@ -615,6 +638,9 @@ impl SessionActor {
     }
 
     async fn start_v2_capture_worker(self: &Arc<Self>) {
+        if !self.v2_capture_enabled() {
+            return;
+        }
         self.memory.join_finished_capture_worker().await;
         if self.memory.capture_worker_is_running() {
             return;
@@ -632,7 +658,7 @@ impl SessionActor {
             }
             if let Some(session) = session.upgrade() {
                 let followup_cancel = session.memory.dream_workers.cancellation_token();
-                if !followup_cancel.is_cancelled() {
+                if session.memory.can_write_v2() && !followup_cancel.is_cancelled() {
                     let followup_session = Arc::clone(&session);
                     let followup_clock = clock;
                     let followup =
@@ -662,7 +688,7 @@ impl SessionActor {
         let Some(session_snapshot) = session.upgrade() else {
             return false;
         };
-        let Some(storage) = session_snapshot.memory.storage() else {
+        let Some(storage) = session_snapshot.memory.writable_storage() else {
             return false;
         };
         let workspace_dir = storage.workspace_dir().to_path_buf();
@@ -707,6 +733,9 @@ impl SessionActor {
         let mut has_new_observations = false;
         loop {
             if cancel.is_cancelled() {
+                break;
+            }
+            if storage.preflight_v2().is_err() {
                 break;
             }
             let claim_store = store.clone();
@@ -760,6 +789,18 @@ impl SessionActor {
             )
             .await;
             let latency_ms = started_at.elapsed().as_millis() as u64;
+            if cancel.is_cancelled() || storage.preflight_v2().is_err() {
+                break;
+            }
+            let forget_route = || {
+                if let Some(actor) = session.upgrade() {
+                    actor
+                        .memory
+                        .capture_routes
+                        .borrow_mut()
+                        .remove(&lease.job.source_prompt_index);
+                }
+            };
             match outcome {
                 Ok((outcome, usage)) => {
                     let activity = if matches!(outcome, CaptureOutcomeDraft::Noop) {
@@ -823,6 +864,7 @@ impl SessionActor {
                     .await;
                     match persisted {
                         Ok(CapturePersistResult::Committed(memories)) => {
+                            forget_route();
                             if let Some(session) = session.upgrade() {
                                 session
                                     .emit_v2_capture_activity_with_memories(
@@ -860,6 +902,7 @@ impl SessionActor {
                             }
                         }
                         Ok(CapturePersistResult::Failed(failure_class, detail)) => {
+                            forget_route();
                             Self::emit_v2_capture_activity_to(
                                 &session,
                                 CaptureActivity::Failed,
@@ -917,6 +960,9 @@ impl SessionActor {
                             "memory-v2 extraction failure classification failed"
                         );
                     }
+                    if terminal {
+                        forget_route();
+                    }
                     let retryable = released && !terminal;
                     Self::emit_v2_capture_activity_to(
                         &session,
@@ -965,94 +1011,126 @@ impl SessionActor {
                 "capture worker cancelled".to_owned(),
             ));
         };
-        let persistence_tx = session_snapshot.notifications.persistence_tx.clone();
-        let chat_state_handle = session_snapshot.chat_state_handle.clone();
-        drop(session_snapshot);
-        let transcript = load_durable_capture_transcript(
-            persistence_tx,
-            session_dir,
+        let saved = session_snapshot
+            .memory
+            .capture_routes
+            .borrow_mut()
+            .remove(&source_prompt_index);
+        let unavailable = || CaptureExtractionFailure::terminal("missing extraction route");
+        let (route, deadline) = match saved {
+            Some(CaptureRoute::Pinned(route, deadline)) => (route, deadline),
+            Some(CaptureRoute::Unavailable) => return Err(unavailable()),
+            None => {
+                let route = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(cancelled_read()),
+                    route = session_snapshot.memory_route(AuxiliaryRole::Extract) => route.map_err(|_| unavailable())?,
+                };
+                (Box::new(route), None)
+            }
+        };
+        let deadline = deadline.unwrap_or_else(|| tokio::time::Instant::now() + EXTRACTION_TIMEOUT);
+        session_snapshot.memory.capture_routes.borrow_mut().insert(
             source_prompt_index,
-            attempt,
-            cancel,
-        )
-        .await?;
-        log_condensation(range, attempt, &transcript.stats);
-        let Some(session_snapshot) = session.upgrade() else {
-            return Err(CaptureExtractionFailure::retryable(
-                MemoryV2FailureClass::Convergence,
-                "capture worker cancelled".to_owned(),
-            ));
-        };
-        let sampling_client = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Err(CaptureExtractionFailure::retryable(
-                MemoryV2FailureClass::Convergence,
-                "capture worker cancelled".to_owned(),
-            )),
-            result = session_snapshot.prepare_chat_completion(false) => result
-                .map_err(|error| CaptureExtractionFailure::retryable(
-                    MemoryV2FailureClass::Model,
-                    format!("extractor setup failed: {error}"),
-                ))?,
-        };
-        let models_manager = session_snapshot.models_manager.clone();
-        drop(session_snapshot);
-        let model = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Err(CaptureExtractionFailure::retryable(
-                MemoryV2FailureClass::Convergence,
-                "capture worker cancelled".to_owned(),
-            )),
-            config = chat_state_handle.get_sampling_config() => config
-                .map(|config| config.model)
-                .unwrap_or_default(),
-        };
-        let (model, reasoning_effort) = resolve_memory_model_and_effort(&models_manager, model);
-        let request = build_extraction_request(
-            session_id,
-            range,
-            transcript,
-            model.clone(),
-            reasoning_effort,
+            CaptureRoute::Pinned(route.clone(), Some(deadline)),
         );
-        debug_assert!(request.tools.is_empty());
-        debug_assert!(request.hosted_tools.is_empty());
-        let response = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Err(CaptureExtractionFailure::retryable(
-                MemoryV2FailureClass::Convergence,
-                "capture worker cancelled".to_owned(),
-            )),
-            result = tokio::time::timeout(
-                EXTRACTION_TIMEOUT,
-                sampling_client.conversation_collect(request),
-            ) => result,
-        }
-        .map_err(|_| {
-            CaptureExtractionFailure::retryable(
-                MemoryV2FailureClass::Timeout,
-                format!(
-                    "extraction model timed out after {} seconds",
-                    EXTRACTION_TIMEOUT.as_secs(),
-                ),
+        let model = route.model.clone();
+        let fixed = route.prepare(
+            build_extraction_request(
+                session_id,
+                range,
+                CondensedTranscript {
+                    json: String::new(),
+                    stats: Default::default(),
+                },
+            ),
+            EXTRACTION_MAX_OUTPUT_TOKENS,
+        );
+        let fixed_bytes = fixed
+            .items
+            .iter()
+            .map(|item| serde_json::to_vec(item).map_or(usize::MAX / 4, |v| v.len()))
+            .sum::<usize>()
+            + fixed
+                .json_schema
+                .map_or(0, |schema| schema.to_string().len())
+            + 512;
+        let no_room =
+            || CaptureExtractionFailure::terminal("extraction input exceeds route capacity");
+        let mut budget = TranscriptBudget::for_context_window(
+            route.context_window,
+            route.budget(EXTRACTION_MAX_OUTPUT_TOKENS) as usize,
+            fixed_bytes,
+            route.max_bytes.saturating_sub(fixed_bytes),
+            attempt,
+        )
+        .ok_or_else(no_room)?;
+        let storage = session_snapshot
+            .memory
+            .writable_storage()
+            .ok_or_else(cancelled_read)?;
+        drop(session_snapshot);
+        let response = loop {
+            let session_snapshot = session.upgrade().ok_or_else(cancelled_read)?;
+            let transcript = load_durable_capture_transcript(
+                &session_snapshot,
+                session_id,
+                session_dir.clone(),
+                source_prompt_index,
+                budget,
+                cancel,
             )
-        })?
-        .map_err(|error| {
-            CaptureExtractionFailure::retryable(
-                MemoryV2FailureClass::Model,
-                format!("extraction model failed: {error}"),
-            )
-        })?;
+            .await?;
+            drop(session_snapshot);
+            log_condensation(range, attempt, &transcript.stats);
+            let sampling_client = route
+                .client(EXTRACTION_MAX_OUTPUT_TOKENS)
+                .await
+                .map_err(CaptureExtractionFailure::terminal)?;
+            let request = route.prepare(
+                build_extraction_request(session_id, range, transcript),
+                EXTRACTION_MAX_OUTPUT_TOKENS,
+            );
+            if storage.preflight_v2().is_err() {
+                return Err(cancelled_read());
+            }
+            let result = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(cancelled_read()),
+                result = tokio::time::timeout_at(deadline, sampling_client.conversation_collect(request)) => result,
+            };
+            match result {
+                Ok(Ok(response)) => break response,
+                Ok(Err(error)) if capacity_error(&error) && budget.max_bytes > 1 => {
+                    budget.max_bytes /= 2;
+                }
+                Ok(Err(error)) if transient(&error) => {
+                    return Err(CaptureExtractionFailure::retryable(
+                        MemoryV2FailureClass::Model,
+                        "transient extraction failure",
+                    ));
+                }
+                Ok(Err(_)) => {
+                    return Err(CaptureExtractionFailure::terminal(
+                        "extraction request rejected",
+                    ));
+                }
+                Err(_) => {
+                    return Err(CaptureExtractionFailure {
+                        class: MemoryV2FailureClass::Timeout,
+                        ..CaptureExtractionFailure::terminal("extraction deadline exceeded")
+                    });
+                }
+            }
+        };
         let text = response.assistant_text();
-        let stop_reason: &'static str = response
-            .stop_reason
-            .map_or("unreported", |reason| reason.into());
+        let stop_reason = response.stop_reason;
         let usage = crate::session::memory_observation::memory_v2_model_usage(&model, &response);
         tracing::debug!(
             target: xai_grok_telemetry::memory_log::TARGET,
             from_turn = range.from_turn(),
             through_turn = range.through_turn(),
-            stop_reason = %stop_reason,
+            stop_reason = ?stop_reason,
             prompt_tokens = usage.prompt_tokens,
             completion_tokens = usage.completion_tokens,
             reasoning_tokens = usage.reasoning_tokens,
@@ -1082,7 +1160,7 @@ impl SessionActor {
                 None,
             );
         }
-        let Some(storage) = self.memory.storage() else {
+        let Some(storage) = self.memory.writable_storage() else {
             return (
                 FlushResult::TerminalFailure(
                     xai_grok_telemetry::memory_telemetry::MemoryV2FailureClass::Disabled,
@@ -1092,6 +1170,12 @@ impl SessionActor {
         };
         let session_id = self.session_info.id.to_string();
         let workspace_dir = storage.workspace_dir().to_path_buf();
+        if storage.preflight_v2().is_err() {
+            return (
+                FlushResult::TerminalFailure(MemoryV2FailureClass::Disabled),
+                None,
+            );
+        }
         let open_session_id = session_id.clone();
         let (store, target) = match tokio::task::spawn_blocking(move || {
             let store = V2CaptureStore::open(workspace_dir, V2MemoryScope::Workspace)?;
@@ -1413,20 +1497,22 @@ mod tests {
         use xai_grok_telemetry::memory_telemetry::MemoryV2FailureClass;
 
         for empty in ["", "   ", "\n\t"] {
-            let failure = classify_extraction_output(empty, "stop", "test", 1).unwrap_err();
+            let failure =
+                classify_extraction_output(empty, Some(StopReason::Stop), "test", 1).unwrap_err();
             assert_eq!(failure.class, MemoryV2FailureClass::EmptyOutput);
             assert_eq!(
                 failure.detail,
                 "empty extraction output (stop reason: stop)"
             );
         }
-        let malformed = classify_extraction_output("{", "stop", "test", 1).unwrap_err();
+        let malformed =
+            classify_extraction_output("{", Some(StopReason::Stop), "test", 1).unwrap_err();
         assert_eq!(malformed.class, MemoryV2FailureClass::MalformedOutput);
         assert_eq!(malformed.retry, CaptureRetry::Allowed);
         assert_eq!(
             classify_extraction_output(
                 r#"{"outcome":"noop","observations":[]}"#,
-                "stop",
+                Some(StopReason::Stop),
                 "test",
                 1
             )
@@ -1440,7 +1526,8 @@ mod tests {
         use xai_grok_telemetry::memory_telemetry::MemoryV2FailureClass;
         for body in ["", r#"{"outcome":"noop","observations":[]}"#] {
             let failure =
-                classify_extraction_output(body, "content_filter", "test", 1).unwrap_err();
+                classify_extraction_output(body, Some(StopReason::ContentFilter), "test", 1)
+                    .unwrap_err();
             assert_eq!(failure.class, MemoryV2FailureClass::Model);
             assert_eq!(failure.retry, CaptureRetry::Never);
         }
@@ -1450,7 +1537,7 @@ mod tests {
             MAX_CAPTURE_ATTEMPTS,
             CaptureRetry::Allowed
         ));
-        let empty = classify_extraction_output("", "stop", "test", 1).unwrap_err();
+        let empty = classify_extraction_output("", Some(StopReason::Stop), "test", 1).unwrap_err();
         assert_eq!(empty.retry, CaptureRetry::Allowed);
     }
 
@@ -1480,8 +1567,6 @@ mod tests {
                 json: "[]".to_owned(),
                 stats: CondensationStats::default(),
             },
-            "test-model".to_owned(),
-            None,
         );
         assert!(request.tools.is_empty());
         assert!(request.hosted_tools.is_empty());
@@ -1504,8 +1589,6 @@ mod tests {
                 json: "[]".to_owned(),
                 stats: CondensationStats::default(),
             },
-            "test-model".to_owned(),
-            None,
         );
         let system_text = |request: &ConversationRequest| match request.items.first() {
             Some(ConversationItem::System(system)) => system.content.to_string(),
@@ -1524,42 +1607,10 @@ mod tests {
                     ..CondensationStats::default()
                 },
             },
-            "test-model".to_owned(),
-            None,
         );
         let condensed_text = system_text(&condensed);
         assert!(condensed_text.contains("condensed"));
         assert!(condensed_text.contains("tool outputs truncated"));
-    }
-
-    #[test]
-    fn capture_reasoning_effort_is_low_only_when_the_catalog_allows_it() {
-        assert_eq!(
-            resolve_capture_reasoning_effort(true, true, Some(ReasoningEffort::High)),
-            Some(ReasoningEffort::Low)
-        );
-        assert_eq!(
-            resolve_capture_reasoning_effort(true, true, None),
-            Some(ReasoningEffort::Low)
-        );
-        assert_eq!(
-            resolve_capture_reasoning_effort(false, false, Some(ReasoningEffort::High)),
-            None
-        );
-        assert_eq!(
-            resolve_capture_reasoning_effort(true, false, Some(ReasoningEffort::High)),
-            None
-        );
-        for default in [
-            ReasoningEffort::None,
-            ReasoningEffort::Minimal,
-            ReasoningEffort::Low,
-        ] {
-            assert_eq!(
-                resolve_capture_reasoning_effort(true, true, Some(default)),
-                None
-            );
-        }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1622,6 +1673,56 @@ mod tests {
             .await;
     }
 
+    fn select_completed_turn_transcript(
+        items: Vec<ConversationItem>,
+        source_prompt_index: u32,
+        attempt: u32,
+    ) -> Result<CondensedTranscript, String> {
+        let items = crate::session::memory::transcript_reader::select_completed_turn_items(
+            items,
+            source_prompt_index,
+        )
+        .map_err(|error| error.to_string())?;
+        condense_turn_transcript(items, TranscriptBudget::test_budget(attempt))
+    }
+
+    fn test_transcript_read(
+        session_dir: std::path::PathBuf,
+        source_prompt_index: u32,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> TranscriptRead {
+        TranscriptRead {
+            session_id: "test".into(),
+            session_dir,
+            head: xai_chat_state::TurnHead {
+                branch: 12,
+                history_revision: 2,
+                item_count: 2,
+                install_generation: 1,
+                switch_gen: 0,
+            },
+            source_prompt_index,
+            max_bytes: MAX_DURABLE_TRANSCRIPT_BYTES,
+            max_items: MAX_DURABLE_TRANSCRIPT_ITEMS,
+            cancel,
+        }
+    }
+
+    async fn read_test_transcript(
+        persistence_tx: tokio::sync::mpsc::UnboundedSender<PersistenceMsg>,
+        session_dir: std::path::PathBuf,
+        source_prompt_index: u32,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> Result<CondensedTranscript, CaptureExtractionFailure> {
+        read_capture_transcript(
+            persistence_tx,
+            std::sync::Arc::new(crate::session::memory::transcript_reader::JsonlTranscriptReader),
+            test_transcript_read(session_dir, source_prompt_index, cancel),
+            TranscriptBudget::test_budget(1),
+        )
+        .await
+    }
+
     #[test]
     fn transcript_selection_is_range_scoped_and_bounded() {
         let marked_user = |text: &str, prompt_index: usize| {
@@ -1666,7 +1767,7 @@ mod tests {
         assert!(!transcript.contains("later task completed"));
         assert!(!transcript.contains("later synthetic answer"));
 
-        let budget = TranscriptBudget::for_attempt(1);
+        let budget = TranscriptBudget::test_budget(1);
         let mut too_many = vec![marked_user("large", 0)];
         too_many.extend(
             (0..budget.max_items * 2)
@@ -1758,8 +1859,7 @@ mod tests {
         let read_cancel = cancel.clone();
         let read_session_dir = session_dir.path().to_path_buf();
         let read = tokio::spawn(async move {
-            load_durable_capture_transcript(persistence_tx, read_session_dir, 7, 1, &read_cancel)
-                .await
+            read_test_transcript(persistence_tx, read_session_dir, 7, read_cancel).await
         });
         let Some(PersistenceMsg::FlushAndAck { respond_to }) = persistence_rx.recv().await else {
             panic!("capture must request a persistence barrier before reading");
@@ -1784,6 +1884,73 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn memory_transcript_reader_is_injected_and_lost_ack_never_reads() {
+        #[derive(Default)]
+        struct Reader(std::sync::atomic::AtomicUsize);
+
+        impl SessionTranscriptReader for Reader {
+            fn read_turn(
+                &self,
+                read: &TranscriptRead,
+            ) -> Result<Vec<ConversationItem>, TranscriptReadError> {
+                assert_eq!(read.session_id, "test");
+                assert_eq!(read.head.branch, 12);
+                assert_eq!(read.max_bytes, 16 * 1024 * 1024);
+                assert_eq!(read.max_items, 50_000);
+                self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if read.source_prompt_index != 7 {
+                    return Err(TranscriptReadError::MissingSource(read.source_prompt_index));
+                }
+                Ok(vec![
+                    ConversationItem::user("accepted prompt"),
+                    ConversationItem::system_reminder("not captured"),
+                    ConversationItem::assistant("accepted reply"),
+                ])
+            }
+        }
+
+        let reader = std::sync::Arc::new(Reader::default());
+        for (ack, prompt) in [(false, 7), (true, 6), (true, 7)] {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let read = tokio::spawn(read_capture_transcript(
+                tx,
+                reader.clone(),
+                test_transcript_read(
+                    Default::default(),
+                    prompt,
+                    tokio_util::sync::CancellationToken::new(),
+                ),
+                TranscriptBudget::test_budget(1),
+            ));
+            let Some(PersistenceMsg::FlushAndAck { respond_to }) = rx.recv().await else {
+                panic!("missing barrier");
+            };
+            if ack {
+                respond_to.send(Ok(())).unwrap();
+            } else {
+                drop(respond_to);
+            }
+            let result = read.await.unwrap();
+            if !ack {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .detail
+                        .contains("acknowledgement was lost")
+                );
+                assert_eq!(reader.0.load(std::sync::atomic::Ordering::Relaxed), 0);
+            } else if prompt == 6 {
+                assert_eq!(result.unwrap_err().retry, CaptureRetry::Never);
+            } else {
+                let json = result.unwrap().json;
+                assert!(json.contains("accepted reply"));
+                assert!(!json.contains("not captured"));
+            }
+        }
+        assert_eq!(reader.0.load(std::sync::atomic::Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn capture_storage_barrier_failure_prevents_transcript_read() {
         let session_dir = tempfile::tempdir().unwrap();
         let (persistence_tx, mut persistence_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1791,8 +1958,7 @@ mod tests {
         let read_cancel = cancel.clone();
         let read_session_dir = session_dir.path().to_path_buf();
         let read = tokio::spawn(async move {
-            load_durable_capture_transcript(persistence_tx, read_session_dir, 0, 1, &read_cancel)
-                .await
+            read_test_transcript(persistence_tx, read_session_dir, 0, read_cancel).await
         });
         let Some(PersistenceMsg::FlushAndAck { respond_to }) = persistence_rx.recv().await else {
             panic!("capture must request a persistence barrier before reading");
@@ -1819,8 +1985,7 @@ mod tests {
         let read_cancel = cancel.clone();
         let read_session_dir = session_dir.path().to_path_buf();
         let read = tokio::spawn(async move {
-            load_durable_capture_transcript(persistence_tx, read_session_dir, 0, 1, &read_cancel)
-                .await
+            read_test_transcript(persistence_tx, read_session_dir, 0, read_cancel).await
         });
         let Some(PersistenceMsg::FlushAndAck { respond_to }) = persistence_rx.recv().await else {
             panic!("capture must request a persistence barrier before reading");

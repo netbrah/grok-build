@@ -513,7 +513,10 @@ pub(super) async fn run_session(
         });
     }
     let startup_tasks = StartupTasks::spawn(&session, completion_tx.clone());
-    session.resume_v2_capture().await;
+    let mut storage_status = session.memory.v2_status.clone();
+    if session.memory.can_write_v2() {
+        session.resume_v2_capture().await;
+    }
     let mut model_switch_rx = session.models_manager.subscribe_model_switch();
     let _ = *model_switch_rx.borrow_and_update();
     let idle_flush_sleep = match session.idle_flush_timeout {
@@ -534,6 +537,29 @@ pub(super) async fn run_session(
     loop {
         tokio::select! {
                 biased;
+                changed = async {
+                    match &mut storage_status {
+                        Some(status) => status.changed().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if changed.is_err() {
+                        storage_status = None;
+                    } else if session.memory.v2_unavailable()
+                        || (session.memory.is_read_only_child() && !session.memory.is_enabled())
+                    {
+                        storage_status = None;
+                        if session.memory.storage.borrow().is_some() {
+                            if !session.memory.is_read_only_child() {
+                                tracing::warn!(
+                                    target: xai_grok_telemetry::memory_log::TARGET,
+                                    "Memory v2 storage is no longer local. Memory is disabled for this session."
+                                );
+                            }
+                            session.disable_memory_for_session().await;
+                        }
+                    }
+                }
                 // Idle flush timer fired: run background flush
                 _ = &mut idle_flush_sleep, if session.idle_flush_timeout.is_some()
                     && session.memory.uses_legacy_pipeline()
@@ -597,8 +623,10 @@ pub(super) async fn run_session(
                             session.last_idle_flush_conversation_len
                                 .store(new_len, std::sync::atomic::Ordering::Relaxed);
                             // Reset the first-turn injection check after compaction; it re-searches only if no block persisted
-                            session.memory.context_injected
-                                .store(false, std::sync::atomic::Ordering::Relaxed);
+                            if session.memory.is_enabled() {
+                                session.memory.context_injected
+                                    .store(false, std::sync::atomic::Ordering::Relaxed);
+                            }
                         }
                         Some(xai_chat_state::ChatStateEvent::ImageBudget {
                             body_bytes,
@@ -2214,7 +2242,11 @@ pub(super) async fn run_session(
                         SessionCommand::RewriteMemoryNote { raw_text, context_summary, respond_to } => {
                             let s = session.clone();
                             tokio::task::spawn_local(async move {
-                                let result = s.handle_rewrite_memory_note(&raw_text, &context_summary).await;
+                                let result = if s.memory.writable_storage().is_none() {
+                                    Err("Memory is disabled or read-only for this session.".to_owned())
+                                } else {
+                                    s.handle_rewrite_memory_note(&raw_text, &context_summary).await
+                                };
                                 let _ = respond_to.send(result);
                             });
                         }
@@ -2508,7 +2540,7 @@ pub(super) async fn run_session(
                             ..
                         })
                     );
-                    let v2_capture_eligible =
+                    let v2_capture_eligible = session.memory.can_capture_v2() &&
                         super::memory_capture::is_capturable_turn_result(&result) && {
                             let state = session.state.lock().await;
                             SessionActor::is_capturable_front(&state, &prompt_id)
@@ -2534,7 +2566,9 @@ pub(super) async fn run_session(
                             .enqueue_v2_turn_capture(source_prompt_index)
                             .await;
                     }
-                    session.schedule_v2_dream_check_after_turn();
+                    if session.memory.can_write_v2() {
+                        session.schedule_v2_dream_check_after_turn();
+                    }
                     #[cfg(test)]
                     if let Some(processed) = processed {
                         let _ = processed.send(());

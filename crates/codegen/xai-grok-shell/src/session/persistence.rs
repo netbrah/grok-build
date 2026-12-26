@@ -444,6 +444,12 @@ pub enum PersistenceMsg {
     FlushAndAck {
         respond_to: tokio::sync::oneshot::Sender<io::Result<()>>,
     },
+    /// The oneshot pairs this operation with its caller. Never send the
+    /// destination or any memory text to the persistence actor.
+    CloseMemoryExport {
+        session_id: String,
+        respond_to: tokio::sync::oneshot::Sender<io::Result<()>>,
+    },
     ProbeWritable {
         respond_to: tokio::sync::oneshot::Sender<io::Result<()>>,
     },
@@ -1931,6 +1937,73 @@ enum PendingAppendOutcome {
     NotCommittedErr(acp::SessionNotification, io::Error),
 }
 
+const CLOSED_MEMORY_EXPORT: &str = "memory-export-closed";
+
+fn memory_export_closed(dir: &Path) -> bool {
+    !matches!(dir.join(CLOSED_MEMORY_EXPORT).symlink_metadata(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound)
+}
+
+fn persist_memory_export_closure(dir: &Path) -> io::Result<()> {
+    let path = dir.join(CLOSED_MEMORY_EXPORT);
+    match std::fs::File::create_new(&path) {
+        Ok(file) => file.sync_all()?,
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists
+            && path.symlink_metadata()?.is_file() => std::fs::File::open(path)?.sync_all()?,
+        Err(error) => return Err(error),
+    }
+    crate::session::storage::sync_dir_durable(dir)
+}
+
+pub(crate) async fn close_memory_export(
+    tx: &mpsc::UnboundedSender<PersistenceMsg>,
+    session_id: &str,
+) -> io::Result<()> {
+    let (respond_to, ack) = tokio::sync::oneshot::channel();
+    tx.send(PersistenceMsg::CloseMemoryExport { session_id: session_id.to_owned(), respond_to })
+        .map_err(|_| io::Error::other("session persistence unavailable"))?;
+    tokio::time::timeout(std::time::Duration::from_secs(30), ack)
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "memory export closure timed out"))?
+        .map_err(|_| io::Error::other("memory export acknowledgement lost"))?
+}
+
+#[cfg(test)]
+mod memory_export_tests {
+    use super::*;
+
+    #[test]
+    fn memory_export_closure_survives_reopen_and_rejects_non_file_markers() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert!(!memory_export_closed(root));
+        persist_memory_export_closure(root).unwrap();
+        assert!(memory_export_closed(root));
+        persist_memory_export_closure(root).unwrap();
+        std::fs::remove_file(root.join(CLOSED_MEMORY_EXPORT)).unwrap();
+        std::fs::create_dir(root.join(CLOSED_MEMORY_EXPORT)).unwrap();
+        assert!(memory_export_closed(root));
+        assert!(persist_memory_export_closure(root).is_err());
+    }
+
+    #[tokio::test]
+    async fn memory_export_requires_an_ack_for_this_specific_request() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let close = close_memory_export(&tx, "fixture");
+        tokio::pin!(close);
+        let first = tokio::select! {
+            _ = &mut close => panic!("queued operation did not wait for persistence"),
+            Some(request) = rx.recv() => request,
+        };
+        let PersistenceMsg::CloseMemoryExport { session_id, respond_to } = first else {panic!()};
+        assert_eq!(session_id, "fixture");
+        drop(respond_to);
+        assert!(close.await.is_err());
+        drop(rx);
+        assert!(close_memory_export(&tx,"fixture").await.is_err());
+    }
+}
+
 struct SessionPersistence {
     info: Info,
     storage: Arc<dyn StorageAdapter>,
@@ -2466,6 +2539,28 @@ impl SessionPersistence {
                 }
                 PersistenceMsg::Flush => {
                     let _ = self.flush_pending().await;
+                }
+                PersistenceMsg::CloseMemoryExport { session_id, respond_to } => {
+                    let superseded = || self.legacy_sync_generation
+                        .is_some_and(|generation| legacy_sync_superseded(&session_id, generation));
+                    let result = if self.info.id.0.as_ref() != session_id || superseded() {
+                        Err(io::Error::other("memory export session mismatch"))
+                    } else {
+                        let dir = session_dir(&self.info);
+                        let sync = self.remote_sync.take();
+                        async {
+                            if let Some(sync) = sync {
+                                sync.close_for_memory().await?;
+                            }
+                            tokio::task::spawn_blocking(move || persist_memory_export_closure(&dir))
+                                .await.map_err(io::Error::other)??;
+                            if superseded() {
+                                return Err(io::Error::other("memory export session changed"));
+                            }
+                            Ok(())
+                        }.await
+                    };
+                    let _ = respond_to.send(result);
                 }
                 PersistenceMsg::FlushAndAck { respond_to } => {
                     let result = self.flush_and_sync().await;
@@ -3230,6 +3325,9 @@ fn init_remote_sync(
     auth_manager: Option<Arc<xai_grok_login::AuthManager>>,
     legacy_sync_generation: Option<u64>,
 ) -> io::Result<Option<RemoteSync>> {
+    if memory_export_closed(&session_dir(&summary.info)) {
+        return Ok(None);
+    }
     if crate::session::tombstone::is_deleted(summary.info.id.0.as_ref()) {
         tracing::warn!(session_id = %summary.info.id, "not starting writeback for a deleted session (R-pr80-fence)");
         return Ok(None);

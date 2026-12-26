@@ -89,18 +89,10 @@ impl SessionActor {
             live.binding.clone_from(&original.binding);
             live.binding.credentials.api_key = refreshed;
             if let Some(prompt) = &original.system_prompt {
-                // The first request can persist a frozen memory block after opening.
-                let memory = live.system_prompt.as_deref().and_then(|system| {
-                    system
-                        .find(xai_chat_state::MEMORY_CONTEXT_OPEN_TAG)
-                        .and_then(|start| system.get(start..))
-                });
-                let prompt = match memory {
-                    Some(block) if !prompt.contains(xai_chat_state::MEMORY_CONTEXT_OPEN_TAG) => {
-                        Arc::<str>::from(format!("{}\n\n{block}", prompt.trim_end_matches('\n')))
-                    }
-                    _ => prompt.clone(),
-                };
+                let prompt = xai_chat_state::conversation_util::with_current_memory(
+                    prompt,
+                    live.system_prompt.as_deref().unwrap_or_default(),
+                );
                 let _ = xai_chat_state::conversation_util::replace_or_insert_system_head(
                     &mut items, &prompt,
                 );

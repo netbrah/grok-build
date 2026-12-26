@@ -78,15 +78,7 @@ fn configured_memory_retrieval_mode(
     use xai_grok_telemetry::events::MemoryRetrievalMode::*;
     match config.filter(|config| config.enabled && config.mode.is_legacy()) {
         None => Disabled,
-        Some(config)
-            if config
-                .embedding
-                .model
-                .as_ref()
-                .is_some_and(|model| !model.is_empty()) =>
-        {
-            Hybrid
-        }
+        Some(config) if config.embedding.enabled_model().is_some() => Hybrid,
         Some(_) => FtsOnly,
     }
 }
@@ -724,21 +716,6 @@ pub(crate) async fn spawn_session_actor(
         xai_grok_tools::implementations::WebSearchConfig::Disabled
     };
     drop(web_search_config_step);
-    let embed_base_url = sampling_config.base_url.clone();
-    let embed_enabled = sampling_config.route.as_ref().is_some_and(|r| {
-        r.wire_capabilities.embeddings == xai_grok_sampling_types::Embeddings::OpenAiCompatible
-            && r.provider.matches_endpoint(&embed_base_url)
-    });
-    let embed_session = embed_enabled
-        && sampling_config.uses_session_token
-        && sampling_config
-            .route
-            .as_ref()
-            .is_some_and(|r| r.provider.allows_session(&embed_base_url));
-    let embed_api_key = sampling_config
-        .api_key
-        .clone()
-        .filter(|_| embed_enabled && !sampling_config.uses_session_token);
     let session_pruning_config: crate::config::PruningConfig = memory_config.as_ref().map_or_else(
         || crate::config::PruningConfig {
             enabled: false,
@@ -1040,24 +1017,71 @@ pub(crate) async fn spawn_session_actor(
         memory_chunks = tracing::field::Empty,
         memory_files = tracing::field::Empty,
     );
-    let mut configured_memory_storage = memory_config.as_ref().map(|mc| {
-        if mc.mode.is_legacy()
-            && mc.flat_memory_root
-            && let Some(ref root) = mc.root_dir_override
-        {
-            return crate::session::memory::MemoryStorage::new_flat(
-                tool_context.cwd.as_path(),
-                root,
+    let mut configured_memory_storage = if startup_hints.is_subagent
+        && let Some(storage) = startup_hints.parent_v2_storage.as_ref()
+    {
+        storage.read_only_child()
+    } else if startup_hints.is_subagent && memory_config.is_none() {
+        // Older wake requests can carry neither config nor a parent descriptor.
+        // Keep the default tree protected without enrolling the child.
+        let storage = crate::session::memory::MemoryStorage::new_for_mode(
+            startup_hints
+                .parent_cwd
+                .as_deref()
+                .unwrap_or(tool_context.cwd.as_path()),
+            None,
+            crate::config::MemoryMode::V2,
+        );
+        storage.set_v2_enabled(false);
+        storage.read_only_child()
+    } else {
+        memory_config.as_ref().map(|mc| {
+            if mc.mode.is_legacy()
+                && mc.flat_memory_root
+                && let Some(ref root) = mc.root_dir_override
+            {
+                return crate::session::memory::MemoryStorage::new_flat(
+                    tool_context.cwd.as_path(),
+                    root,
+                );
+            }
+            let cwd = if startup_hints.is_subagent && mc.mode.is_v2() {
+                startup_hints
+                    .parent_cwd
+                    .as_deref()
+                    .unwrap_or(tool_context.cwd.as_path())
+            } else {
+                tool_context.cwd.as_path()
+            };
+            let storage = crate::session::memory::MemoryStorage::new_for_mode(
+                cwd,
+                mc.root_dir_override.as_deref(),
+                mc.mode,
             );
-        }
-        crate::session::memory::MemoryStorage::new_for_mode(
-            tool_context.cwd.as_path(),
-            mc.root_dir_override.as_deref(),
-            mc.mode,
-        )
-    });
+            if startup_hints.is_subagent && mc.mode.is_v2() {
+                storage.set_v2_enabled(mc.enabled && !mc.force_disabled);
+                return storage
+                    .read_only_child()
+                    .expect("v2 storage supports read-only children");
+            }
+            storage
+        })
+    };
+    let child_memory = configured_memory_storage
+        .as_ref()
+        .and_then(|storage| storage.read_only_child())
+        .map(|storage| {
+            (
+                storage,
+                memory_config
+                    .as_ref()
+                    .map_or_else(Default::default, |config| config.v2),
+            )
+        });
     let mut memory_storage_for_session = None;
-    if let Some(config) = memory_config.as_ref() {
+    if !startup_hints.is_subagent
+        && let Some(config) = memory_config.as_ref()
+    {
         xai_grok_memory::set_configured_manifest_budget(if config.v2.compact_index_enabled {
             xai_grok_memory::V2ManifestBudget::compact()
         } else {
@@ -1068,13 +1092,20 @@ pub(crate) async fn spawn_session_actor(
         MemoryStorageSelection::Enabled => {
             memory_storage_for_session = configured_memory_storage.clone();
         }
-        MemoryStorageSelection::DisabledByConfig => {}
+        MemoryStorageSelection::DisabledByConfig => {
+            if let Some(storage) = &configured_memory_storage {
+                storage.set_v2_enabled(false);
+            }
+        }
         MemoryStorageSelection::UnavailableForEphemeralWorkspace => {
             tracing::info!(
                 target: xai_grok_telemetry::memory_log::TARGET,
                 cwd = %tool_context.cwd.as_path().display(),
                 "MEMORY_INIT: memory-v2 is disabled for ephemeral (temp-dir) workspaces"
             );
+            if let Some(storage) = &configured_memory_storage {
+                storage.set_v2_enabled(false);
+            }
             configured_memory_storage = None;
         }
     }
@@ -1095,25 +1126,28 @@ pub(crate) async fn spawn_session_actor(
         .as_ref()
         .is_some_and(|mc| mc.root_dir_override.is_none() && mc.v2.can_run_maintenance());
     let mut memory_v2_access = None;
-    if let Some(storage) = memory_storage_for_session.clone() {
+    if startup_hints.is_subagent
+        && let Some((storage, _)) = child_memory.as_ref()
+    {
+        // A mirror can inherit its system prompt without a memory section.
+        // Ordinary file tools still need to classify both parent scopes.
+        memory_v2_access = Some(xai_grok_tools::types::memory_v2::MemoryV2AccessResource(
+            Arc::new(crate::session::memory::V2MemoryAccessPolicy::for_session(
+                storage,
+            )),
+        ));
+        if storage.v2_availability() != Some(xai_grok_memory::storage::V2Availability::ReadOnly) {
+            memory_storage_for_session = None;
+        }
+    } else if let Some(storage) = memory_storage_for_session.clone() {
         if storage.mode().is_v2() {
-            match memory_control::initialize_v2_memory(&storage, memory_v2_legacy_carryover)
-                .instrument(memory_init_span.clone())
-                .await
-            {
-                Ok(access) => memory_v2_access = Some(access),
-                Err(failure) => {
-                    tracing::warn!(
-                        target: xai_grok_telemetry::memory_log::TARGET,
-                        stage = failure.stage,
-                        error = %failure.error,
-                        "MEMORY_INIT: memory-v2 {} failed; memory is disabled for this session. \
-                         Restart to retry, or start with `--no-memory` / `GROK_MEMORY=0` to skip memory.",
-                        failure.stage,
-                    );
-                    memory_storage_for_session = None;
-                    configured_memory_storage = None;
-                }
+            memory_v2_access =
+                memory_control::start_v2_memory(&storage, memory_v2_legacy_carryover)
+                    .instrument(memory_init_span.clone())
+                    .await;
+            if memory_v2_access.is_none() {
+                memory_storage_for_session = None;
+                configured_memory_storage = None;
             }
         } else if let Err(error) =
             crate::session::memory_state::initialize_memory_storage(storage.clone())
@@ -1170,19 +1204,18 @@ pub(crate) async fn spawn_session_actor(
         } else {
             None
         };
-        let embed_credentials = xai_grok_login::credential_provider::embedding_session_credentials(
-            &embed_base_url,
-            auth_manager.as_ref().filter(|_| embed_session),
-            api_key_provider.clone().filter(|_| embed_session),
-        );
         let params = crate::session::memory::MemoryBackendParams {
             session_id: session_info.id.to_string(),
-            embed_config: memory_config
-                .as_ref()
-                .filter(|_| embed_enabled)
-                .map(|mc| mc.embedding.clone()),
-            embed_base_url: embed_base_url.clone(),
-            embed_api_key: embed_api_key.clone(),
+            embed_config: memory_config.as_ref().map(|mc| mc.embedding.clone()),
+            embedding_resolver: Some(Arc::new(
+                super::memory_embedding::SessionEmbeddingResolver {
+                    chat: chat_state_handle.clone(),
+                    models: models_manager.clone(),
+                    auth_manager: auth_manager.clone(),
+                    persistence: persistence.tx.clone(),
+                    session_id: session_info.id.to_string(),
+                },
+            )),
             search_config: memory_config
                 .as_ref()
                 .map_or_else(Default::default, |mc| mc.search.clone()),
@@ -1194,7 +1227,6 @@ pub(crate) async fn spawn_session_actor(
                     session_id: session_info.id.to_string(),
                 },
             ),
-            embedding_credentials: embed_credentials,
         };
         let backend = crate::session::memory::MemoryBackendImpl::from_session_params(
             storage.clone(),
@@ -1385,7 +1417,11 @@ pub(crate) async fn spawn_session_actor(
         }),
         memory_backend: memory_backend_for_spec,
         memory_v2_access: crate::session::agent_rebuild::MemoryV2AccessSlot::new(memory_v2_access),
-        memory_v2_exposed: memory_v2_exposed(memory_config.as_ref()),
+        memory_v2_exposed: memory_v2_exposed(memory_config.as_ref())
+            && child_memory.as_ref().is_some_and(|(storage, _)| {
+                storage.v2_availability()
+                    != Some(xai_grok_memory::storage::V2Availability::Unavailable)
+            }),
         web_search_config: web_search_config.clone(),
         web_search_domains,
         backend_search: backend_tools_enabled,
@@ -2075,9 +2111,17 @@ pub(crate) async fn spawn_session_actor(
         long_reasoning_turn_state: Default::default(),
         memory: super::memory_state::SessionMemory {
             configured_mode: memory_config.as_ref().map(|mc| mc.mode),
+            routes: memory_config
+                .as_ref()
+                .map(|config| config.routes.clone())
+                .unwrap_or_default(),
+            capture_routes: Default::default(),
             v2_config: memory_config
                 .as_ref()
                 .map_or_else(Default::default, |mc| mc.v2),
+            v2_status: child_memory
+                .as_ref()
+                .and_then(|(storage, _)| storage.subscribe_v2()),
             configured_storage: configured_memory_storage.filter(|storage| {
                 storage.mode().is_v2()
                     || memory_config.as_ref().is_some_and(|config| config.enabled)
@@ -2119,6 +2163,9 @@ pub(crate) async fn spawn_session_actor(
             backend_params: memory_backend_params_for_session,
             initial_injection_config: memory_initial_injection_config,
             context_injected: std::sync::atomic::AtomicBool::new(false),
+            transcript_reader: std::sync::Arc::new(
+                crate::session::memory::transcript_reader::JsonlTranscriptReader,
+            ),
             flush_count: std::sync::atomic::AtomicU64::new(0),
             last_flush_content: std::cell::RefCell::new(None),
             flush_success_count: std::sync::atomic::AtomicU64::new(0),
@@ -2431,12 +2478,14 @@ pub(crate) async fn spawn_session_actor(
         let chunks_added_counter = session.memory.chunks_added.clone();
         let reindex_handle = tokio::task::spawn_local(async move {
             let db_path = storage.workspace_dir().join("index.sqlite");
-            if let Ok(mut index) = crate::session::memory::MemoryIndex::open_or_create(
-                &db_path,
-                storage.clone(),
-                index_config,
-                embed_dims,
-            ) && let Ok(files) = storage.list_memory_files()
+            if let Ok(mut index) =
+                crate::session::memory::MemoryIndex::open_or_create_preserving_dimensions(
+                    &db_path,
+                    storage.clone(),
+                    index_config,
+                    embed_dims,
+                )
+                && let Ok(files) = storage.list_memory_files()
             {
                 let reindex_start = std::time::Instant::now();
                 let (mut total_added, mut total_updated, mut total_removed) = (0, 0, 0);
@@ -2528,6 +2577,7 @@ pub(crate) async fn spawn_session_actor(
     let spawn_snapshot = crate::session::SpawnSnapshot {
         applied_tool_overrides: session.effective_tool_overrides(),
         memory_mode: session.memory.mode(),
+        child_memory,
     };
     let tool_context_for_handle = session.tool_context.clone();
     let telemetry_ctx = xai_grok_telemetry::session_ctx::TelemetryCtx::new(
@@ -3148,6 +3198,7 @@ fn select_memory_storage(
         return MemoryStorageSelection::UnavailableForEphemeralWorkspace;
     }
     let enabled = config.enabled
+        && !config.force_disabled
         && (storage.mode().is_legacy()
             || (config.v2.rollout != crate::config::MemoryV2Rollout::Off
                 && config.v2.file_writes_enabled));

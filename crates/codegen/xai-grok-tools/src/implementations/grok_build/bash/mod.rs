@@ -2004,6 +2004,7 @@ impl xai_tool_runtime::Tool for BashTool {
 
         // --- Prefix ---
         let command = Self::get_prefixed_command(&params.cmd_prefix, &input.command);
+        crate::types::memory_v2::check_child_command(&resources, &cwd, &command).await?;
 
         // No command-wrapping is performed here today; `display_command` is
         // populated only by tools that intentionally surface a friendlier form

@@ -17,12 +17,13 @@ impl SessionActor {
         path: &str,
         expected_content_hash: &str,
     ) -> MemoryForgetResponse {
-        let Some(storage) = self.memory.storage() else {
+        let Some(storage) = self.memory.writable_storage() else {
             return rejected(
                 MemoryForgetRejection::MemoryDisabled,
                 "Memory is off for this session.",
             );
         };
+        let is_v2 = storage.mode().is_v2();
         let path = PathBuf::from(path);
         let hash = expected_content_hash.to_owned();
         let session_id = self.session_info.id.to_string();
@@ -34,6 +35,9 @@ impl SessionActor {
                     format!("Delete task failed: {error}"),
                 )
             });
+        if is_v2 && matches!(&result, MemoryForgetResponse::Forgotten { .. }) {
+            self.revoke_v2_memory_prompt().await;
+        }
         tracing::info!(
             target: xai_grok_telemetry::memory_log::TARGET,
             session_id,
@@ -53,6 +57,14 @@ fn rejected(reason: MemoryForgetRejection, message: impl Into<String>) -> Memory
 
 fn forget_blocking(storage: &MemoryStorage, path: &Path, hash: &str) -> MemoryForgetResponse {
     if storage.mode().is_v2() {
+        if storage.v2_availability() != Some(xai_grok_memory::storage::V2Availability::Writable)
+            || storage.preflight_v2().is_err()
+        {
+            return rejected(
+                MemoryForgetRejection::MemoryDisabled,
+                "Memory is unavailable for this session.",
+            );
+        }
         forget_v2(storage, path, hash)
     } else {
         forget_legacy(storage, path, hash)

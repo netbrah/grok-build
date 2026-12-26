@@ -295,7 +295,16 @@ fn hostname_raw() -> Option<String> {
 /// Best-effort: whether `path` lives on a network/remote filesystem. Any detection failure returns `false` (treat as
 /// local) so unclassifiable filesystems keep the historical WAL behavior.
 pub fn is_network_fs(path: &Path) -> bool {
-    imp::is_network_fs(path)
+    try_is_network_fs(path).unwrap_or(false)
+}
+
+/// Classify an existing path without applying a journal-mode override. Callers
+/// requiring local coordination must treat a failed probe as unavailable.
+///
+/// # Errors
+/// Returns an error if the mount cannot be identified.
+pub fn try_is_network_fs(path: &Path) -> std::io::Result<bool> {
+    imp::try_is_network_fs(path)
 }
 
 /// Classify a Linux `statfs(2)` `f_type` as a network/remote filesystem. Magic values from `include/uapi/linux/magic.h`
@@ -377,19 +386,17 @@ mod imp {
     use std::os::unix::ffi::OsStrExt;
     use std::path::Path;
 
-    pub(crate) fn is_network_fs(path: &Path) -> bool {
-        let Ok(cpath) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
-            return false;
-        };
+    pub(crate) fn try_is_network_fs(path: &Path) -> std::io::Result<bool> {
+        let cpath = std::ffi::CString::new(path.as_os_str().as_bytes())?;
         // SAFETY: statfs is zero-initializable POD; cpath is NUL-terminated
         // and st is a valid out-pointer for the duration of the call.
         let mut st: libc::statfs = unsafe { std::mem::zeroed() };
         if unsafe { libc::statfs(cpath.as_ptr(), &mut st) } != 0 {
-            return false;
+            return Err(std::io::Error::last_os_error());
         }
         // Cast through u64: f_type is i64 on 64-bit targets, i32 on some
         // 32-bit ones; the classifier masks to the meaningful low 32 bits.
-        super::is_network_fs_magic(st.f_type as u64)
+        Ok(super::is_network_fs_magic(st.f_type as u64))
     }
 }
 
@@ -398,15 +405,13 @@ mod imp {
     use std::os::unix::ffi::OsStrExt;
     use std::path::Path;
 
-    pub(crate) fn is_network_fs(path: &Path) -> bool {
-        let Ok(cpath) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
-            return false;
-        };
+    pub(crate) fn try_is_network_fs(path: &Path) -> std::io::Result<bool> {
+        let cpath = std::ffi::CString::new(path.as_os_str().as_bytes())?;
         // SAFETY: statfs is zero-initializable POD; cpath is NUL-terminated
         // and st is a valid out-pointer for the duration of the call.
         let mut st: libc::statfs = unsafe { std::mem::zeroed() };
         if unsafe { libc::statfs(cpath.as_ptr(), &mut st) } != 0 {
-            return false;
+            return Err(std::io::Error::last_os_error());
         }
         // Stack-copy the fixed array to u8 (c_char is i8 here), no heap;
         // take up to the first NUL.
@@ -416,7 +421,7 @@ mod imp {
             .get(..len)
             .and_then(|b| std::str::from_utf8(b).ok())
             .unwrap_or("");
-        super::is_network_fs_mac(st.f_flags, name)
+        Ok(super::is_network_fs_mac(st.f_flags, name))
     }
 }
 
@@ -443,9 +448,9 @@ mod imp {
     use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetVolumePathNameW};
     use windows_sys::Win32::System::WindowsProgramming::DRIVE_REMOTE;
 
-    pub(crate) fn is_network_fs(path: &Path) -> bool {
+    pub(crate) fn try_is_network_fs(path: &Path) -> std::io::Result<bool> {
         if super::is_windows_unc(&path.to_string_lossy()) {
-            return true;
+            return Ok(true);
         }
         // Mapped drives (e.g. Z: on SMB): resolve the volume root and ask
         // for its drive type; any failure → local (historical behavior).
@@ -455,9 +460,12 @@ mod imp {
         // length is passed in characters, as the API requires.
         unsafe {
             if GetVolumePathNameW(wide.as_ptr(), root.as_mut_ptr(), root.len() as u32) == 0 {
-                return false;
+                return Err(std::io::Error::last_os_error());
             }
-            GetDriveTypeW(root.as_ptr()) == DRIVE_REMOTE
+            match GetDriveTypeW(root.as_ptr()) {
+                0 | 1 => Err(std::io::Error::other("unknown volume type")),
+                drive => Ok(drive == DRIVE_REMOTE),
+            }
         }
     }
 }
@@ -468,8 +476,8 @@ mod imp {
 mod imp {
     use std::path::Path;
 
-    pub(crate) fn is_network_fs(_path: &Path) -> bool {
-        false
+    pub(crate) fn try_is_network_fs(_path: &Path) -> std::io::Result<bool> {
+        Err(std::io::ErrorKind::Unsupported.into())
     }
 }
 
@@ -477,6 +485,15 @@ mod imp {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn strict_probe_preserves_missing_path_error_without_changing_legacy_defaults() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("missing");
+        #[cfg(unix)]
+        assert!(try_is_network_fs(&path).is_err());
+        assert!(!is_network_fs(&path));
+    }
 
     fn journal_mode(conn: &rusqlite::Connection) -> String {
         conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))

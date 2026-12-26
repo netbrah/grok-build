@@ -2299,118 +2299,160 @@ impl SessionActor {
     pub(super) fn is_first_turn_memory_score_visible(score: f64) -> bool {
         format!("{score:.2}") != "0.00"
     }
-    /// Compute the first-turn memory reminder, if one should be injected.
-    /// A block persisted by an earlier session segment (a prior `--resume` process, or a turn before a compaction) is reused verbatim.
-    /// [`conversation_has_memory_context`]: crate::session::helpers::memory_context::conversation_has_memory_context.
-    pub(crate) async fn first_turn_memory_reminder(&self) -> Option<String> {
-        if self
-            .memory
-            .context_injected
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
-            return None;
-        }
-        let is_v2_mode =
-            self.memory.is_enabled() && self.memory.mode() == Some(crate::config::MemoryMode::V2);
-        let is_v2 = self.memory.can_expose_v2();
+    /// Revoke both forms of the frozen context and its accepted deltas.
+    pub(crate) async fn revoke_v2_memory_prompt(&self) {
         self.memory
             .context_injected
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-        if is_v2_mode && !is_v2 {
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        self.chat_state_handle.revoke_memory_context().await;
+        self.abort_and_clear_prefire().await;
+    }
+
+    async fn read_v2_context(
+        &self,
+    ) -> Option<crate::session::helpers::memory_context::V2InjectedContext> {
+        if !self.memory.can_expose_v2() {
             return None;
         }
-        if is_v2 {
-            let compact_index = self.memory.v2_config.compact_index_enabled;
-            let conversation = self.chat_state_handle.get_conversation().await;
-            if crate::session::helpers::memory_context::conversation_has_memory_context(
-                &conversation,
-            ) {
-                tracing::info!(
-                    target: xai_grok_telemetry::memory_log::TARGET,
-                    "MEMORY_INJECT: persisted v2 manifests reused to preserve prompt cache"
-                );
-                let block = conversation.first().and_then(|item| match item {
-                    xai_grok_sampling_types::ConversationItem::System(sys) => sys
-                        .content
-                        .find(xai_chat_state::MEMORY_CONTEXT_OPEN_TAG)
-                        .and_then(|start| sys.content.get(start..)),
-                    _ => None,
-                });
-                let injected_bytes = block.map(|text| text.len() as u64).unwrap_or(0);
-                let estimated_tokens = block
-                    .map(xai_token_estimation::estimate_tokens)
-                    .unwrap_or(0);
-                if injected_bytes > 0 {
-                    self.memory.record_injected_bytes(injected_bytes);
-                }
+        let storage = self.memory.storage()?;
+        let compact_index = self.memory.v2_config.compact_index_enabled;
+        let context = tokio::task::spawn_blocking(move || {
+            crate::session::helpers::memory_context::format_v2_memory_context(
+                &storage,
+                compact_index,
+            )
+        })
+        .await;
+        if !self.memory.can_expose_v2() {
+            return None;
+        }
+        match context {
+            Ok(Ok(context)) => Some(context),
+            _ => {
                 crate::session::memory_observation::log_memory_injection(
                     self.session_info.id.to_string(),
-                    xai_grok_telemetry::memory_telemetry::MemoryInjectionOutcome::Skipped,
+                    xai_grok_telemetry::memory_telemetry::MemoryInjectionOutcome::Error,
                     crate::session::memory_observation::MemoryInjectionMetrics {
-                        injected_bytes,
-                        estimated_tokens,
-                        was_reused: true,
                         compact_index,
                         ..Default::default()
                     },
                 );
+                None
+            }
+        }
+    }
+
+    /// Sync once at the first safe boundary. Read-only manifest comparison
+    /// also catches manual remember/forget operations with no capture event.
+    pub(super) async fn sync_v2_memory_context(&self) -> bool {
+        use crate::session::helpers::memory_context::memory_delta;
+        use std::sync::atomic::Ordering;
+        use xai_chat_state::conversation_util::memory_context;
+        use xai_grok_telemetry::memory_telemetry::MemoryInjectionOutcome;
+
+        let Some((snapshot, history)) = self.chat_state_handle.capture_turn_history().await else {
+            return false;
+        };
+        let frozen = memory_context(&history);
+        if !self.memory.can_expose_v2() {
+            if frozen.is_some()
+                || history
+                    .iter()
+                    .any(xai_chat_state::conversation_util::is_memory_delta)
+            {
+                self.revoke_v2_memory_prompt().await;
+            }
+            return true;
+        }
+        if xai_grok_sampling_types::has_dangling_tool_calls(&history) {
+            return false;
+        }
+        if frozen.is_some() && self.memory.is_read_only_child() {
+            // A fork that inherited the parent's admitted snapshot needs no
+            // storage read and never publishes a more recent manifest.
+            self.memory.context_injected.store(true, Ordering::Relaxed);
+            return true;
+        }
+        let start = std::time::Instant::now();
+        let Some(context) = self.read_v2_context().await else {
+            if !self.memory.can_expose_v2() {
+                self.revoke_v2_memory_prompt().await;
+            }
+            return true;
+        };
+        let item = if let Some(block) = frozen {
+            if !self.memory.context_injected.swap(true, Ordering::Relaxed) {
+                self.memory.record_injected_bytes(block.len() as u64);
+                crate::session::memory_observation::log_memory_injection(
+                    self.session_info.id.to_string(),
+                    MemoryInjectionOutcome::Skipped,
+                    crate::session::memory_observation::MemoryInjectionMetrics {
+                        injected_bytes: block.len() as u64,
+                        estimated_tokens: xai_token_estimation::estimate_tokens(block),
+                        was_reused: true,
+                        compact_index: self.memory.v2_config.compact_index_enabled,
+                        ..Default::default()
+                    },
+                );
+            }
+            let Some(delta) = memory_delta(&history, &context.content) else {
+                return true;
+            };
+            delta
+        } else if self.native_checkpoint_covers_history().await {
+            wrap_in_reminder_tag(&context.content, self.reminder_wrapper_tag())
+        } else {
+            ConversationItem::system(&context.content)
+        };
+        let text = item.text_content();
+        if !self.memory.can_expose_v2()
+            || !self
+                .chat_state_handle
+                .accept_memory_update(snapshot.head, item)
+                .await
+        {
+            return false;
+        }
+        self.memory.context_injected.store(true, Ordering::Relaxed);
+        self.memory.injection_count.fetch_add(1, Ordering::Relaxed);
+        self.memory.record_injected_bytes(text.len() as u64);
+        crate::session::memory_observation::log_memory_injection(
+            self.session_info.id.to_string(),
+            MemoryInjectionOutcome::Results,
+            crate::session::memory_observation::MemoryInjectionMetrics {
+                result_count: context
+                    .global_entry_count
+                    .saturating_add(context.workspace_entry_count),
+                injected_bytes: text.len() as u64,
+                estimated_tokens: xai_token_estimation::estimate_tokens(&text),
+                global_entry_count: context.global_entry_count,
+                workspace_entry_count: context.workspace_entry_count,
+                compact_index: self.memory.v2_config.compact_index_enabled,
+                duration_ms: start.elapsed().as_millis() as u64,
+                ..Default::default()
+            },
+        );
+        true
+    }
+
+    /// A candidate preview does not close the v2 latch. Only an accepted
+    /// history item can freeze the first manifest, even when it is empty.
+    pub(crate) async fn first_turn_memory_reminder(&self) -> Option<String> {
+        if self.memory.mode() == Some(crate::config::MemoryMode::V2) {
+            let conversation = self.chat_state_handle.get_conversation().await;
+            if crate::session::helpers::memory_context::conversation_has_memory_context(
+                &conversation,
+            ) {
                 return None;
             }
-            let inject_start = std::time::Instant::now();
-            let storage = self.memory.storage()?;
-            let context = tokio::task::spawn_blocking(move || {
-                crate::session::helpers::memory_context::format_v2_memory_context(
-                    &storage,
-                    compact_index,
-                )
-            })
-            .await
-            .map_err(|error| error.to_string())
-            .and_then(std::convert::identity);
-            return match context {
-                Ok(context) => {
-                    let injected_bytes = context.content.len() as u64;
-                    self.memory.record_injected_bytes(injected_bytes);
-                    crate::session::memory_observation::log_memory_injection(
-                        self.session_info.id.to_string(),
-                        xai_grok_telemetry::memory_telemetry::MemoryInjectionOutcome::Results,
-                        crate::session::memory_observation::MemoryInjectionMetrics {
-                            result_count: context
-                                .global_entry_count
-                                .saturating_add(context.workspace_entry_count),
-                            injected_bytes,
-                            estimated_tokens: xai_token_estimation::estimate_tokens(
-                                &context.content,
-                            ),
-                            global_entry_count: context.global_entry_count,
-                            workspace_entry_count: context.workspace_entry_count,
-                            compact_index,
-                            duration_ms: inject_start.elapsed().as_millis() as u64,
-                            ..Default::default()
-                        },
-                    );
-                    self.memory
-                        .injection_count
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    Some(context.content)
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        target: xai_grok_telemetry::memory_log::TARGET,
-                        %error,
-                        "MEMORY_INJECT: failed to generate v2 manifest context"
-                    );
-                    crate::session::memory_observation::log_memory_injection(
-                        self.session_info.id.to_string(),
-                        xai_grok_telemetry::memory_telemetry::MemoryInjectionOutcome::Error,
-                        crate::session::memory_observation::MemoryInjectionMetrics {
-                            compact_index,
-                            ..Default::default()
-                        },
-                    );
-                    None
-                }
-            };
+            return self.read_v2_context().await.map(|context| context.content);
+        }
+        if self
+            .memory
+            .context_injected
+            .swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            return None;
         }
         if !self.memory.initial_injection_config.enabled {
             tracing::info!(
@@ -3024,6 +3066,7 @@ impl SessionActor {
         let mut discovery_pause_reminded: bool = false;
         let mut answered_searches = std::collections::HashSet::<String>::new();
         let mut length_salvage_streak = LengthSalvageStreak::default();
+        let mut memory_checked = false;
         let mut auth_retry_schedule = AuthRetrySchedule::new();
         let mut rate_limit_waits = self.rate_limit_wait_budget(
             sampling_config
@@ -3146,6 +3189,26 @@ impl SessionActor {
             }
             let native_inputs_held = !fresh_attempt || self.native_inputs_held().await;
             let memory_reminder = if native_inputs_held {
+                None
+            } else if self.memory.mode() == Some(crate::config::MemoryMode::V2) {
+                if !memory_checked && !salvage.awaiting_continuation() {
+                    memory_checked = self.sync_v2_memory_context().await;
+                } else if memory_checked
+                    && self.memory.can_expose_v2()
+                    && !self
+                        .memory
+                        .context_injected
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    // A compaction can reset the process latch during this turn.
+                    // Rediscover accepted state without re-rendering mid-turn.
+                    let history = self.chat_state_handle.get_conversation().await;
+                    if xai_chat_state::conversation_util::memory_context(&history).is_some() {
+                        self.memory
+                            .context_injected
+                            .store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
                 None
             } else {
                 self.memory_for_build(salvage.awaiting_continuation()).await

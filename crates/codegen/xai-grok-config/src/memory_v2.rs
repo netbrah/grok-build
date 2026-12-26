@@ -59,11 +59,33 @@ impl MemoryV2Rollout {
     }
 }
 
+/// A local catalog key or a provider-qualified model with explicit utility effort.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum MemoryRouteRef {
+    Model(String),
+    Route {
+        model: String,
+        provider_id: Option<String>,
+        reasoning_effort: Option<String>,
+    },
+}
+
 /// Raw top-level `[memory_v2]` enablement, rollout, kill-switch, and retention
 /// settings.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct MemoryV2Settings {
+    /// Default local model for memory jobs. An unset route follows the active model.
+    pub model: Option<MemoryRouteRef>,
+    /// Override for turn extraction. Also accepts capture_model.
+    #[serde(alias = "capture_model")]
+    pub extract_model: Option<MemoryRouteRef>,
+    /// Override for single-shot and batch Dream. Also accepts dream_model.
+    #[serde(alias = "dream_model")]
+    pub consolidation_model: Option<MemoryRouteRef>,
+    /// Override for memory note rewrites.
+    pub rewrite_model: Option<MemoryRouteRef>,
     /// Primary opt-in for the memory-v2 implementation. Absent or false falls
     /// through to legacy memory enablement.
     pub enabled: Option<bool>,

@@ -414,7 +414,7 @@ pub fn build_generate_content_request(req: &ConversationRequest) -> GenerateCont
         && let Some(schema) = req.json_schema.as_ref()
     {
         generation_config.response_mime_type = Some("application/json".to_owned());
-        generation_config.response_json_schema = Some(schema.clone());
+        generation_config.response_json_schema = Some(lower_json_schema(schema));
     }
 
     GenerateContentRequest {
@@ -668,39 +668,67 @@ const JSON_SCHEMA_NAME_MAP_KEYWORDS: &[&str] = &[
 /// name → schema map, or a list of schemas) are descended into: literal
 /// data under `default`, `examples`, `enum` or `const` is never touched.
 pub fn rewrite_const_as_enum(schema: &serde_json::Value) -> serde_json::Value {
-    fn rewrite(schema: &serde_json::Value, is_name_map: bool) -> serde_json::Value {
-        match schema {
-            serde_json::Value::Array(items) => {
-                serde_json::Value::Array(items.iter().map(|item| rewrite(item, false)).collect())
-            }
-            serde_json::Value::Object(map) => {
-                let mut result = serde_json::Map::with_capacity(map.len());
-                for (key, value) in map {
-                    let rewritten =
-                        if is_name_map || JSON_SCHEMA_SUBSCHEMA_KEYWORDS.contains(&key.as_str()) {
-                            rewrite(value, false)
-                        } else if JSON_SCHEMA_NAME_MAP_KEYWORDS.contains(&key.as_str()) {
-                            rewrite(value, true)
-                        } else {
-                            value.clone()
-                        };
-                    result.insert(key.clone(), rewritten);
-                }
-                if !is_name_map
-                    && !result.contains_key("enum")
-                    && result
-                        .get("const")
-                        .is_some_and(|v| v.is_string() || v.is_number())
-                    && let Some(value) = result.remove("const")
+    rewrite_schema(schema, false, false)
+}
+
+/// Lower only schema keywords. Property names, examples and enum literals are data.
+pub fn lower_json_schema(schema: &serde_json::Value) -> serde_json::Value {
+    rewrite_schema(schema, false, true)
+}
+
+fn rewrite_schema(
+    schema: &serde_json::Value,
+    is_name_map: bool,
+    portable: bool,
+) -> serde_json::Value {
+    match schema {
+        serde_json::Value::Array(items) => serde_json::Value::Array(
+            items
+                .iter()
+                .map(|item| rewrite_schema(item, false, portable))
+                .collect(),
+        ),
+        serde_json::Value::Object(map) => {
+            let mut result = serde_json::Map::with_capacity(map.len());
+            for (key, value) in map {
+                if portable
+                    && !is_name_map
+                    && matches!(
+                        key.as_str(),
+                        "minLength"
+                            | "maxLength"
+                            | "minimum"
+                            | "maximum"
+                            | "minItems"
+                            | "maxItems"
+                            | "pattern"
+                    )
                 {
-                    result.insert("enum".to_owned(), serde_json::Value::Array(vec![value]));
+                    continue;
                 }
-                serde_json::Value::Object(result)
+                let rewritten =
+                    if is_name_map || JSON_SCHEMA_SUBSCHEMA_KEYWORDS.contains(&key.as_str()) {
+                        rewrite_schema(value, false, portable)
+                    } else if JSON_SCHEMA_NAME_MAP_KEYWORDS.contains(&key.as_str()) {
+                        rewrite_schema(value, true, portable)
+                    } else {
+                        value.clone()
+                    };
+                result.insert(key.clone(), rewritten);
             }
-            other => other.clone(),
+            if !is_name_map
+                && !result.contains_key("enum")
+                && result
+                    .get("const")
+                    .is_some_and(|v| v.is_string() || v.is_number())
+                && let Some(value) = result.remove("const")
+            {
+                result.insert("enum".to_owned(), serde_json::Value::Array(vec![value]));
+            }
+            serde_json::Value::Object(result)
         }
+        other => other.clone(),
     }
-    rewrite(schema, false)
 }
 
 /// `functionCall.args` is a JSON object; a non-object or unparseable stored

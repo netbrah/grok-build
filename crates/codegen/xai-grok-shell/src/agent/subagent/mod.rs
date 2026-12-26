@@ -276,6 +276,7 @@ pub(crate) struct SubagentSpawnContext {
     pub session_env: Arc<HashMap<String, String>>,
     /// Parent's memory config, shared so the child can access the same cross-session memory store.
     pub memory_config: Option<crate::config::MemoryConfig>,
+    pub parent_v2_storage: Option<crate::session::memory::MemoryStorage>,
     /// Parent's selected memory implementation, retained even when memory is disabled.
     pub memory_mode: crate::config::MemoryMode,
     pub web_search_sampling_config: Option<xai_grok_sampler::SamplerConfig>,

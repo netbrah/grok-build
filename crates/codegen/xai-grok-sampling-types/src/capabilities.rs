@@ -184,6 +184,12 @@ pub struct WireCapabilities {
     pub thinking: bool,
     pub structured_output: StructuredOutput,
     pub embeddings: Embeddings,
+    /// Relative to the bound endpoint. OpenAI-compatible routes default to /embeddings.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub embedding_path: Option<String>,
+    /// Only a route declaring support receives the optional dimensions parameter.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub embedding_supports_dimensions: Option<bool>,
     pub tool_search: ToolSearchMode,
     pub hosted_tools: HostedTools,
     pub input_modalities: BTreeSet<InputModality>,
@@ -212,6 +218,8 @@ impl Default for WireCapabilities {
             thinking: false,
             structured_output: StructuredOutput::PromptGuidedJson,
             embeddings: Embeddings::None,
+            embedding_path: None,
+            embedding_supports_dimensions: None,
             tool_search: ToolSearchMode::Off,
             hosted_tools: HostedTools::default(),
             input_modalities: BTreeSet::from([InputModality::Text]),

@@ -192,6 +192,7 @@ impl BatchDreamStore {
     ) -> Result<BatchDreamStore> {
         let scope_dir = scope_dir.as_ref().to_path_buf();
         let access = V2MemoryAccessPolicy::new(global_dir, workspace_dir)?;
+        access.require_scope(&scope_dir, scope)?;
         let expected = match scope {
             V2MemoryScope::Global => global_dir,
             V2MemoryScope::Workspace => workspace_dir,
@@ -298,7 +299,8 @@ impl BatchDreamStore {
 
     pub(crate) fn connection(&self) -> Result<rusqlite::Connection> {
         let path = self.scope_dir.join("memory_state.sqlite");
-        Ok(JournalMode::for_db_path(&path).open(&path)?)
+        crate::v2_locality::check_database(&path)?;
+        Ok(JournalMode::Wal.open(&path)?)
     }
 
     /// Claim the oldest pending notes that fit the request's byte budget;
@@ -308,6 +310,15 @@ impl BatchDreamStore {
     /// `Busy` while another consolidation holds the lease, `Conflict` while a
     /// default-runner plan awaits recovery, `Invalid` for a malformed request, or storage errors.
     pub fn claim(&self, request: &BatchClaimRequest<'_>) -> Result<Option<BatchLease>> {
+        self.claim_for_route(request, None)
+    }
+
+    /// Automatic runs skip the unchanged notes previously rejected by this route.
+    pub fn claim_for_route(
+        &self,
+        request: &BatchClaimRequest<'_>,
+        automatic_route: Option<&str>,
+    ) -> Result<Option<BatchLease>> {
         self.control.check()?;
         let expires_at = validate_claim_request(request)?;
         self.recover(request.now)?;
@@ -336,7 +347,7 @@ impl BatchDreamStore {
             ));
         }
         self.sync_queue(&transaction)?;
-        let notes = self.select_notes(&transaction, request)?;
+        let notes = self.select_notes(&transaction, request, automatic_route)?;
         if notes.is_empty() {
             transaction.commit()?;
             return Ok(None);
@@ -466,6 +477,7 @@ impl BatchDreamStore {
         &self,
         transaction: &rusqlite::Transaction<'_>,
         request: &BatchClaimRequest<'_>,
+        automatic_route: Option<&str>,
     ) -> Result<Vec<ClaimedNote>> {
         transaction.execute_batch(
             "CREATE TEMP TABLE IF NOT EXISTS batch_dream_skip(path TEXT PRIMARY KEY);
@@ -487,8 +499,10 @@ impl BatchDreamStore {
                     "SELECT path, content_hash, created_at FROM batch_dream_queue q
                      WHERE status = 'pending'
                        AND NOT EXISTS(SELECT 1 FROM batch_dream_skip s WHERE s.path = q.path)
+                       AND NOT EXISTS (SELECT 1 FROM memory_v2_terminal_dream_inputs d
+                           WHERE d.route = ?1 AND d.source_path=q.path AND d.content_hash=q.content_hash)
                      ORDER BY queue_order, created_at, path LIMIT 1",
-                    [],
+                    params![automatic_route],
                     |row| Ok((row.get::<_, String>(0)?, row.get(1)?, row.get(2)?)),
                 )
                 .optional()?
@@ -529,7 +543,11 @@ impl BatchDreamStore {
             if hash_bytes(content.as_bytes()) != content_hash {
                 continue;
             }
-            if !notes.is_empty() && used.saturating_add(content.len()) > budget {
+            if content.len() > budget {
+                // Already in the run-local skip set. Leave it pending for a larger budget.
+                continue;
+            }
+            if used.saturating_add(content.len()) > budget {
                 break;
             }
             used = used.saturating_add(content.len());
@@ -544,6 +562,29 @@ impl BatchDreamStore {
             (left.created_at, &left.path).cmp(&(right.created_at, &right.path))
         });
         Ok(notes)
+    }
+
+    /// Release refused notes without charging a deferral or publishing a plan.
+    pub fn reject(&self, lease: &BatchLease, route: &str, now: i64) -> Result<()> {
+        let mut connection = self.connection()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        self.validate_lease(&tx, lease, now)?;
+        crate::v2_consolidation::record_terminal_inputs(&tx, &lease.operation_id, route)?;
+        tx.execute(
+            "UPDATE batch_dream_queue SET status='pending' WHERE path IN
+             (SELECT path FROM batch_dream_batch_notes WHERE operation_id=?1)",
+            params![lease.operation_id],
+        )?;
+        tx.execute("UPDATE batch_dream_batches SET status='released',completed_at=?2 WHERE operation_id=?1",
+            params![lease.operation_id, now])?;
+        tx.execute("UPDATE consolidation_operations SET status='failed', last_error='terminal model failure' WHERE operation_id=?1",
+            params![lease.operation_id])?;
+        tx.execute(
+            "UPDATE consolidation_lock SET owner=NULL,expires_at=NULL WHERE singleton=1",
+            [],
+        )?;
+        tx.commit()?;
+        Ok(())
     }
 
     pub(crate) fn validate_lease(

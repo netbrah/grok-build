@@ -25,11 +25,30 @@ pub enum SaveRememberNoteError {
     V2(#[from] crate::v2::V2StorageError),
 }
 
+/// The storage decision is shared by the actor, its workers and all children.
+/// Unavailable is terminal for the lifetime of this session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum V2Availability {
+    Writable,
+    ReadOnly,
+    Off,
+    Unavailable,
+}
+
+#[derive(Debug, Clone)]
+struct V2Session {
+    status: tokio::sync::watch::Sender<V2Availability>,
+    child: bool,
+    #[cfg(any(test, feature = "test-support"))]
+    probe: Option<fn(&Path) -> std::io::Result<bool>>,
+}
+
 /// Handles file I/O for the memory storage layer.
 /// Memory files are human-readable/editable Markdown stored under `~/.grok/memory/`.
 /// Workspace-scoped files live under a directory named `{project-slug}-{hash8}`, e.g. `~/.grok/memory/xai-a3f7b2c9/`.
 #[derive(Debug, Clone)]
 pub struct MemoryStorage {
+    v2: Option<V2Session>,
     mode: MemoryMode,
     /// `~/.grok/memory/`
     global_dir: PathBuf,
@@ -56,15 +75,23 @@ impl MemoryStorage {
         match mode {
             MemoryMode::Legacy => Self::new(cwd, root_override),
             MemoryMode::V2 => {
-                let root = root_override
-                    .map(Path::to_path_buf)
-                    .unwrap_or_else(|| grok_home().join("memory-v2"));
+                let root = v2_root(
+                    root_override,
+                    std::env::var_os("XDG_STATE_HOME").as_deref().map(Path::new),
+                );
+                let workspace = canonical_workspace(cwd);
                 Self {
                     mode,
+                    v2: Some(V2Session {
+                        status: tokio::sync::watch::channel(V2Availability::Writable).0,
+                        child: false,
+                        #[cfg(any(test, feature = "test-support"))]
+                        probe: None,
+                    }),
                     global_dir: root.join("global"),
-                    workspace_dir: root.join("workspaces").join(compute_workspace_hash(cwd)),
+                    workspace_dir: root.join("workspaces").join(v2_workspace_hash(&workspace)),
                     workspace_path: cwd.to_path_buf(),
-                    ephemeral: is_ephemeral_cwd(cwd),
+                    ephemeral: is_ephemeral_cwd(&workspace),
                 }
             }
         }
@@ -91,6 +118,7 @@ impl MemoryStorage {
 
         Self {
             mode: MemoryMode::Legacy,
+            v2: None,
             global_dir,
             workspace_dir,
             workspace_path: cwd.to_path_buf(),
@@ -103,11 +131,124 @@ impl MemoryStorage {
     pub fn with_paths(global_dir: PathBuf, workspace_dir: PathBuf) -> Self {
         Self {
             mode: MemoryMode::Legacy,
+            v2: None,
             global_dir,
             workspace_dir,
             workspace_path: PathBuf::from("/test/workspace"),
             ephemeral: false,
         }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_v2_mount_probe(mut self, probe: fn(&Path) -> std::io::Result<bool>) -> Self {
+        self.v2.as_mut().expect("v2 storage").probe = Some(probe);
+        self
+    }
+
+    /// Keep the parent's exact roots, including when the child works in a
+    /// temporary checkout. A child cannot change the parent's toggle.
+    pub fn read_only_child(&self) -> Option<Self> {
+        let mut child = self.clone();
+        child.v2.as_mut()?.child = true;
+        Some(child)
+    }
+
+    pub fn v2_availability(&self) -> Option<V2Availability> {
+        let session = self.v2.as_ref()?;
+        let status = *session.status.borrow();
+        Some(if session.child && status == V2Availability::Writable {
+            V2Availability::ReadOnly
+        } else {
+            status
+        })
+    }
+
+    pub fn is_read_only_child(&self) -> bool {
+        self.v2.as_ref().is_some_and(|session| session.child)
+    }
+
+    pub fn subscribe_v2(&self) -> Option<tokio::sync::watch::Receiver<V2Availability>> {
+        self.v2.as_ref().map(|session| session.status.subscribe())
+    }
+
+    pub fn set_v2_enabled(&self, enabled: bool) {
+        if let Some(session) = &self.v2
+            && !session.child
+        {
+            let next = if enabled {
+                V2Availability::Writable
+            } else {
+                V2Availability::Off
+            };
+            session.status.send_if_modified(|status| {
+                if *status == V2Availability::Unavailable || *status == next {
+                    return false;
+                }
+                *status = next;
+                true
+            });
+        }
+    }
+
+    pub fn mark_v2_unavailable(&self) {
+        if let Some(session) = &self.v2 {
+            session.status.send_if_modified(|status| {
+                if *status == V2Availability::Unavailable {
+                    return false;
+                }
+                *status = V2Availability::Unavailable;
+                true
+            });
+        }
+    }
+
+    /// Validate both scopes before any mutation, including a global-only save.
+    /// A failed locality proof revokes every clone, including file-tool access.
+    pub fn preflight_v2(&self) -> std::io::Result<()> {
+        if self.v2_availability() == Some(V2Availability::Off) {
+            return Err(std::io::Error::other("memory-v2 is off for this session"));
+        }
+        self.preflight_tree()
+    }
+
+    fn preflight_tree(&self) -> std::io::Result<()> {
+        if self.mode.is_legacy() {
+            return Ok(());
+        }
+        if self.v2_availability() == Some(V2Availability::Unavailable) {
+            return Err(std::io::Error::other(
+                "memory-v2 storage unavailable for this session",
+            ));
+        }
+        let probe: fn(&Path) -> std::io::Result<bool> = xai_sqlite_journal::try_is_network_fs;
+        #[cfg(any(test, feature = "test-support"))]
+        let probe = self
+            .v2
+            .as_ref()
+            .and_then(|session| session.probe)
+            .unwrap_or(probe);
+        crate::v2_locality::preflight_with(&[&self.global_dir, &self.workspace_dir], &probe)
+            .map_err(|error| {
+                self.mark_v2_unavailable();
+                let kind = match &error {
+                    crate::v2::V2StorageError::Io { source, .. } => source.kind(),
+                    _ => std::io::ErrorKind::Other,
+                };
+                std::io::Error::new(kind, error)
+            })
+    }
+
+    fn preflight_write(&self) -> std::io::Result<()> {
+        if self.is_read_only_child() {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        self.preflight_v2()
+    }
+
+    /// The old workspace directory is only a candidate for a user-directed
+    /// migration: the origin hash can name several independent checkouts.
+    pub fn legacy_workspace_name(&self) -> String {
+        compute_workspace_hash(self.workspace_path())
     }
 
     pub fn global_dir(&self) -> &Path {
@@ -135,6 +276,9 @@ impl MemoryStorage {
     /// Count total indexed chunks via a read-only SQLite connection.
     /// Returns 0 if the index doesn't exist or the query fails.
     pub fn total_chunk_count(&self) -> usize {
+        if self.mode.is_v2() && (self.is_read_only_child() || self.preflight_v2().is_err()) {
+            return 0;
+        }
         let db_path = self.workspace_dir.join("index.sqlite");
         // Journal-mode-aware open: never mmap a legacy WAL -shm on network mounts (SIGBUS); see xai_sqlite_journal::JournalMode::open_readonly
         xai_sqlite_journal::JournalMode::for_db_path(&db_path)
@@ -314,6 +458,7 @@ impl MemoryStorage {
                 .append_to_memory(MemoryScope::Global, &normalized)
                 .map_err(SaveRememberNoteError::Legacy),
             MemoryMode::V2 => {
+                self.preflight_write()?;
                 let root = self.global_dir.parent().ok_or_else(|| {
                     SaveRememberNoteError::V2(crate::v2::V2StorageError::Io {
                         operation: "resolve v2 storage root",
@@ -345,6 +490,7 @@ impl MemoryStorage {
         from: Option<usize>,
         lines: Option<usize>,
     ) -> std::io::Result<String> {
+        self.preflight_v2()?;
         // Security: canonicalize both sides; fail hard if either doesn't exist
         let canonical = dunce::canonicalize(path)?;
         let canonical_global = dunce::canonicalize(&self.global_dir).ok();
@@ -411,6 +557,8 @@ impl MemoryStorage {
     /// Returns paths sorted by scope: global files first, then workspace files.
     pub fn list_memory_files(&self) -> std::io::Result<Vec<PathBuf>> {
         if self.mode.is_v2() {
+            // The disabled parent may browse local notes in the memory modal.
+            self.preflight_tree()?;
             return self.list_v2_memory_files();
         }
         let mut files = Vec::new();
@@ -454,6 +602,10 @@ impl MemoryStorage {
     /// Called on first run with memory enabled to bootstrap the layout.
     pub fn ensure_initialized(&self) -> std::io::Result<()> {
         if self.mode.is_v2() {
+            if self.is_read_only_child() {
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            self.preflight_tree()?;
             let root = self.global_dir.parent().ok_or_else(|| {
                 std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
@@ -526,6 +678,7 @@ impl MemoryStorage {
     /// Deletes MEMORY.md, sessions/, index.sqlite, and any other workspace files.
     /// The directory will be recreated on next session start via `ensure_initialized()`.
     pub fn clear_workspace(&self) -> std::io::Result<bool> {
+        self.preflight_write()?;
         match std::fs::remove_dir_all(&self.workspace_dir) {
             Ok(()) => {
                 tracing::info!(path = %self.workspace_dir.display(), "cleared workspace memory");
@@ -540,6 +693,7 @@ impl MemoryStorage {
     /// Does not remove the global memory directory itself (other workspaces may have subdirectories there).
     /// The file will be recreated on next session start via `ensure_initialized()`.
     pub fn clear_global(&self) -> std::io::Result<bool> {
+        self.preflight_write()?;
         if self.mode.is_v2() {
             return match std::fs::remove_dir_all(&self.global_dir) {
                 Ok(()) => Ok(true),
@@ -707,6 +861,39 @@ fn is_ephemeral_cwd(cwd: &Path) -> bool {
         || s.starts_with("/private/tmp/")
         || s.starts_with("/private/var/tmp/")
         || (s.contains("/private/var/folders/") && s.contains("/T/"))
+}
+
+fn v2_root(root_override: Option<&Path>, state_home: Option<&Path>) -> PathBuf {
+    if let Some(root) = root_override {
+        return root.to_owned();
+    }
+    if let Some(home) = state_home.filter(|path| path.is_absolute()) {
+        return home.join("grok").join("memory-v2");
+    }
+    grok_home().join("memory-v2")
+}
+
+fn canonical_workspace(cwd: &Path) -> PathBuf {
+    let canonical = dunce::canonicalize(cwd).unwrap_or_else(|_| cwd.to_owned());
+    git2::Repository::discover(&canonical)
+        .ok()
+        .and_then(|repo| {
+            repo.workdir()
+                .and_then(|root| dunce::canonicalize(root).ok())
+        })
+        .unwrap_or(canonical)
+}
+
+fn v2_workspace_hash(root: &Path) -> String {
+    let slug = slugify(
+        root.file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("workspace"),
+        40,
+    );
+    let slug = if slug.is_empty() { "workspace" } else { &slug };
+    let hash = blake3::hash(root.as_os_str().as_encoded_bytes()).to_hex();
+    format!("{slug}-{}", hash.get(..8).unwrap_or(&*hash))
 }
 
 /// Compute a human-friendly workspace directory name.
@@ -1592,6 +1779,7 @@ mod tests {
 
         let storage = MemoryStorage {
             mode: MemoryMode::Legacy,
+            v2: None,
             global_dir: global_dir.clone(),
             workspace_dir: workspace_dir.clone(),
             workspace_path: PathBuf::from("/tmp/test"),
@@ -1625,6 +1813,7 @@ mod tests {
 
         let storage = MemoryStorage {
             mode: MemoryMode::Legacy,
+            v2: None,
             global_dir: global_dir.clone(),
             workspace_dir: workspace_dir.clone(),
             workspace_path: PathBuf::from("/tmp/test"),
@@ -1652,6 +1841,7 @@ mod tests {
 
         let storage = MemoryStorage {
             mode: MemoryMode::Legacy,
+            v2: None,
             global_dir: global_dir.clone(),
             workspace_dir: workspace_dir.clone(),
             workspace_path: PathBuf::from("/tmp/test"),
@@ -1963,6 +2153,135 @@ mod tests {
         )
         .unwrap();
         assert_eq!(storage.total_chunk_count(), 0);
+    }
+
+    #[test]
+    fn v2_workspace_identity_uses_the_checkout_even_with_no_origin_or_shared_origin() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().join("memory-v2");
+        let project = temp.path().join("project");
+        let nested = project.join("src/nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        let other = temp.path().join("other/project");
+        let repo = git2::Repository::init(&project).unwrap();
+        let clone = git2::Repository::init(&other).unwrap();
+        let layout = |cwd: &Path| MemoryStorage::new_for_mode(cwd, Some(&root), MemoryMode::V2);
+        let initial = layout(&project);
+        assert_eq!(initial.workspace_dir(), layout(&nested).workspace_dir());
+        for repo in [&repo, &clone] {
+            repo.remote("origin", "https://example.invalid/test/example.git")
+                .unwrap();
+        }
+        assert_eq!(initial.workspace_dir(), layout(&nested).workspace_dir());
+        assert_ne!(
+            layout(&other).workspace_dir(),
+            layout(&project).workspace_dir()
+        );
+        assert_eq!(
+            layout(&other).legacy_workspace_name(),
+            layout(&nested).legacy_workspace_name()
+        );
+        assert!(
+            initial
+                .workspace_dir()
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("project-")
+        );
+        #[cfg(unix)]
+        {
+            let alias = temp.path().join("alias");
+            std::os::unix::fs::symlink(&nested, &alias).unwrap();
+            assert_eq!(initial.workspace_dir(), layout(&alias).workspace_dir());
+        }
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn v2_linked_worktree_has_its_own_identity_but_children_keep_the_parent_scope() {
+        let temp = TempDir::new().unwrap();
+        let project = temp.path().join("project");
+        let linked = temp.path().join("linked");
+        let repo = git2::Repository::init(&project).unwrap();
+        let tree = repo
+            .find_tree(repo.index().unwrap().write_tree().unwrap())
+            .unwrap();
+        let signature = git2::Signature::now("Fixture", "fixture@example.invalid").unwrap();
+        repo.commit(Some("HEAD"), &signature, &signature, "initial", &tree, &[])
+            .unwrap();
+        let _worktree = repo.worktree("linked", &linked, None).unwrap();
+        let parent = MemoryStorage::new_for_mode(&project, Some(temp.path()), MemoryMode::V2);
+        let separate = MemoryStorage::new_for_mode(&linked, Some(temp.path()), MemoryMode::V2);
+        assert_ne!(parent.workspace_dir(), separate.workspace_dir());
+        let child = parent.read_only_child().unwrap();
+        assert_eq!(parent.workspace_dir(), child.workspace_dir());
+        assert_eq!(child.v2_availability(), Some(V2Availability::ReadOnly));
+        assert!(child.ensure_initialized().is_err());
+        assert!(child.save_remember_note("ignored").is_err());
+        assert!(child.clear_global().is_err());
+        assert!(child.clear_workspace().is_err());
+        assert!(!parent.global_dir().exists());
+        assert!(!parent.workspace_dir().exists());
+    }
+
+    #[test]
+    fn v2_state_home_selects_a_complete_namespaced_tree_after_explicit_override() {
+        let temp = TempDir::new().unwrap();
+        let home = temp.path().join("state");
+        let custom = temp.path().join("custom");
+        let root = v2_root(None, Some(&home));
+        assert_eq!(root, home.join("grok/memory-v2"));
+        assert_eq!(v2_root(Some(&custom), Some(&home)), custom);
+        assert_eq!(
+            v2_root(None, Some(Path::new("relative"))),
+            v2_root(None, None)
+        );
+        let storage =
+            MemoryStorage::new_for_mode(Path::new("/home/project"), Some(&root), MemoryMode::V2);
+        storage.ensure_initialized().unwrap();
+        for scope in [storage.global_dir(), storage.workspace_dir()] {
+            assert!(scope.starts_with(&root));
+            for name in [
+                "index.sqlite",
+                "memory_state.sqlite",
+                "MEMORY.md",
+                "topics",
+                "archive",
+                "observations/_inbox",
+            ] {
+                assert!(scope.join(name).exists(), "missing {name}");
+            }
+        }
+        assert!(!custom.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn v2_unsafe_workspace_prevents_global_creation_and_latches_across_toggles() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().join("storage");
+        let storage =
+            MemoryStorage::new_for_mode(Path::new("/home/project"), Some(&root), MemoryMode::V2);
+        let child = storage.read_only_child().unwrap();
+        let mut status = storage.subscribe_v2().unwrap();
+        std::fs::create_dir_all(storage.workspace_dir()).unwrap();
+        let link = storage.workspace_dir().join("index.sqlite-wal");
+        std::os::unix::fs::symlink(temp.path().join("absent"), &link).unwrap();
+        assert!(storage.ensure_initialized().is_err());
+        assert_eq!(*status.borrow_and_update(), V2Availability::Unavailable);
+        std::fs::remove_file(link).unwrap();
+        storage.set_v2_enabled(false);
+        storage.set_v2_enabled(true);
+        assert!(!status.has_changed().unwrap());
+        assert_eq!(child.v2_availability(), Some(V2Availability::Unavailable));
+        assert!(storage.save_remember_note("unavailable").is_err());
+        assert!(storage.clear_workspace().is_err());
+        assert!(!storage.global_dir().exists());
+        assert_eq!(
+            std::fs::read_dir(storage.workspace_dir()).unwrap().count(),
+            0
+        );
     }
 
     #[test]

@@ -2105,7 +2105,7 @@ pub(super) fn build_messages_request_inner(
         .json_schema
         .as_ref()
         .map(|schema| crate::messages::OutputFormat::JsonSchema {
-            schema: schema.clone(),
+            schema: super::lower_json_schema(schema),
         });
 
     // Per-model thinking knowledge (D4): the table row wins when the slug

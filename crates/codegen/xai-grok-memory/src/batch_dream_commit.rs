@@ -92,6 +92,7 @@ impl BatchDreamStore {
         let mut changed_bases = BTreeMap::new();
         for change in &commit.changes {
             let target = self.validate_topic_path(&connection, change.path())?;
+            crate::v2_locality::check_path(&target)?;
             let mut stage = tempfile::Builder::new()
                 .prefix(STAGE_PREFIX)
                 .tempfile_in(self.scope_dir.join(TOPICS_DIR))?;
@@ -281,6 +282,7 @@ impl BatchDreamStore {
             pending.push((change, target));
         }
         for (change, target) in pending {
+            crate::v2_locality::check_path(&target)?;
             if change.base_hash.is_none() {
                 // A hard link fails instead of replacing a topic created meanwhile.
                 std::fs::hard_link(&change.stage_path, &target)?;
@@ -348,6 +350,7 @@ impl BatchDreamStore {
                 .ok_or_else(|| BatchDreamError::Invalid(format!("note {path} has no name")))?;
             let archived_relative =
                 format!("archive/{operation_id}/{}", file_name.to_string_lossy());
+            crate::v2_locality::check_path(&archive_dir)?;
             std::fs::create_dir_all(&archive_dir)?;
             copy_note_idempotently(
                 &self.scope_dir.join(path),
@@ -444,6 +447,7 @@ impl BatchDreamStore {
             let source = self.scope_dir.join(path);
             match read_bounded(&source, MAX_NOTE_BYTES as u64) {
                 Ok(bytes) if crate::batch_dream_io::hash_bytes(&bytes) == *content_hash => {
+                    crate::v2_locality::check_path(&source)?;
                     std::fs::remove_file(&source)?;
                 }
                 Ok(_) | Err(BatchDreamError::Invalid(_)) => {
@@ -464,6 +468,7 @@ impl BatchDreamStore {
             if change.stage_path.parent() != Some(self.scope_dir.join(TOPICS_DIR).as_path()) {
                 return Err(BatchDreamError::Invalid("unsafe stage path".to_owned()));
             }
+            crate::v2_locality::check_path(&change.stage_path)?;
             match std::fs::remove_file(&change.stage_path) {
                 Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
                     return Err(BatchDreamError::Io(error));
@@ -491,6 +496,7 @@ impl BatchDreamStore {
         archived: &[(String, String)],
     ) -> Result<()> {
         let index_error = |error: rusqlite::Error| BatchDreamError::Database(error);
+        crate::v2_locality::check_database(&self.scope_dir.join("index.sqlite"))?;
         let storage = MemoryStorage::new_flat(&self.scope_dir, &self.scope_dir);
         let mut index = MemoryIndex::open_or_create(
             &self.scope_dir.join("index.sqlite"),
@@ -715,6 +721,7 @@ fn copy_note_idempotently(source: &Path, destination: &Path, expected_hash: &str
     let parent = destination
         .parent()
         .ok_or_else(|| BatchDreamError::Invalid("archive path has no parent".to_owned()))?;
+    crate::v2_locality::check_path(destination)?;
     let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
     temporary.write_all(&bytes)?;
     temporary.as_file().sync_all()?;

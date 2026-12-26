@@ -265,7 +265,17 @@ impl MvpAgent {
         let parent_native_form_latch = parent_handle
             .as_ref()
             .map(|ps| *ps.native_form_latch.lock());
-        let memory_config = self.memory_config_snapshot();
+        let mut memory_config = self.memory_config_snapshot();
+        let parent_v2_storage = ps
+            .and_then(|handle| handle.spawn_snapshot.child_memory.as_ref())
+            .map(|(storage, controls)| {
+                let config = memory_config.get_or_insert_with(Default::default);
+                config.mode = crate::config::MemoryMode::V2;
+                config.v2 = *controls;
+                config.enabled = storage.v2_availability()
+                    == Some(xai_grok_memory::storage::V2Availability::ReadOnly);
+                storage.clone()
+            });
         let mut ctx = crate::agent::subagent::SubagentSpawnContext {
             lsp: parent_lsp,
             process_scope: parent_process_scope,
@@ -318,6 +328,7 @@ impl MvpAgent {
             fs,
             terminal,
             session_env,
+            parent_v2_storage,
             memory_config: memory_config.clone(),
             memory_mode: memory_config
                 .as_ref()

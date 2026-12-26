@@ -1,9 +1,9 @@
+use super::memory_route::{MemoryRoute, capacity_error, transient};
 use std::time::{Duration, Instant};
 
 use crate::extensions::memory::{MemoryDreamDisposition, MemoryDreamResponse};
 use crate::extensions::notification::SessionUpdate;
 use crate::session::SessionActor;
-use crate::session::acp_session::memory_capture::resolve_memory_model_and_effort;
 use crate::session::batch_dream::{
     BatchDreamLimit, BatchDreamOptions, BatchDreamReport, BatchDreamStop, ModelReply,
     run_batch_dream,
@@ -28,39 +28,22 @@ impl SessionActor {
         &self,
         cancel: tokio_util::sync::CancellationToken,
         clock: SharedV2Clock,
+        route: &MemoryRoute,
+        manual: bool,
     ) -> MemoryDreamResponse {
-        let Some(storage) = self.memory.storage() else {
+        let Some(storage) = self.memory.writable_storage() else {
             return MemoryDreamResponse::new(MemoryDreamDisposition::Disabled);
         };
         let started_at = Instant::now();
         self.send_xai_notification(SessionUpdate::MemoryDreamQueued)
             .await;
-        let sampling_client = match self.prepare_chat_completion(false).await {
-            Ok(client) => client,
-            Err(error) => {
-                tracing::warn!(target: xai_grok_telemetry::memory_log::TARGET, error = %error, "batch Dream authentication failed");
-                xai_grok_telemetry::session_ctx::log_event(MemoryV2DreamLifecycle {
-                    disposition: MemoryV2DreamDisposition::Failed,
-                    failure_class: Some(MemoryV2FailureClass::Model),
-                    ..MemoryV2DreamLifecycle::default()
-                });
-                return MemoryDreamResponse::new(MemoryDreamDisposition::Failed);
-            }
-        };
-        let sampling_config = self.chat_state_handle.get_sampling_config().await;
-        let context_window: u64 = sampling_config
-            .as_ref()
-            .map_or(0, |config| config.context_window.get());
-        let model = sampling_config
-            .map(|config| config.model)
-            .unwrap_or_default();
-        let (model, reasoning_effort) =
-            resolve_memory_model_and_effort(&self.models_manager, model);
-        // About four bytes per token; keep half the window for reasoning and output.
-        let max_request_bytes = usize::try_from(context_window.saturating_mul(2))
-            .ok()
-            .filter(|bytes| *bytes > 0)
-            .map_or(MAX_REQUEST_BYTES, |bytes| bytes.min(MAX_REQUEST_BYTES));
+        let model = &route.model;
+        let reasoning_effort = route.effort;
+        let cache_key = format!("memory-batch-{}", uuid::Uuid::new_v4());
+        let max_request_bytes = route.input_limit(32_768).min(MAX_REQUEST_BYTES);
+        if max_request_bytes == 0 {
+            return MemoryDreamResponse::new(MemoryDreamDisposition::RetryRequired);
+        }
         let controls = self.memory.v2_config;
         let options = BatchDreamOptions {
             global_dir: storage.global_dir().to_path_buf(),
@@ -69,26 +52,29 @@ impl SessionActor {
             clock,
             max_run_time: Duration::from_secs(controls.batch_dream_max_run_secs),
             max_calls_per_batch: controls.batch_dream_max_calls_per_batch,
-            max_batch_note_bytes: controls.batch_dream_max_batch_note_bytes,
+            max_batch_note_bytes: controls
+                .batch_dream_max_batch_note_bytes
+                .min(max_request_bytes),
+            route_key: route.key.clone(),
+            manual,
             max_request_bytes,
         };
         let usage = std::cell::RefCell::new(MemoryV2ModelUsage::default());
         let has_started = std::cell::Cell::new(false);
         let call_index = std::cell::Cell::new(0usize);
         let sampling_retries = std::cell::Cell::new(0usize);
-        let report = run_batch_dream(options, cancel, |mut request| {
-            request.model = Some(model.clone());
-            request.reasoning_effort = reasoning_effort;
+        let report = run_batch_dream(options, cancel, |request| {
+            let mut request = route.prepare_batch(request, &cache_key);
             request.x_grok_session_id = Some(self.session_info.id.to_string());
             request.x_grok_agent_id = Some(xai_grok_telemetry::id::agent_id());
-            let sampling_client = &sampling_client;
-            let model = &model;
+            let storage = &storage;
             let usage = &usage;
             let has_started = &has_started;
             let call_index = &call_index;
             let sampling_retries = &sampling_retries;
             let request_items = request.items.len();
             async move {
+                let sampling_client = route.client(32_768).await.map_err(|_| BatchDreamStop::Storage)?;
                 if !has_started.replace(true) {
                     self.send_xai_notification(SessionUpdate::MemoryDreamStarted {
                         observation_count: 0,
@@ -106,10 +92,16 @@ impl SessionActor {
                         attempt_request.x_grok_req_id =
                             Some(format!("xai-dream-v2-batch-{}", uuid::Uuid::new_v4()));
                     }
+                    if !self.memory.can_write_v2() || storage.preflight_v2().is_err() {
+                        return Err(BatchDreamStop::Cancelled);
+                    }
                     match sampling_client
                         .conversation_collect_with_idle_timeout(attempt_request, MODEL_IDLE_TIMEOUT)
                         .await
                     {
+                        Ok(response) if !matches!(response.stop_reason, Some(StopReason::Stop | StopReason::Length)) => {
+                            return Err(BatchDreamStop::Terminal);
+                        }
                         Ok(response) => {
                             let truncated = response.stop_reason == Some(StopReason::Length);
                             break (Some(response), truncated);
@@ -117,7 +109,7 @@ impl SessionActor {
                         Err(SamplingError::MaxTokensTruncation) => break (None, true),
                         Err(error)
                             if attempt < MODEL_CALL_ATTEMPTS
-                                && error.is_retryable()
+                                && transient(&error)
                                 && error.retry_after().is_none_or(|seconds| {
                                     Duration::from_secs(seconds) <= MODEL_RETRY_MAX_DELAY
                                 }) =>
@@ -129,6 +121,10 @@ impl SessionActor {
                                 .max(MODEL_RETRY_DELAY);
                             tracing::warn!(target: xai_grok_telemetry::memory_log::TARGET, call = call_number, attempt, model = %model, delay_ms = delay.as_millis() as u64, error = %error, "batch Dream sampling failed; retrying");
                             tokio::time::sleep(delay).await;
+                        }
+                        Err(error) if capacity_error(&error) => return Err(BatchDreamStop::Capacity),
+                        Err(error) if !transient(&error) => {
+                            return Err(BatchDreamStop::Terminal);
                         }
                         Err(error) => {
                             tracing::warn!(target: xai_grok_telemetry::memory_log::TARGET, call = call_number, attempt, model = %model, ?reasoning_effort, latency_ms = call_started.elapsed().as_millis() as u64, error = %error, "batch Dream sampling failed");
@@ -239,7 +235,12 @@ fn classify(
             MemoryV2DreamDisposition::Retry,
             Some(MemoryV2FailureClass::Timeout),
         ),
-        BatchDreamStop::Model => (
+        BatchDreamStop::Terminal => (
+            MemoryDreamDisposition::Failed,
+            MemoryV2DreamDisposition::Failed,
+            Some(MemoryV2FailureClass::Model),
+        ),
+        BatchDreamStop::Model | BatchDreamStop::Capacity => (
             MemoryDreamDisposition::RetryRequired,
             MemoryV2DreamDisposition::Retry,
             Some(MemoryV2FailureClass::Model),
@@ -264,7 +265,9 @@ fn log_batch_dream_ended(
         BatchDreamStop::DefaultPlanPending => MemoryV2BatchDreamEndStatus::DefaultPlanPending,
         BatchDreamStop::Timeout => MemoryV2BatchDreamEndStatus::Timeout,
         BatchDreamStop::Cancelled => MemoryV2BatchDreamEndStatus::Cancelled,
-        BatchDreamStop::Model => MemoryV2BatchDreamEndStatus::Model,
+        BatchDreamStop::Capacity | BatchDreamStop::Model | BatchDreamStop::Terminal => {
+            MemoryV2BatchDreamEndStatus::Model
+        }
         BatchDreamStop::Storage => MemoryV2BatchDreamEndStatus::Storage,
     };
     let catalog_tier = report.catalog_tier.map(|tier| match tier {

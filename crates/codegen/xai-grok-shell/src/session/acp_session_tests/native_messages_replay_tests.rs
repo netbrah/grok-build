@@ -19336,11 +19336,10 @@ async fn u6b_l15m_configure_inactive_v1(shell: &mut K0Shell, server: &MockInfere
     actor.memory.initial_injection_config.enabled = true;
     actor.memory.backend_params = Some(crate::session::memory::MemoryBackendParams {
         session_id: "u6b-l15m-inactive-guard".into(), embed_config: None,
-        embed_base_url: "http://localhost".into(), embed_api_key: None,
         search_config: crate::config::MemorySearchConfig::default(), watcher: None,
         stale_claim_secs: 60, search_source: crate::session::memory::MemorySearchSource::Tool,
         observation_sink: crate::session::memory::noop_memory_observation_sink(),
-        embedding_credentials: crate::session::memory::EndpointScopedCredentials::none(),
+        embedding_resolver: None,
     });
     actor.memory.context_injected.store(false, std::sync::atomic::Ordering::Relaxed);
     let (sampler_tx, mut sampler_rx) = tokio::sync::mpsc::unbounded_channel();

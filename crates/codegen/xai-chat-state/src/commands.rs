@@ -247,6 +247,15 @@ pub enum ChatStateCommand {
         reply: oneshot::Sender<()>,
     },
 
+    /// Accept a memory update only on the exact history used to compute it.
+    AcceptMemoryUpdate {
+        expected: crate::TurnHead,
+        item: ConversationItem,
+        reply: oneshot::Sender<bool>,
+    },
+    /// Drop all prior runtime memory data, including native append-only reminders.
+    RevokeMemoryContext { reply: oneshot::Sender<()> },
+
     /// Append one working-directory switch without repair or pruning, then
     /// acknowledge only after persistence processes the generation-aware append.
     AppendWorkingDirectorySwitchAndAck {

@@ -202,7 +202,8 @@ impl WireHistory {
     }
 }
 
-fn refusal(item: &Item) -> Option<RefusalProvenance> {
+/// Source provenance for replay and side calls. User text never identifies a refusal.
+pub fn refusal_provenance(item: &Item) -> Option<RefusalProvenance> {
     match item {
         Item::Assistant(a) => a.replay.as_ref()?.refusal,
         Item::BackendToolCall(b) => {
@@ -322,12 +323,15 @@ impl HistoryProjector {
                 }
             }
             let mut row = item.clone();
-            if matches!(refusal(item), Some(RefusalProvenance::Api)) {
+            if matches!(refusal_provenance(item), Some(RefusalProvenance::Api)) {
                 continue;
             }
             match &mut row {
                 Item::Assistant(a) => {
-                    if matches!(refusal(item), Some(RefusalProvenance::SyntheticError)) {
+                    if matches!(
+                        refusal_provenance(item),
+                        Some(RefusalProvenance::SyntheticError)
+                    ) {
                         a.content = "error".into();
                     }
                     let mut ordinal = 0;

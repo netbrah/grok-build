@@ -271,6 +271,7 @@ fn wedged_child_handle() -> (
         spawn_snapshot: crate::session::SpawnSnapshot {
             applied_tool_overrides: None,
             memory_mode: None,
+            child_memory: None,
         },
         hunk_tracker_handle,
         chat_state_handle: xai_chat_state::ChatStateHandle::noop(),

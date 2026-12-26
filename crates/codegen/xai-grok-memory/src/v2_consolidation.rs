@@ -41,6 +41,8 @@ pub type Result<T> = std::result::Result<T, V2ConsolidationError>;
 pub enum V2ConsolidationError {
     #[error("invalid consolidation request: {0}")]
     Invalid(String),
+    #[error("fresh consolidation input exceeds capacity")]
+    Capacity,
     #[error("another memory-v2 consolidation is running")]
     Busy,
     #[error("consolidation lease is stale or no longer owned by this worker")]
@@ -201,6 +203,11 @@ pub struct V2ConsolidationStore {
     clock: SharedV2Clock,
 }
 
+enum ClaimFailure<'a> {
+    Retry,
+    Fresh { terminal_route: Option<&'a str> },
+}
+
 impl V2ConsolidationStore {
     /// Open and additively migrate one initialized v2 scope.
     pub fn open(
@@ -228,6 +235,9 @@ impl V2ConsolidationStore {
         let scope_dir = scope_dir.as_ref().to_path_buf();
         let access = V2MemoryAccessPolicy::new(global_root, workspace_root)
             .map_err(|error| V2ConsolidationError::Access(Box::new(error)))?;
+        access
+            .require_scope(&scope_dir, scope)
+            .map_err(|error| V2ConsolidationError::Access(Box::new(error)))?;
         let store = Self {
             state_path: scope_dir.join("memory_state.sqlite"),
             scope_dir,
@@ -242,18 +252,22 @@ impl V2ConsolidationStore {
 
     /// Atomically claim the exact set of observations pending at this instant.
     pub fn claim(&self, request: &DreamClaimRequest) -> Result<Option<ConsolidationLease>> {
-        self.claim_with_visibility(request, false)
+        self.claim_for_route(request, false, None, false)
     }
 
     /// Claim non-exposed observations for a shadow evaluation.
     pub fn claim_shadow(&self, request: &DreamClaimRequest) -> Result<Option<ConsolidationLease>> {
-        self.claim_with_visibility(request, true)
+        self.claim_for_route(request, true, None, false)
     }
 
-    fn claim_with_visibility(
+    /// Automatic claims skip inputs rejected on the same route. A manual
+    /// request can retry them. Recovery always precedes fresh batch work.
+    pub fn claim_for_route(
         &self,
         request: &DreamClaimRequest,
         include_hidden: bool,
+        automatic_route: Option<&str>,
+        recovery_only: bool,
     ) -> Result<Option<ConsolidationLease>> {
         self.reconcile()?;
         validate_text("lease owner", &request.owner, MAX_OWNER_BYTES)?;
@@ -301,6 +315,9 @@ impl V2ConsolidationStore {
             [],
             |row| row.get::<_, bool>(0),
         )?;
+        if has_batch_plan && recovery_only {
+            return Ok(None);
+        }
         if has_batch_plan {
             return Err(V2ConsolidationError::Conflict(
                 "a batch Dream plan must be applied or repaired by batch Dream".to_owned(),
@@ -328,6 +345,10 @@ impl V2ConsolidationStore {
             return Ok(Some(lease));
         }
 
+        if recovery_only {
+            transaction.commit()?;
+            return Ok(None);
+        }
         let has_capture_files = transaction.query_row(
             "SELECT EXISTS(
                 SELECT 1 FROM sqlite_master
@@ -364,15 +385,26 @@ impl V2ConsolidationStore {
                            = REPLACE(f.path, char(92), '/')
                          AND co.status IN ('claimed','planned','topics_written','archived')
                    )
+                   AND NOT EXISTS (
+                       SELECT 1 FROM memory_v2_terminal_dream_inputs d
+                       WHERE d.source_path = f.path AND d.content_hash = f.content_hash AND d.route = ?3
+                   )
                  ORDER BY f.path LIMIT ?1",
             )?;
             statement
-                .query_map(params![MAX_CLAIMED_OBSERVATIONS, include_hidden], |row| {
-                    Ok(ClaimedObservation {
-                        relative_path: PathBuf::from(row.get::<_, String>(0)?),
-                        content_hash: row.get(1)?,
-                    })
-                })?
+                .query_map(
+                    params![
+                        MAX_CLAIMED_OBSERVATIONS + 1,
+                        include_hidden,
+                        automatic_route
+                    ],
+                    |row| {
+                        Ok(ClaimedObservation {
+                            relative_path: PathBuf::from(row.get::<_, String>(0)?),
+                            content_hash: row.get(1)?,
+                        })
+                    },
+                )?
                 .collect::<std::result::Result<Vec<_>, _>>()?
         } else {
             Vec::new()
@@ -386,8 +418,10 @@ impl V2ConsolidationStore {
                         JOIN consolidation_operations co ON co.operation_id = ci.operation_id
                         WHERE REPLACE(ci.source_path, char(92), '/') = ?1
                           AND co.status IN ('claimed','planned','topics_written','archived')
+                        UNION ALL SELECT 1 FROM memory_v2_terminal_dream_inputs
+                         WHERE source_path = ?1 AND content_hash = ?2 AND route = ?3
                      )",
-                    params![note.relative_path],
+                    params![note.relative_path, note.content_hash, automatic_route],
                     |row| row.get(0),
                 )?;
                 if !is_claimed {
@@ -398,7 +432,9 @@ impl V2ConsolidationStore {
                 }
             }
             observations.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
-            observations.truncate(MAX_CLAIMED_OBSERVATIONS);
+        }
+        if observations.len() > MAX_CLAIMED_OBSERVATIONS {
+            return Err(V2ConsolidationError::Capacity);
         }
         if observations.is_empty() {
             transaction.execute(
@@ -1042,11 +1078,51 @@ impl V2ConsolidationStore {
 
     /// Mark a model/tool failure retryable and release the canonical editor.
     pub fn fail_retryable(&self, lease: &ConsolidationLease, now: i64, error: &str) -> Result<()> {
+        self.finish_failed_claim(lease, now, error, ClaimFailure::Retry)
+    }
+
+    /// Release a fresh, unplanned lease without consuming its observations.
+    /// Record permanent rejection in the same transaction as the unlock.
+    pub fn release_fresh(
+        &self,
+        lease: &ConsolidationLease,
+        now: i64,
+        terminal_route: Option<&str>,
+    ) -> Result<()> {
+        self.finish_failed_claim(
+            lease,
+            now,
+            "unplanned Dream released",
+            ClaimFailure::Fresh { terminal_route },
+        )
+    }
+
+    fn finish_failed_claim(
+        &self,
+        lease: &ConsolidationLease,
+        now: i64,
+        error: &str,
+        failure: ClaimFailure<'_>,
+    ) -> Result<()> {
         validate_timestamp(now)?;
         let error = sanitize_failure(error);
         let mut connection = self.open_state()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         validate_lease_tx(&transaction, lease, now)?;
+        if let ClaimFailure::Fresh {
+            terminal_route: route,
+        } = failure
+        {
+            let claimed: bool = transaction.query_row(
+                "SELECT status='claimed' AND plan_hash IS NULL FROM consolidation_operations WHERE operation_id=?1",
+                params![lease.operation_id], |row| row.get(0))?;
+            if !claimed {
+                return Err(V2ConsolidationError::StaleLease);
+            }
+            if let Some(route) = route {
+                record_terminal_inputs(&transaction, &lease.operation_id, route)?;
+            }
+        }
         // Only a plan that reached the durable boundary may be resumed by a
         // later claim. A claim that never got that far must not leave behind
         // stale plan rows from an earlier life of the same operation id.
@@ -1182,6 +1258,8 @@ impl V2ConsolidationStore {
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         validate_lease_tx(&transaction, lease, now)?;
         let archive_dir = self.scope_dir.join("archive").join(&lease.operation_id);
+        crate::v2_locality::check_path(&archive_dir)
+            .map_err(|error| V2ConsolidationError::Access(Box::new(error)))?;
         std::fs::create_dir_all(&archive_dir).map_err(|source| io_error(&archive_dir, source))?;
         for observation in &lease.observations {
             let source = self.scope_dir.join(&observation.relative_path);
@@ -1261,6 +1339,8 @@ impl V2ConsolidationStore {
     fn converge_operation(&self, operation_id: &str) -> Result<()> {
         let connection = self.open_state()?;
         let changes = read_durable_changes(&connection, operation_id)?;
+        crate::v2_locality::check_database(&self.scope_dir.join("index.sqlite"))
+            .map_err(|error| V2ConsolidationError::Access(Box::new(error)))?;
         let storage = MemoryStorage::new_flat(&self.scope_dir, &self.scope_dir);
         let mut index = MemoryIndex::open_or_create(
             &self.scope_dir.join("index.sqlite"),
@@ -1489,9 +1569,7 @@ impl V2ConsolidationStore {
                 continue;
             }
             if paths.len() == MAX_TOPIC_INPUT_COUNT {
-                return Err(V2ConsolidationError::Invalid(format!(
-                    "topic input exceeds the {MAX_TOPIC_INPUT_COUNT}-file limit"
-                )));
+                return Err(V2ConsolidationError::Capacity);
             }
             let relative = entry
                 .path()
@@ -1521,9 +1599,7 @@ impl V2ConsolidationStore {
                 V2ConsolidationError::Invalid("topic input byte count overflows".to_owned())
             })?;
             if total_bytes > MAX_TOPIC_INPUT_BYTES {
-                return Err(V2ConsolidationError::Invalid(format!(
-                    "topic input exceeds the {MAX_TOPIC_INPUT_BYTES}-byte limit"
-                )));
+                return Err(V2ConsolidationError::Capacity);
             }
             topics.push((
                 path.strip_prefix(&self.scope_dir)
@@ -1628,10 +1704,25 @@ impl V2ConsolidationStore {
     }
 
     fn open_state(&self) -> Result<rusqlite::Connection> {
-        JournalMode::for_db_path(&self.state_path)
+        crate::v2_locality::check_database(&self.state_path)
+            .map_err(|error| V2ConsolidationError::Access(Box::new(error)))?;
+        JournalMode::Wal
             .open(&self.state_path)
             .map_err(V2ConsolidationError::Database)
     }
+}
+
+pub(crate) fn record_terminal_inputs(
+    transaction: &rusqlite::Transaction<'_>,
+    operation: &str,
+    route: &str,
+) -> rusqlite::Result<()> {
+    transaction.execute(
+        "INSERT OR IGNORE INTO memory_v2_terminal_dream_inputs(source_path, content_hash, route)
+         SELECT source_path, content_hash, ?2 FROM consolidation_claim_items WHERE operation_id = ?1",
+        params![operation, route],
+    )?;
+    Ok(())
 }
 
 fn validate_lease_tx(
@@ -1820,6 +1911,8 @@ fn copy_idempotently(source: &Path, destination: &Path, expected_hash: &str) -> 
     let parent = destination.parent().ok_or_else(|| {
         V2ConsolidationError::Invalid("archive destination has no parent".to_owned())
     })?;
+    crate::v2_locality::check_path(destination)
+        .map_err(|error| V2ConsolidationError::Access(Box::new(error)))?;
     let mut temporary =
         tempfile::NamedTempFile::new_in(parent).map_err(|error| io_error(destination, error))?;
     std::io::Write::write_all(&mut temporary, &bytes)
@@ -1847,6 +1940,8 @@ fn remove_idempotently(source: &Path, expected_hash: &str) -> Result<()> {
             source.display()
         )));
     }
+    crate::v2_locality::check_path(source)
+        .map_err(|error| V2ConsolidationError::Access(Box::new(error)))?;
     std::fs::remove_file(source).map_err(|error| io_error(source, error))
 }
 

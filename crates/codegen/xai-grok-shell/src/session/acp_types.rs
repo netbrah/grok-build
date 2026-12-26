@@ -708,6 +708,9 @@ pub struct StartupHints {
     /// Parent project cwd for child/worktree overlay kill-switch. Not on the wire.
     #[serde(skip)]
     pub parent_cwd: Option<PathBuf>,
+    /// Host-only descriptor. A child can never select a new storage tree.
+    #[serde(skip)]
+    pub parent_v2_storage: Option<crate::session::memory::MemoryStorage>,
     /// Only `"alwaysAllow"` is honored: would-be prompts resolve as allow at the manager's dispatch gate.
     /// Clamped off by the managed always-approve pin; a configured `defaultMode` wins.
     /// Unlike `yoloMode` / `autoMode`, a warm re-attach to an already-resident actor does NOT re-apply it.

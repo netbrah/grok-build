@@ -384,6 +384,7 @@ impl xai_tool_runtime::Tool for BashTool {
 
         // --- Resolve working directory ---
         let cwd = Self::resolve_cwd(&session_cwd, input.workdir.as_deref());
+        crate::types::memory_v2::check_child_command(&resources, &cwd, &input.command).await?;
 
         // --- Compute effective timeout ---
         let timeout = Self::effective_timeout(input.timeout);

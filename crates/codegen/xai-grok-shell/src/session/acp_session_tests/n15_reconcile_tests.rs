@@ -55,13 +55,23 @@ async fn n15_session(
 ) -> (NativeHistorySession, Arc<std::sync::atomic::AtomicUsize>) {
     assert!(tool_count >= 1);
     crate::session::persistence::set_next_native_projection_probe(probe);
-    let session = NativeHistorySession::new(server).await;
+    let (session, _) = NativeHistorySession::open_with_events(
+        server,
+        0,
+        NativeAckPolicy::Pass,
+        None,
+        false,
+        Some(super::support::approve_permission_prompts),
+    )
+    .await;
     let actor = session.actor.clone();
     let mut sampling = actor.chat_state_handle.get_sampling_config().await.unwrap();
     sampling.supports_search_tool = true;
+    sampling.tool_search = xai_grok_sampling_types::ToolSearchMode::Server;
     actor.chat_state_handle.update_sampling_config(sampling);
     let mut entry = super::support::entry_with_search_flag("test", true);
     entry.info.api_backend = xai_grok_sampling_types::ApiBackend::Messages;
+    entry.info.tool_search = xai_grok_sampling_types::ToolSearchMode::Server;
     entry.api_base_url = Some(server.url());
     entry.api_key = Some("test-key".into());
     actor.models_manager.insert_test_entry("test", entry);
@@ -265,6 +275,9 @@ fn n15_refused_then_next(never_land: bool, third_turn: bool) -> N15Reconcile {
                 tokio::time::sleep(std::time::Duration::from_secs(8)).await;
                 let published_before_next = published.lock().unwrap().len();
                 released.store(true, std::sync::atomic::Ordering::SeqCst);
+                // Another reconcile fixture can first hit the shared log site
+                // on a thread without a subscriber while this write is held.
+                tracing::callsite::rebuild_interest_cache();
                 let next = run_native_history_prompt(
                     &session.actor,
                     N15_NEXT_PROMPT,

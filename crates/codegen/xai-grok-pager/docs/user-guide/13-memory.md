@@ -17,23 +17,27 @@ Memory is experimental and disabled by default.
 
 ### How memory is organized
 
-Memory has two scopes. Global memory holds facts that apply across all your
-projects; workspace memory holds facts about one repository. Clones and
-worktrees of the same repository share one workspace scope.
+Global memory holds facts that apply across projects. Memory v2 uses the
+canonical Git working directory as the workspace identity. Subdirectories
+of one checkout share a workspace. Separate checkouts and linked worktrees
+have their own scopes. Outside Git, the canonical working directory identifies
+the workspace. A subagent inherits read-only access to its parent’s scopes,
+even when it works in a temporary checkout.
 
 Each scope keeps its knowledge as ordinary Markdown files. `topics/` holds
 curated notes, one file per subject, and is what Grok reads at the start of a
 session. New facts captured after each turn, including a turn you stop before it
 finishes, land as small observations that a later consolidation pass (`/dream`)
 folds into topics. A bounded generated
-index of both scopes is injected into the model's context once per session so
-it can decide which topics to open.
+index of both scopes is injected into the first turn as `<memory-context>`.
+Switching models preserves that block. Later turns receive only changed or
+removed entries in `<memory-delta>`.
 
-Notes you recorded with earlier versions of Grok Build are carried over
-automatically the first time a workspace is opened after updating: each section
-of the earlier notes becomes a topic, and sections whose name already matches a
-topic are appended to it under a "From earlier sessions" heading. The earlier
-files are left in place unchanged.
+When you first open a workspace with v2 enabled, Grok imports legacy
+memory notes. Each section becomes a topic. If the name already matches
+a topic, Grok appends the section under a “From earlier sessions” heading.
+The legacy files stay in place. For existing v2 notes under an earlier
+workspace path, see [How Memory Is Stored](#how-memory-is-stored).
 
 Memory product telemetry contains only fixed enums, booleans, counts, and
 durations. It never includes prompts, statements, topic names, keywords,
@@ -92,7 +96,47 @@ internal hardening notes, not here.
 
 ## How Memory Is Stored
 
-When v2 is on (`[memory_v2] enabled`), each scope stores Markdown under `~/.grok/memory-v2/`: `topics/` for curated notes and `observations/_inbox/` for new facts. When v2 is off and legacy memory is on, files live under `~/.grok/memory/` (`MEMORY.md` plus hashed workspace directories). `[memory] enabled` and `[memory_v2] enabled` both default off.
+Memory v2 keeps the global and workspace scopes together in
+`~/.grok/memory-v2/` by default. Legacy memory uses `~/.grok/memory/`.
+Both modes default to off.
+
+On machines with a network home directory, set `XDG_STATE_HOME` to an
+absolute directory on local storage before starting Grok. The entire v2 tree
+then lives under `$XDG_STATE_HOME/grok/memory-v2/`. An explicit memory root
+takes priority. Grok checks both scopes before initializing either. If the
+filesystem is remote or locality cannot be verified, Grok warns once and
+disables v2 for the session. Restart with a local root to enable it.
+
+Changing the root or moving a checkout leaves existing v2 data in place.
+With v2 enabled, run `grok memory migration-paths` in the desired checkout
+to see both paths. Verify which checkout owns the old workspace. Earlier
+versions could share an entry across clones with the same Git remote.
+Close all sessions using either tree and back up both directories.
+If the destination contains no user data, move its empty entry aside
+and copy the entire verified scope into its place, including
+SQLite side files. For a root change, also copy the complete `global/`
+scope. If both sides already contain notes, keep the databases separate
+and use `/remember` to bring selected facts into the new workspace.
+
+### Choosing utility models
+
+```toml
+[memory_v2]
+enabled = true
+extract_model = "small-model"
+consolidation_model = { model = "planning-model", provider_id = "preferred" }
+```
+
+Use your local catalog keys in place of the example names. Each job uses
+the selected model through its last retry. The `model` setting supplies a
+shared default for jobs without a specific override, including
+`rewrite_model`. With no override, a job follows the active route at the
+time it starts. The older spellings `capture_model` and `dream_model`
+are accepted as aliases. Use only one spelling per setting.
+
+Sending memory to a different provider requires an explicit local provider
+ID and credentials for that destination. This closes remote session
+writeback before the first such request, including after a session resume.
 
 ---
 
@@ -321,7 +365,7 @@ lambda = 0.7             # 0.0 = max diversity, 1.0 = pure relevance
 
 ## CLI Commands
 
-The `grok memory` command manages memory from the shell. It has one subcommand, `clear`:
+The `grok memory` command can show migration paths and clear memory from the shell.
 
 ```bash
 # Clear workspace memory (MEMORY.md, sessions/, and index.sqlite). This is the default scope.
@@ -365,7 +409,7 @@ To edit memory from the shell, open the files in your editor directly -- for exa
 
 | Key | Default | Description |
 |-----|---------|-------------|
-| `provider` | `"api"` | Embedding provider (currently `"api"`) |
+| `provider_id` | `"api"` | Follow the active provider with `"api"` or `"auto"`, or name a provider. The alias `provider` remains supported. Routes without embeddings use full-text search. |
 | `model` | unset | Embedding model name. Unset or `""` uses full-text-only retrieval. |
 | `dimensions` | `1024` | Embedding vector dimensions |
 

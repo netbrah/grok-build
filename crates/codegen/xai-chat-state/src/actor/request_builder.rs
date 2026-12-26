@@ -21,6 +21,60 @@ pub(super) const HARD_CLEAR_PLACEHOLDER: &str = "[Tool result omitted — too ol
 const SOFT_TRIM_SEPARATOR: &str = "\n\n[…trimmed…]\n\n";
 
 impl ChatStateActor {
+    pub(super) async fn accept_memory_update(
+        &mut self,
+        expected: crate::TurnHead,
+        item: ConversationItem,
+    ) -> bool {
+        use crate::conversation_util::{appended_memory_context, is_memory_delta, memory_context};
+        if self.turn_head() != expected
+            || self.has_dangling_tool_calls()
+            || self.state.memory_withheld
+        {
+            return false;
+        }
+        let initialized = memory_context(&self.state.conversation).is_some();
+        if is_memory_delta(&item) {
+            if !initialized {
+                return false;
+            }
+        } else if initialized {
+            return false;
+        } else if let ConversationItem::System(system) = &item {
+            let Some(sequence) = self.next_prompt_rewrite() else {
+                return false;
+            };
+            let mut items = self.state.conversation.clone();
+            if memory_context(std::slice::from_ref(&item)).is_none()
+                || !inject_memory_reminder(&mut items, &system.content)
+            {
+                return false;
+            }
+            self.replace_conversation_guarded(items);
+            if self.state.native.pending_rewrite.is_some() && !self.settle_native_rewrite().await {
+                return false;
+            }
+            self.prompt_rewrite = sequence;
+            return true;
+        } else if appended_memory_context(&item).is_none() {
+            return false;
+        }
+        self.push_user_message(item);
+        true
+    }
+
+    pub(super) async fn revoke_memory_context(&mut self) {
+        let mut items = self.state.conversation.clone();
+        if crate::conversation_util::remove_memory_context(&mut items) {
+            self.prompt_rewrite = self.next_prompt_rewrite().unwrap_or(u64::MAX);
+            self.replace_conversation_guarded(items);
+            self.state.memory_withheld =
+                self.state.native.pending_rewrite.is_some() && !self.settle_native_rewrite().await;
+        } else {
+            self.state.memory_withheld = false;
+        }
+    }
+
     /// Build a `ConversationRequest` from current actor state (image eviction, prune, memory reminder).
     /// The command handler already ran integrity repair on the actor conversation before this clone.
     /// Do not re-run dangling/dedup repair on the clone — those would be O(n) no-ops.
@@ -41,7 +95,8 @@ impl ChatStateActor {
             self.state.total_tokens,
             config.context_window,
         );
-        let mut memory_reminder = memory_reminder;
+        let mut inserted_untagged = None;
+        let mut memory_reminder = memory_reminder.filter(|_| !self.state.memory_withheld);
         if persist_memory_reminder
             && let Some(reminder) = memory_reminder.take()
             && let Some(sequence) = self.next_prompt_rewrite()
@@ -51,6 +106,9 @@ impl ChatStateActor {
             self.snapshot_turn_slice();
             let injected = inject_memory_reminder(&mut self.state.conversation, &reminder);
             if injected {
+                if crate::conversation_util::split_memory_context(&reminder).1.is_none() {
+                    inserted_untagged = Some(reminder);
+                }
                 self.prompt_rewrite = sequence;
                 self.state.native.loaded_pin = None; // kp-wedge item 1: a whole-file write
                 self.persistence.replace_history(&self.state.conversation);
@@ -83,6 +141,9 @@ impl ChatStateActor {
             evicted,
         } = budgeted.outcome;
         let mut items = budgeted.items;
+        if self.state.memory_withheld {
+            crate::conversation_util::remove_memory_context(&mut items);
+        }
         if let Some(ledger) = ledger.as_mut() {
             ledger.apply_in_place(NativeHistoryTransform::ImageBudgetCompacted, None, &items);
         }
@@ -100,7 +161,8 @@ impl ChatStateActor {
         if let Some(prompt) = pinned_prompt
             && !matches!(items.first(), Some(ConversationItem::System(_)))
         {
-            items.insert(0, ConversationItem::system(prompt));
+            let instructions = crate::conversation_util::split_memory_context(prompt).0;
+            items.insert(0, ConversationItem::system(instructions));
             if let Some(ledger) = ledger.as_mut() {
                 ledger.insert_prompt(&items);
             }
@@ -109,14 +171,13 @@ impl ChatStateActor {
             && let Some(ConversationItem::System(system)) = items.first_mut()
         {
             // A first-turn memory reminder may have landed after opening capture.
-            let memory = system.content.find(MEMORY_CONTEXT_OPEN_TAG)
-                .and_then(|at| system.content.get(at..));
             if system.content.as_ref() != prompt {
-                system.content = match memory {
-                    Some(block) if !prompt.contains(MEMORY_CONTEXT_OPEN_TAG) =>
-                        format!("{}\n\n{block}", prompt.trim_end_matches('\n')).into(),
-                    _ => prompt.into(),
-                };
+                system.content =
+                    crate::conversation_util::with_current_memory(prompt, &system.content);
+
+                if let Some(reminder) = inserted_untagged {
+                    inject_memory_reminder(&mut items, &reminder);
+                }
                 if let Some(ledger) = ledger.as_mut() {
                     ledger.apply_in_place(NativeHistoryTransform::SystemPromptOverride, None, &items);
                 }
@@ -313,58 +374,26 @@ pub(crate) fn prune_conversation(conversation: &mut [ConversationItem], config: 
 // Memory reminder injection
 // ============================================================================
 
-use crate::types::MEMORY_CONTEXT_OPEN_TAG;
-
-/// Upsert a memory reminder into the conversation's system message.
-/// Replaces a prior reminder section in-place, or prepends a `System` item if none exists.
-/// Returns `true` when the conversation was changed.
+/// Install a reminder once. A retry may present a newly rendered candidate
+/// after another build has already accepted a different manifest.
 pub(super) fn inject_memory_reminder(items: &mut Vec<ConversationItem>, reminder: &str) -> bool {
     let reminder = reminder.trim();
-    if reminder.is_empty() {
+    if reminder.is_empty() || crate::conversation_util::memory_context(items).is_some() {
         return false;
     }
-
     if let Some(ConversationItem::System(sys)) = items.first_mut() {
-        upsert_memory_reminder_text(&mut sys.content, reminder)
+        if sys.content.trim_end() == reminder {
+            return false;
+        }
+        sys.content = if sys.content.is_empty() {
+            reminder.into()
+        } else {
+            format!("{}\n\n{reminder}", sys.content.trim_end_matches('\n')).into()
+        };
     } else {
         items.insert(0, ConversationItem::system(reminder));
-        true
     }
-}
-
-fn upsert_memory_reminder_text(system_prompt: &mut std::sync::Arc<str>, reminder: &str) -> bool {
-    let existing_start = system_prompt.find(MEMORY_CONTEXT_OPEN_TAG).map(|idx| {
-        system_prompt
-            .get(..idx)
-            .unwrap_or("")
-            .trim_end_matches('\n')
-            .len()
-    });
-
-    let updated: String = if let Some(prefix_len) = existing_start {
-        let prefix = system_prompt
-            .get(..prefix_len)
-            .unwrap_or("")
-            .trim_end_matches('\n');
-        if prefix.is_empty() {
-            reminder.to_string()
-        } else {
-            format!("{prefix}\n\n{reminder}")
-        }
-    } else if system_prompt.trim_end() == reminder {
-        system_prompt.as_ref().to_owned()
-    } else if system_prompt.is_empty() {
-        reminder.to_string()
-    } else {
-        format!("{}\n\n{reminder}", system_prompt.trim_end_matches('\n'))
-    };
-
-    if system_prompt.as_ref() == updated.as_str() {
-        false
-    } else {
-        *system_prompt = std::sync::Arc::<str>::from(updated);
-        true
-    }
+    true
 }
 
 // ============================================================================

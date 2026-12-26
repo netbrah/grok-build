@@ -159,7 +159,10 @@ async fn persist_ack_waits_for_disk_flush_before_success() {
                 long_reasoning_turn_state: Default::default(),
                 memory: crate::session::memory_state::SessionMemory {
                     configured_mode: None,
+                    routes: Default::default(),
+                    capture_routes: Default::default(),
                     v2_config: Default::default(),
+                    v2_status: None,
                     configured_storage: None,
                     process_disabled: false,
                     config_opt_out: false,
@@ -176,6 +179,9 @@ async fn persist_ack_waits_for_disk_flush_before_success() {
                     backend_params: None,
                     initial_injection_config: Default::default(),
                     context_injected: std::sync::atomic::AtomicBool::new(false),
+                    transcript_reader: std::sync::Arc::new(
+                        crate::session::memory::transcript_reader::JsonlTranscriptReader,
+                    ),
                     flush_count: std::sync::atomic::AtomicU64::new(0),
                     last_flush_content: std::cell::RefCell::new(None),
                     flush_success_count: std::sync::atomic::AtomicU64::new(0),
@@ -613,14 +619,12 @@ async fn first_turn_memory_injection_disabled_does_not_persist_to_chat_history()
             let memory_backend_params = crate::session::memory::MemoryBackendParams {
                 session_id: session_info.id.to_string(),
                 embed_config: None,
-                embed_base_url: "http://localhost".to_string(),
-                embed_api_key: None,
                 search_config: crate::config::MemorySearchConfig::default(),
                 watcher: None,
                 stale_claim_secs: 60,
                 search_source: crate::session::memory::MemorySearchSource::Tool,
                 observation_sink: crate::session::memory::noop_memory_observation_sink(),
-                embedding_credentials: crate::session::memory::EndpointScopedCredentials::none(),
+                embedding_resolver: None,
             };
             let (event_tx, _event_rx) = tokio::sync::mpsc::unbounded_channel::<SessionEvent>();
             let actor = Arc::new(SessionActor {
@@ -697,7 +701,10 @@ async fn first_turn_memory_injection_disabled_does_not_persist_to_chat_history()
                 long_reasoning_turn_state: Default::default(),
                 memory: crate::session::memory_state::SessionMemory {
                     configured_mode: Some(crate::config::MemoryMode::Legacy),
+                    routes: Default::default(),
+                    capture_routes: Default::default(),
                     v2_config: Default::default(),
+                    v2_status: None,
                     configured_storage: None,
                     process_disabled: false,
                     config_opt_out: false,
@@ -717,6 +724,9 @@ async fn first_turn_memory_injection_disabled_does_not_persist_to_chat_history()
                         min_score: Some(0.8),
                     },
                     context_injected: std::sync::atomic::AtomicBool::new(false),
+                    transcript_reader: std::sync::Arc::new(
+                        crate::session::memory::transcript_reader::JsonlTranscriptReader,
+                    ),
                     flush_count: std::sync::atomic::AtomicU64::new(0),
                     last_flush_content: std::cell::RefCell::new(None),
                     flush_success_count: std::sync::atomic::AtomicU64::new(0),
@@ -1030,7 +1040,10 @@ async fn cancel_running_task_teardown_clears_running_and_pending_work() {
                 long_reasoning_turn_state: Default::default(),
                 memory: crate::session::memory_state::SessionMemory {
                     configured_mode: None,
+                    routes: Default::default(),
+                    capture_routes: Default::default(),
                     v2_config: Default::default(),
+                    v2_status: None,
                     configured_storage: None,
                     process_disabled: false,
                     config_opt_out: false,
@@ -1049,6 +1062,9 @@ async fn cancel_running_task_teardown_clears_running_and_pending_work() {
                     backend_params: None,
                     initial_injection_config: Default::default(),
                     context_injected: std::sync::atomic::AtomicBool::new(false),
+                    transcript_reader: std::sync::Arc::new(
+                        crate::session::memory::transcript_reader::JsonlTranscriptReader,
+                    ),
                     flush_count: std::sync::atomic::AtomicU64::new(0),
                     last_flush_content: std::cell::RefCell::new(None),
                     flush_success_count: std::sync::atomic::AtomicU64::new(0),
@@ -2594,7 +2610,10 @@ async fn cancel_propagates_to_sampler_handle_so_no_further_emission() {
                 long_reasoning_turn_state: Default::default(),
                 memory: crate::session::memory_state::SessionMemory {
                     configured_mode: None,
+                    routes: Default::default(),
+                    capture_routes: Default::default(),
                     v2_config: Default::default(),
+                    v2_status: None,
                     configured_storage: None,
                     process_disabled: false,
                     config_opt_out: false,
@@ -2613,6 +2632,9 @@ async fn cancel_propagates_to_sampler_handle_so_no_further_emission() {
                     backend_params: None,
                     initial_injection_config: Default::default(),
                     context_injected: std::sync::atomic::AtomicBool::new(false),
+                    transcript_reader: std::sync::Arc::new(
+                        crate::session::memory::transcript_reader::JsonlTranscriptReader,
+                    ),
                     flush_count: std::sync::atomic::AtomicU64::new(0),
                     last_flush_content: std::cell::RefCell::new(None),
                     flush_success_count: std::sync::atomic::AtomicU64::new(0),

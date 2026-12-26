@@ -17,8 +17,6 @@ fn initial_injection_backend_params_use_override_min_score() {
     let params = crate::session::memory::MemoryBackendParams {
         session_id: "test-session".to_owned(),
         embed_config: None,
-        embed_base_url: "http://localhost".to_owned(),
-        embed_api_key: None,
         search_config: crate::config::MemorySearchConfig {
             min_score: 0.35,
             ..Default::default()
@@ -27,7 +25,7 @@ fn initial_injection_backend_params_use_override_min_score() {
         stale_claim_secs: 60,
         search_source: MemorySearchSource::Tool,
         observation_sink: crate::session::memory::noop_memory_observation_sink(),
-        embedding_credentials: crate::session::memory::EndpointScopedCredentials::none(),
+        embedding_resolver: None,
     };
     let initial_injection = crate::config::MemoryInitialInjectionConfig {
         enabled: true,
@@ -46,8 +44,6 @@ fn initial_injection_backend_params_preserve_default_zero_min_score() {
     let params = crate::session::memory::MemoryBackendParams {
         session_id: "test-session".to_owned(),
         embed_config: None,
-        embed_base_url: "http://localhost".to_owned(),
-        embed_api_key: None,
         search_config: crate::config::MemorySearchConfig {
             min_score: 0.41,
             ..Default::default()
@@ -56,7 +52,7 @@ fn initial_injection_backend_params_preserve_default_zero_min_score() {
         stale_claim_secs: 60,
         search_source: MemorySearchSource::Tool,
         observation_sink: crate::session::memory::noop_memory_observation_sink(),
-        embedding_credentials: crate::session::memory::EndpointScopedCredentials::none(),
+        embedding_resolver: None,
     };
     let initial_injection = crate::config::MemoryInitialInjectionConfig {
         enabled: true,
@@ -210,9 +206,12 @@ pub(super) async fn create_test_actor_with_memory(
         long_reasoning_turn_state: Default::default(),
         memory: crate::session::memory_state::SessionMemory {
             configured_mode: memory_config.as_ref().map(|mc| mc.mode),
+            routes: Default::default(),
+            capture_routes: Default::default(),
             v2_config: memory_config
                 .as_ref()
                 .map_or_else(Default::default, |mc| mc.v2),
+            v2_status: None,
             configured_storage: configured_storage.filter(|storage| {
                 storage.mode().is_v2()
                     || memory_config.as_ref().is_some_and(|config| config.enabled)
@@ -248,6 +247,9 @@ pub(super) async fn create_test_actor_with_memory(
             backend_params: None,
             initial_injection_config: memory_initial_injection_config,
             context_injected: std::sync::atomic::AtomicBool::new(false),
+            transcript_reader: std::sync::Arc::new(
+                crate::session::memory::transcript_reader::JsonlTranscriptReader,
+            ),
             flush_count: std::sync::atomic::AtomicU64::new(0),
             last_flush_content: std::cell::RefCell::new(None),
             flush_success_count: std::sync::atomic::AtomicU64::new(0),
@@ -1124,14 +1126,12 @@ async fn create_injection_ready_actor(
     actor.memory.backend_params = Some(crate::session::memory::MemoryBackendParams {
         session_id: "test-memory".to_owned(),
         embed_config: None,
-        embed_base_url: "http://localhost".to_owned(),
-        embed_api_key: None,
         search_config: crate::config::MemorySearchConfig::default(),
         watcher: None,
         stale_claim_secs: 60,
         search_source: MemorySearchSource::Tool,
         observation_sink: crate::session::memory::noop_memory_observation_sink(),
-        embedding_credentials: crate::session::memory::EndpointScopedCredentials::none(),
+        embedding_resolver: None,
     });
     actor
         .chat_state_handle
@@ -1378,6 +1378,9 @@ async fn memory_flush_outgoing_request_is_text_only() {
             let mut credentials = actor.chat_state_handle.get_credentials().await;
             credentials.auth_type = xai_chat_state::AuthType::ApiKey;
             credentials.api_key = Some("test-key".into());
+            let mut info = crate::agent::config::ModelInfo::fallback("offline-flush");
+            info.api_backend = xai_grok_sampling_types::ApiBackend::Messages;
+            credentials.route = Some(info.bind(&server.url(), xai_grok_shell_base::provider::AuthMethod::ApiKey));
             actor.chat_state_handle.update_credentials(credentials);
             let discoveries = [
                 serde_json::json!({"type":"tool_search_call","id":"tsc_flush","call_id":"call_flush","status":"completed","arguments":{"query":"call-kind query"}}),
@@ -1445,6 +1448,204 @@ async fn memory_flush_outgoing_request_is_text_only() {
                 xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Inactive
             );
             eprintln!("W16_WIRE messages=1 text_only=true native_search=off");
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn v2_memory_accepts_one_empty_baseline_and_appends_visible_changes_only() {
+    use xai_chat_state::conversation_util::{is_memory_delta, memory_context};
+    use xai_grok_sampling_types::ConversationItem;
+
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let temp = tempfile::TempDir::new().unwrap();
+            let (gateway_tx, _) = mpsc::unbounded_channel();
+            let (persistence_tx, _) = mpsc::unbounded_channel();
+            let config = crate::config::MemoryConfig {
+                enabled: true,
+                mode: crate::config::MemoryMode::V2,
+                root_dir_override: Some(temp.path().join("memory-v2")),
+                ..Default::default()
+            };
+            let actor = create_test_actor_with_memory(
+                0,
+                100_000,
+                85,
+                gateway_tx,
+                persistence_tx,
+                Some(config),
+            )
+            .await;
+            let storage = actor.memory.storage().unwrap();
+            storage.ensure_initialized().unwrap();
+            let manifest = storage.workspace_dir().join("MEMORY.md");
+            let previous = std::fs::read(&manifest).ok();
+            let handle = &actor.chat_state_handle;
+            handle.replace_conversation(vec![
+                ConversationItem::system("instructions"),
+                ConversationItem::user("<memory-context>human example</memory-context>"),
+            ]);
+            let candidate = actor.first_turn_memory_reminder().await.unwrap();
+            assert!(
+                !actor
+                    .memory
+                    .context_injected
+                    .load(std::sync::atomic::Ordering::Relaxed)
+            );
+            assert!(actor.sync_v2_memory_context().await);
+            let baseline = handle.get_conversation().await;
+            assert_eq!(memory_context(&baseline), Some(candidate.as_str()));
+            assert!(
+                actor
+                    .memory
+                    .context_injected
+                    .load(std::sync::atomic::Ordering::Relaxed)
+            );
+
+            let note = storage.workspace_dir().join("topics/new.md");
+            std::fs::write(&note, "# A new fact\n\ncontent").unwrap();
+            assert!(actor.sync_v2_memory_context().await);
+            assert!(actor.sync_v2_memory_context().await);
+            let updated = handle.get_conversation().await;
+            assert_eq!(memory_context(&updated), Some(candidate.as_str()));
+            let changes = updated
+                .iter()
+                .filter(|item| is_memory_delta(item))
+                .collect::<Vec<_>>();
+            assert_eq!(changes.len(), 1);
+            assert!(changes[0].text_content().contains("topics/new.md"));
+            assert!(
+                !changes[0]
+                    .text_content()
+                    .contains("## Global memory manifest")
+            );
+
+            let resumed: Vec<ConversationItem> =
+                serde_json::from_slice(&serde_json::to_vec(&updated).unwrap()).unwrap();
+            handle.replace_conversation(resumed);
+            actor
+                .memory
+                .context_injected
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+            assert!(actor.sync_v2_memory_context().await);
+            assert_eq!(handle.get_conversation().await.len(), updated.len());
+            handle.replace_conversation(baseline);
+            assert!(actor.sync_v2_memory_context().await);
+            assert_eq!(handle.get_conversation().await.len(), updated.len());
+
+            std::fs::remove_file(note).unwrap();
+            assert!(actor.sync_v2_memory_context().await);
+            let forgotten = handle.get_conversation().await;
+            assert!(
+                forgotten
+                    .last()
+                    .unwrap()
+                    .text_content()
+                    .contains(r#""entry":null"#)
+            );
+            assert_eq!(std::fs::read(&manifest).ok(), previous);
+            actor.revoke_v2_memory_prompt().await;
+            let clean = handle.get_conversation().await;
+            assert!(memory_context(&clean).is_none());
+            assert!(!clean.iter().any(is_memory_delta));
+            assert!(
+                clean
+                    .iter()
+                    .any(|item| item.text_content().contains("human example"))
+            );
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn memory_v2_network_workspace_warns_once_and_stays_disabled_through_turns_and_commands() {
+    use crate::extensions::memory::{MemoryDreamDisposition, MemoryFlushDisposition};
+    use crate::extensions::notification::MemoryDisabledReason;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tracing_subscriber::prelude::*;
+
+    struct WarningCounter(std::sync::Arc<AtomicUsize>);
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for WarningCounter {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let meta = event.metadata();
+            if meta.target() == xai_grok_telemetry::memory_log::TARGET
+                && *meta.level() <= tracing::Level::WARN
+            {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let temp = tempfile::TempDir::new().unwrap();
+            let root = temp.path().join("memory-v2");
+            std::fs::create_dir_all(root.join("workspaces")).unwrap();
+            let mut actor = create_test_actor_with_memory(
+                50_000,
+                100_000,
+                85,
+                mpsc::unbounded_channel().0,
+                mpsc::unbounded_channel().0,
+                Some(crate::config::MemoryConfig {
+                    enabled: true,
+                    mode: crate::config::MemoryMode::V2,
+                    root_dir_override: Some(root.clone()),
+                    ..Default::default()
+                }),
+            )
+            .await;
+            let storage = actor
+                .memory
+                .storage()
+                .unwrap()
+                .with_v2_mount_probe(|path| Ok(path.ends_with("workspaces")));
+            actor.memory.v2_status = storage.subscribe_v2();
+            let warnings = std::sync::Arc::new(AtomicUsize::new(0));
+            let subscriber = tracing_subscriber::registry().with(WarningCounter(warnings.clone()));
+            let _guard = tracing::subscriber::set_default(subscriber);
+            assert!(
+                super::memory_control::start_v2_memory(&storage, true)
+                    .await
+                    .is_none()
+            );
+            actor.memory.storage.replace(None);
+            actor.memory.configured_storage = None;
+            let actor = std::sync::Arc::new(actor);
+            assert_eq!(
+                actor.memory.disabled_reason(),
+                Some(MemoryDisabledReason::StorageUnavailable)
+            );
+            for turn in 0..3 {
+                actor.resume_v2_capture().await;
+                actor.enqueue_v2_turn_capture(turn).await;
+                actor.schedule_v2_dream_check_after_turn();
+                assert!(actor.memory_toggle(true).await.contains("unavailable"));
+                assert!(actor.memory_toggle(false).await.contains("unavailable"));
+                assert!(actor.memory_listing().unwrap().files.is_empty());
+                assert_eq!(
+                    actor.memory_flush_command().await.disposition,
+                    MemoryFlushDisposition::Disabled
+                );
+                assert_eq!(
+                    actor.memory_dream_command().await.disposition,
+                    MemoryDreamDisposition::Disabled
+                );
+                assert!(!actor.memory.can_expose_v2());
+                assert!(!actor.memory.can_write_v2());
+                assert!(!actor.memory.capture_worker_is_running());
+                actor.memory.stop_capture_worker().await;
+                actor.memory.dream_workers.cancel_and_join().await;
+            }
+            assert_eq!(warnings.load(Ordering::SeqCst), 1);
+            assert!(!storage.global_dir().exists());
+            assert!(!storage.workspace_dir().exists());
+            assert!(actor.rebuild_spec.memory_v2_access.get().is_none());
         })
         .await;
 }

@@ -13,6 +13,8 @@ pub struct MemoryArgs {
 
 #[derive(Debug, Subcommand, Clone)]
 pub enum MemoryCommand {
+    /// Show the old and current v2 workspace paths for an offline migration
+    MigrationPaths,
     /// Clear memory files (workspace by default)
     Clear {
         /// Clear workspace-scoped memory (MEMORY.md, sessions/, index.sqlite)
@@ -61,13 +63,43 @@ fn global_target(storage: &MemoryStorage) -> ClearTarget {
 }
 
 pub fn run(args: MemoryArgs, mode: xai_grok_shell::config::MemoryMode) -> Result<()> {
+    let cwd = std::env::current_dir()?;
+    let storage = MemoryStorage::new_for_mode(&cwd, None, mode);
     match args.command {
+        MemoryCommand::MigrationPaths => {
+            anyhow::ensure!(
+                mode.is_v2(),
+                "Workspace migration applies to memory v2 only."
+            );
+            // The earlier layout always used the configured Grok home. Do
+            // not look under a newly selected XDG_STATE_HOME for old notes.
+            let old_root = xai_grok_tools::util::grok_home::grok_home().join("memory-v2");
+            let previous = old_root
+                .join("workspaces")
+                .join(storage.legacy_workspace_name());
+            let old_global = old_root.join("global");
+            if old_global != storage.global_dir() {
+                println!("Previous global       {}", old_global.display());
+                println!("Current global        {}", storage.global_dir().display());
+            }
+            println!("Previous candidate    {}", previous.display());
+            println!(
+                "Current workspace     {}",
+                storage.workspace_dir().display()
+            );
+            if previous == storage.workspace_dir() {
+                println!("The workspace path has not changed.");
+            } else {
+                println!(
+                    "The previous directory may be shared by independent checkouts. Verify ownership and stop all sessions before copying the entire directory to an empty destination on local storage. Keep the original as a backup. Never merge databases."
+                );
+            }
+            Ok(())
+        }
         MemoryCommand::Clear {
             global, all, yes, ..
         } => {
-            let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
-            let storage = MemoryStorage::new_for_mode(&cwd, None, mode);
-
+            storage.preflight_v2()?;
             let targets = if all {
                 vec![workspace_target(&storage), global_target(&storage)]
             } else if global {

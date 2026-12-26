@@ -118,6 +118,8 @@ impl xai_tool_runtime::Tool for MonitorTool {
             (terminal, notif, cwd, session_folder, owner)
         };
 
+        crate::types::memory_v2::check_child_command(&resources, &cwd, &input.command).await?;
+
         // Output file lives in the session folder alongside bash terminal logs.
         let output_file = session_folder
             .join("terminal")

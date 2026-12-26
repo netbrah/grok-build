@@ -317,10 +317,11 @@ impl From<ConversationRequest> for ChatCompletionRequest {
                 json_schema: rs::ResponseFormatJsonSchema {
                     description: None,
                     name: STRUCTURED_OUTPUT_SCHEMA_NAME.to_string(),
-                    schema: schema,
+                    schema: super::lower_json_schema(&schema),
                     strict: Some(true),
                 },
-            });
+            })
+            .or_else(|| req.json_object.then_some(rs::ResponseFormat::JsonObject));
 
         ChatCompletionRequest {
             model: req.model,
