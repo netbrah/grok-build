@@ -957,10 +957,16 @@ impl ChatStateActor {
         let Ok(Ok(Ok(read))) = reply else {
             return None;
         };
-        Some(match &rewrite.write {
-            Some(write) => read.authority.as_deref() == Some(write.authority_bytes.as_ref()),
-            None => read.chat == rewrite.image_bytes,
-        })
+        match &rewrite.write {
+            Some(write) => {
+                if read.authority.as_deref() == Some(write.authority_bytes.as_ref()) {
+                    (read.chat == rewrite.image_bytes).then_some(true)
+                } else {
+                    Some(false)
+                }
+            }
+            None => Some(read.chat == rewrite.image_bytes),
+        }
     }
 
     /// Memory takes a committed rewrite; a compaction or a full replace also reseeds token totals.

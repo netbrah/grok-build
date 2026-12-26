@@ -2393,6 +2393,9 @@ impl StorageAdapter for JsonlStorageAdapter {
         let info = info.clone();
         tokio::task::spawn_blocking(move || {
             let chat = adapter.chat_file(&info);
+            // Acquiring `HistoryIoLocks` on `chat_history.jsonl` takes `NativeDiskLocks` and runs
+            // `s3_recover_selected` whenever `native_history` exists, materializing any published
+            // compound rewrite before `authority.json` and `chat_history.jsonl` are read below.
             let _locks = HistoryIoLocks::acquire(
                 &chat,
                 "read",
@@ -3105,20 +3108,32 @@ impl StorageAdapter for JsonlStorageAdapter {
                 }
             };
             let mut barriers = NativeParentBarriers::default();
-            for (hash, bytes) in checkpoint
-                .blobs
-                .iter()
-                .map(|(hash, bytes)| (hash.as_str(), bytes.as_ref()))
-                .chain(std::iter::once((
-                    candidate_digest.as_str(),
-                    checkpoint.bytes.as_ref(),
-                )))
-            {
+            for (hash, bytes) in &checkpoint.blobs {
+                let kind = match checkpoint.blob_kinds.get(hash).map(String::as_str) {
+                    Some(
+                        "raw_block" | "partial_input_json" | "producing_binding"
+                        | "eligible_schema" | "eligible_snapshot" | "source",
+                    ) => "source",
+                    Some("active") => "active",
+                    Some("ledger") => "ledger",
+                    Some("snapshot" | "snapshot_body") => "snapshot",
+                    Some("checkpoint") => "checkpoint",
+                    _ => return Err(NativeUnavailable::InvalidReference),
+                };
                 let path = blobs.join(format!("{hash}.json"));
                 adapter
-                    .s3_write_file_deferred(&path, bytes, "blob", true, &mut barriers)
+                    .s3_write_file_deferred(&path, bytes, kind, true, &mut barriers)
                     .map_err(map_blob_error)?;
             }
+            adapter
+                .s3_write_file_deferred(
+                    &blobs.join(format!("{candidate_digest}.json")),
+                    &checkpoint.bytes,
+                    "checkpoint",
+                    true,
+                    &mut barriers,
+                )
+                .map_err(map_blob_error)?;
             adapter.s3_sync_parents(barriers).map_err(map_blob_error)?;
             write_durable(&directory.join("staging.json"), &checkpoint.bytes)
                 .map_err(|_| NativeUnavailable::Persistence)?;

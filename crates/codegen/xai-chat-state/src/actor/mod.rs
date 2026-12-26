@@ -632,6 +632,20 @@ impl ChatStateActor {
         // non-compound (potentially stale) legacy head on disk.
         let mut verified_plain_not_landed_legacy_lineage: Option<String> = None;
 
+        fn chat_matches_now(state: &state::ChatState, chat: &[u8]) -> bool {
+            let expected_now = state
+                .native
+                .loaded_pin
+                .as_ref()
+                .and_then(|pin| pin.before(&state.conversation))
+                .map_or_else(
+                    || crate::persistence::native::canonical_before(&state.conversation),
+                    Ok,
+                );
+            expected_now
+                .is_ok_and(|b| chat.len() as u64 == b.byte_len && digest(chat) == b.raw_digest)
+        }
+
         // Branch A (C3): whenever an unknown rewrite outcome is pending, NEVER skip straight to
         // Branch B's `direct_match` (Gap B); decide via `read_native_reconcile()` behind
         // `flush_and_sync()` first.
@@ -673,7 +687,92 @@ impl ChatStateActor {
                 Some(write) => {
                     let landed = read.authority.as_deref() == Some(write.authority_bytes.as_ref());
                     if !landed {
-                        self.state.native.timed_out_rewrite = None;
+                        // Verify the prior authority survived and full pre-rewrite history + tail
+                        // matches disk before clearing `timed_out_rewrite` (Branch B's
+                        // `matches_history` checks only the checkpoint prefix and view links, so a
+                        // missing post-timeout user message or divergent suffix would otherwise
+                        // clear recovery and lose history on resume).
+                        if read.authority.as_deref().map(digest)
+                            != write.commit.previous_authority_digest
+                        {
+                            return;
+                        }
+                        if !intact {
+                            if !chat_matches_now(&self.state, &read.chat) {
+                                return;
+                            }
+                            self.state.native.timed_out_rewrite = None;
+                        } else {
+                            let Ok(before_byte_len) =
+                                usize::try_from(pending.rewrite.before.byte_len)
+                            else {
+                                return;
+                            };
+                            let Some(later) = self.state.conversation.get(pending.before_len..)
+                            else {
+                                return;
+                            };
+                            let later = later.to_vec();
+                            let Some(kept) = matches_base_plus_tail(
+                                &read.chat,
+                                before_byte_len,
+                                &pending.rewrite.before.raw_digest,
+                                &later,
+                            ) else {
+                                return;
+                            };
+                            if kept < later.len() {
+                                for item in &later[kept..] {
+                                    self.persistence.persist_message(item);
+                                }
+                                let verify_limit = self.native_timeouts().reload_read;
+                                let verify_started = tokio::time::Instant::now();
+                                let verify = match tokio::time::timeout(
+                                    verify_limit,
+                                    self.persistence.read_native_reconcile(),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(Ok(verify))) => verify,
+                                    Ok(Ok(Err(_))) => return,
+                                    Ok(Err(_)) => {
+                                        tracing::warn!(
+                                            site = "reload_reconcile",
+                                            source = "reply_dropped",
+                                            elapsed_ms = u64::try_from(
+                                                verify_started.elapsed().as_millis()
+                                            )
+                                            .unwrap_or(u64::MAX),
+                                            "native history persistence dropped tail-verify reply; native history stays failed closed"
+                                        );
+                                        return;
+                                    }
+                                    Err(_) => {
+                                        self.record_native_timeout(
+                                            "reload_reconcile",
+                                            verify_limit,
+                                            verify_started,
+                                        );
+                                        return;
+                                    }
+                                };
+                                if verify.authority.as_deref().map(digest)
+                                    != write.commit.previous_authority_digest
+                                {
+                                    return;
+                                }
+                                if matches_base_plus_tail(
+                                    &verify.chat,
+                                    before_byte_len,
+                                    &pending.rewrite.before.raw_digest,
+                                    &later,
+                                ) != Some(later.len())
+                                {
+                                    return;
+                                }
+                            }
+                            self.state.native.timed_out_rewrite = None;
+                        }
                     } else {
                         if !intact {
                             crate::persistence::native::DEFECT_LOG_COUNT
@@ -785,32 +884,13 @@ impl ChatStateActor {
                             self.fail_native_known_bad(NativeUnavailable::Indeterminate, true);
                             return;
                         }
-                        // If no authority exists on disk, ensure disk chat actually matches
-                        // memory's current conversation before dropping `timed_out_rewrite` into
-                        // Branch B (since `!intact`, disk still holding stale `before` is also
-                        // diverged from memory and must stay failed closed).
-                        if non_compound_authority_lineage.is_none() {
-                            let expected_now = self
-                                .state
-                                .native
-                                .loaded_pin
-                                .as_ref()
-                                .and_then(|pin| pin.before(&self.state.conversation))
-                                .map_or_else(
-                                    || {
-                                        crate::persistence::native::canonical_before(
-                                            &self.state.conversation,
-                                        )
-                                    },
-                                    Ok,
-                                );
-                            let matches_now = expected_now.is_ok_and(|b| {
-                                read.chat.len() as u64 == b.byte_len
-                                    && digest(&read.chat) == b.raw_digest
-                            });
-                            if !matches_now {
-                                return;
-                            }
+                        // Always ensure disk chat actually matches memory's current conversation
+                        // before dropping `timed_out_rewrite` into Branch B — even when a
+                        // non-compound legacy authority exists on disk, Branch B's
+                        // `matches_history` only validates the checkpoint prefix and would miss
+                        // diverged items past it.
+                        if !chat_matches_now(&self.state, &read.chat) {
+                            return;
                         }
                         self.state.native.timed_out_rewrite = None;
                     } else {
@@ -861,9 +941,51 @@ impl ChatStateActor {
                             && after_kept.is_none()
                         {
                             // Plain rewrite did not land: re-append any dropped tail items and
-                            // fall through to Branch B.
-                            for item in later.get(kept..).unwrap_or(&[]) {
-                                self.persistence.persist_message(item);
+                            // verify they landed on disk before falling through to Branch B.
+                            if kept < later.len() {
+                                for item in &later[kept..] {
+                                    self.persistence.persist_message(item);
+                                }
+                                let verify_limit = self.native_timeouts().reload_read;
+                                let verify_started = tokio::time::Instant::now();
+                                let verify = match tokio::time::timeout(
+                                    verify_limit,
+                                    self.persistence.read_native_reconcile(),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(Ok(verify))) => verify,
+                                    Ok(Ok(Err(_))) => return,
+                                    Ok(Err(_)) => {
+                                        tracing::warn!(
+                                            site = "reload_reconcile",
+                                            source = "reply_dropped",
+                                            elapsed_ms = u64::try_from(
+                                                verify_started.elapsed().as_millis()
+                                            )
+                                            .unwrap_or(u64::MAX),
+                                            "native history persistence dropped plain tail-verify reply; native history stays failed closed"
+                                        );
+                                        return;
+                                    }
+                                    Err(_) => {
+                                        self.record_native_timeout(
+                                            "reload_reconcile",
+                                            verify_limit,
+                                            verify_started,
+                                        );
+                                        return;
+                                    }
+                                };
+                                if matches_base_plus_tail(
+                                    &verify.chat,
+                                    before_byte_len,
+                                    &pending.rewrite.before.raw_digest,
+                                    &later,
+                                ) != Some(later.len())
+                                {
+                                    return;
+                                }
                             }
                             self.state.native.timed_out_rewrite = None;
                             verified_plain_not_landed_legacy_lineage =

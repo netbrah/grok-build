@@ -13759,9 +13759,9 @@ struct KpbDisk {
     authority: std::sync::Arc<std::sync::Mutex<Option<String>>>,
 }
 
-/// Digest of the legacy head the jsonl storage publishes for an ordinary write of `checkpoint`
-/// (jsonl `persist_native_generation_and_ack`: lineage, high water, checkpoint ref, transaction).
-fn kpb_legacy_head_digest(checkpoint: &S3lCheckpoint, transaction: &str) -> String {
+/// Encoded bytes of the legacy head the jsonl storage publishes for an ordinary write of
+/// `checkpoint` (jsonl `persist_native_generation_and_ack`).
+fn kpb_legacy_head_bytes(checkpoint: &S3lCheckpoint, transaction: &str) -> Vec<u8> {
     use xai_grok_sampling_types::conversation::native_search_history::*;
     let authority = NativeGenerationAuthority {
         schema_version: checkpoint.record.schema_version,
@@ -13774,7 +13774,13 @@ fn kpb_legacy_head_digest(checkpoint: &S3lCheckpoint, transaction: &str) -> Stri
         },
         transaction: transaction.into(),
     };
-    crate::persistence::native::digest(&encode_native(&authority, NATIVE_CONTROL_BYTES).unwrap())
+    encode_native(&authority, NATIVE_CONTROL_BYTES).unwrap()
+}
+
+/// Digest of the legacy head the jsonl storage publishes for an ordinary write of `checkpoint`
+/// (jsonl `persist_native_generation_and_ack`: lineage, high water, checkpoint ref, transaction).
+fn kpb_legacy_head_digest(checkpoint: &S3lCheckpoint, transaction: &str) -> String {
+    crate::persistence::native::digest(&kpb_legacy_head_bytes(checkpoint, transaction))
 }
 
 impl KpbDisk {
@@ -19872,6 +19878,9 @@ enum FleetGateAction {
     /// Advance disk and still reply `Err(Persistence)` immediately (compound post-publish
     /// `s3_recover_selected` error mapping to `Persistence` in `jsonl/mod.rs`).
     LandThenErrPersistence,
+    /// Publish `authority.json` (new compound commit) WITHOUT materializing `chat_history.jsonl`,
+    /// then reply `Err(Indeterminate)` (simulates post-publish materialization failure).
+    PublishAuthorityOnlyThenErrIndeterminate,
     /// Fail without modifying disk, returning a specific `NativeUnavailable` reason.
     FailWith(S3lUnavailable),
 }
@@ -19880,6 +19889,7 @@ enum FleetGateAction {
 struct FleetFifoControl {
     disk: KpbDisk,
     authority_bytes: std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<[u8]>>>>,
+    drop_persist_messages: std::sync::Arc<std::sync::atomic::AtomicBool>,
     arm_next_read: std::sync::Arc<std::sync::atomic::AtomicBool>,
     arm_next_native_write: std::sync::Arc<std::sync::atomic::AtomicBool>,
     arm_next_rewrite: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -19901,17 +19911,14 @@ impl FleetFifoControl {
                 }))
                 .unwrap()
             } else {
-                serde_json::to_vec(&serde_json::json!({
-                    "lineage": cp.record.lineage.id,
-                    "high_water": cp.record.generation,
-                }))
-                .unwrap()
+                kpb_legacy_head_bytes(cp, "kpb-legacy")
             };
             std::sync::Arc::<[u8]>::from(bytes)
         });
         let control = Self {
             disk: disk.clone(),
             authority_bytes: std::sync::Arc::new(std::sync::Mutex::new(initial_authority_bytes)),
+            drop_persist_messages: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             arm_next_read: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             arm_next_native_write: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             arm_next_rewrite: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -19925,8 +19932,10 @@ impl FleetFifoControl {
             while let Some(op) = rx.recv().await {
                 match op {
                     FleetFifoOp::PersistMessage(item) => {
-                        worker_control.disk.log.lock().unwrap().push("m");
-                        worker_control.disk.history.lock().unwrap().push(item);
+                        if !worker_control.drop_persist_messages.load(SeqCst) {
+                            worker_control.disk.log.lock().unwrap().push("m");
+                            worker_control.disk.history.lock().unwrap().push(item);
+                        }
                     }
                     FleetFifoOp::ReplaceHistory(items) => {
                         worker_control.disk.log.lock().unwrap().push("h");
@@ -19960,6 +19969,9 @@ impl FleetFifoControl {
                             FleetGateAction::LandThenErrPersistence => {
                                 Err(S3lUnavailable::Persistence)
                             }
+                            FleetGateAction::PublishAuthorityOnlyThenErrIndeterminate => {
+                                Err(S3lUnavailable::Indeterminate)
+                            }
                             FleetGateAction::FailWith(reason) => Err(reason),
                         };
                         let _ = reply.send(result);
@@ -19981,6 +19993,9 @@ impl FleetFifoControl {
                             FleetGateAction::LandThenErrPersistence => {
                                 let _ = worker_control.apply_native_write(write);
                                 Err(S3lUnavailable::Persistence)
+                            }
+                            FleetGateAction::PublishAuthorityOnlyThenErrIndeterminate => {
+                                Err(S3lUnavailable::Indeterminate)
                             }
                             FleetGateAction::FailWith(reason) => Err(reason),
                         };
@@ -20004,6 +20019,9 @@ impl FleetFifoControl {
                                 let _ = worker_control.apply_native_write(write);
                                 Err(S3lUnavailable::Persistence)
                             }
+                            FleetGateAction::PublishAuthorityOnlyThenErrIndeterminate => {
+                                Err(S3lUnavailable::Indeterminate)
+                            }
                             FleetGateAction::FailWith(reason) => Err(reason),
                         };
                         let _ = reply.send(result);
@@ -20025,6 +20043,16 @@ impl FleetFifoControl {
                             FleetGateAction::LandThenErrPersistence => {
                                 let _ = worker_control.apply_rewrite(&rewrite);
                                 Err(S3lUnavailable::Persistence)
+                            }
+                            FleetGateAction::PublishAuthorityOnlyThenErrIndeterminate => {
+                                if let Some(write) = &rewrite.write {
+                                    *worker_control.disk.authority.lock().unwrap() = Some(
+                                        crate::persistence::native::digest(&write.authority_bytes),
+                                    );
+                                    *worker_control.authority_bytes.lock().unwrap() =
+                                        Some(write.authority_bytes.clone());
+                                }
+                                Err(S3lUnavailable::Indeterminate)
                             }
                             FleetGateAction::FailWith(reason) => Err(reason),
                         };
@@ -20144,16 +20172,9 @@ impl FleetFifoControl {
             let digest = crate::persistence::native::digest(&raw);
             (digest, std::sync::Arc::<[u8]>::from(raw))
         } else {
-            let raw = serde_json::to_vec(&serde_json::json!({
-                "lineage": write.checkpoint.record.lineage.id,
-                "high_water": write.checkpoint.record.generation,
-                "transaction": write.transaction,
-            }))
-            .unwrap();
-            (
-                kpb_legacy_head_digest(&write.checkpoint, &write.transaction),
-                std::sync::Arc::<[u8]>::from(raw),
-            )
+            let raw = kpb_legacy_head_bytes(&write.checkpoint, &write.transaction);
+            let digest = crate::persistence::native::digest(&raw);
+            (digest, std::sync::Arc::<[u8]>::from(raw))
         };
         *self.disk.authority.lock().unwrap() = Some(authority_digest);
         *self.authority_bytes.lock().unwrap() = Some(raw_authority);
@@ -23759,4 +23780,337 @@ async fn fleet_hold_boost_failed_lease_kept_past_end_does_not_strand_pending() {
     // Capacity, and the End rule does not depend on why `capture_failure` is set.
     // Under known-bad, begin returns before collecting finished leases, so a
     // stranded pending would refuse compaction until the latch clears.
+}
+
+/// PR #90 review F04 regression: when a timed-out compound rewrite did NOT land on disk,
+/// `reload_after_reject_timeout` must verify the prior authority survived AND reconcile full
+/// `before + tail` against disk before clearing `timed_out_rewrite`:
+/// - Leg 1: missing post-timeout tail (`NotCommitted` append) is replayed and verified before
+///   recovery clears.
+/// - Leg 2: if the replayed tail append ALSO fails (`NotCommitted`), recovery stays failed closed
+///   until a later replay actually lands on disk.
+/// - Leg 3: divergent external suffix on disk keeps recovery failed closed.
+/// - Leg 4: wiped or foreign authority on disk keeps recovery failed closed.
+#[tokio::test]
+async fn pr90_f04_non_landed_compound_reconciles_missing_tail_and_rejects_divergence_and_authority_mismatch() {
+    use crate::persistence::native::{NativePrimaryDecision, history_jsonl};
+    use std::sync::atomic::Ordering::SeqCst;
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+
+    // Helper: set up a committed gen-2 session, time out a compound compaction rewrite while
+    // holding the rewrite gate on the FIFO worker, and return the held gate release handle so the
+    // caller can push post-timeout tail items or mutate disk before the non-landed rewrite drains.
+    async fn setup_held_compound_timeout() -> (
+        FleetFifoControl,
+        crate::ChatStateHandle,
+        tokio_util::sync::CancellationToken,
+        tokio::task::JoinHandle<()>,
+        Vec<ConversationItem>,
+        tokio::sync::oneshot::Sender<FleetGateAction>,
+    ) {
+        let disk = KpbDisk::default();
+        let (control, handle, token, worker) = fleet_fifo_spawn(
+            &disk,
+            crate::actor::NativeTimeouts {
+                reload_read: KPIH_SHORT_LIMIT,
+                ..crate::actor::NativeTimeouts::PRODUCTION
+            },
+        );
+        handle.push_user_message(ConversationItem::user("f04 base message"));
+        let lease = fleet_commit_capture_turn(&handle, "pr90-f04-base", 1, "f04r1").await;
+        handle
+            .resolve_native_primary(lease, NativePrimaryDecision::Committed)
+            .await
+            .unwrap();
+        let before_items = handle.get_conversation().await;
+        let snap = crate::CompactionSnapshot::of(&before_items);
+
+        let (entered, release) = control.arm_rewrite();
+        let rw_task = tokio::spawn({
+            let handle = handle.clone();
+            async move {
+                handle
+                    .install_compaction(vec![ConversationItem::user("[f04 compacted]")], snap)
+                    .await
+            }
+        });
+        entered.await.unwrap();
+        assert_ne!(rw_task.await.unwrap(), crate::CompactionInstall::Installed);
+        (control, handle, token, worker, before_items, release)
+    }
+
+    // Leg 1 + Leg 2: dropped post-timeout tail (`NotCommitted`); while appends keep failing,
+    // recovery stays failed closed; once appends succeed, replay commits the tail and recovers.
+    {
+        let (control, handle, token, worker, before_items, release) =
+            setup_held_compound_timeout().await;
+        // While the rewrite gate is still held, append a user message whose persistence will be
+        // dropped (`NotCommitted`). The pre-command reload times out against the held gate so
+        // `timed_out_rewrite` stays pending while `tail` enters memory.
+        control.drop_persist_messages.store(true, SeqCst);
+        let tail = ConversationItem::user("f04 post-timeout user message");
+        handle.push_user_message(tail.clone());
+        assert_eq!(
+            handle.get_conversation().await.len(),
+            before_items.len() + 1,
+            "precondition: tail message entered memory while rewrite was still timed out"
+        );
+        // Now abort the rewrite (never landed); the queued `PersistMessage(tail)` drains and is
+        // dropped (`NotCommitted`), leaving disk at `before` while memory has `before + [tail]`.
+        release.send(FleetGateAction::Abort).unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(
+            control.disk.history.lock().unwrap().len(),
+            before_items.len(),
+            "precondition: post-timeout tail missing on disk"
+        );
+        // Trigger reload while `drop_persist_messages` is still true -> replay also fails ->
+        // must stay failed closed (`Indeterminate`) and NOT clear recovery.
+        assert_eq!(
+            handle.read_native_history().await.err(),
+            Some(NativeUnavailable::Indeterminate),
+            "Leg 2: must stay failed closed when replayed tail append also fails NotCommitted"
+        );
+        assert_eq!(
+            control.disk.history.lock().unwrap().len(),
+            before_items.len(),
+            "Leg 2: tail still absent on disk"
+        );
+
+        // Now allow appends to succeed: next command replays the missing tail, verifies it on
+        // disk, clears `timed_out_rewrite` + `reload_after_reject` + `unavailable`, and recovers!
+        control.drop_persist_messages.store(false, SeqCst);
+        let recovered = handle.read_native_history().await;
+        assert!(
+            recovered.is_ok(),
+            "Leg 1: must recover once missing tail replay commits on disk: {recovered:?}"
+        );
+        let mem = handle.get_conversation().await;
+        assert_eq!(mem.len(), before_items.len() + 1);
+        assert_eq!(
+            history_jsonl(&control.disk.history.lock().unwrap()).unwrap(),
+            history_jsonl(&mem).unwrap(),
+            "Leg 1: disk history must contain the replayed post-timeout tail"
+        );
+        token.cancel();
+        worker.abort();
+    }
+
+    // Leg 3: divergent external suffix on disk after non-landed compound rewrite -> fails closed.
+    {
+        let (control, handle, token, worker, _before_items, release) =
+            setup_held_compound_timeout().await;
+        release.send(FleetGateAction::Abort).unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        control
+            .disk
+            .history
+            .lock()
+            .unwrap()
+            .push(ConversationItem::user("FOREIGN EXTERNAL SUFFIX"));
+        assert_eq!(
+            handle.read_native_history().await.err(),
+            Some(NativeUnavailable::Indeterminate),
+            "Leg 3: divergent suffix on disk must keep non-landed compound recovery failed closed"
+        );
+        token.cancel();
+        worker.abort();
+    }
+
+    // Leg 4: wiped or foreign authority on disk after non-landed compound rewrite -> fails closed.
+    for replacement in [
+        None,
+        Some(std::sync::Arc::<[u8]>::from(
+            br#"{"lineage":"foreign","high_water":99}"#.to_vec(),
+        )),
+    ] {
+        let (control, handle, token, worker, _before_items, release) =
+            setup_held_compound_timeout().await;
+        release.send(FleetGateAction::Abort).unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        *control.authority_bytes.lock().unwrap() = replacement;
+        assert_eq!(
+            handle.read_native_history().await.err(),
+            Some(NativeUnavailable::Indeterminate),
+            "Leg 4: missing or foreign authority must keep non-landed compound recovery failed closed"
+        );
+        token.cancel();
+        worker.abort();
+    }
+}
+
+/// PR #90 review P1-1 regression: `native_rewrite_landed` must NOT return `Some(true)` for a
+/// compound rewrite when `authority.json` matches `write.authority_bytes` but `chat_history.jsonl`
+/// has NOT been materialized (`read.chat != rewrite.image_bytes`). It must fail closed into
+/// `OutcomeUnknown` (`timed_out_rewrite`), leave memory at `before`, and adopt `after` only once
+/// `read_native_reconcile` observes materialized `chat == after`.
+#[tokio::test]
+async fn pr90_p1_1_native_rewrite_landed_refuses_unmaterialized_compound_mirror_and_adopts_after_materialization() {
+    use crate::persistence::native::{NativePrimaryDecision, history_jsonl};
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+
+    let disk = KpbDisk::default();
+    let (control, handle, token, worker) = fleet_fifo_spawn(
+        &disk,
+        crate::actor::NativeTimeouts {
+            reload_read: KPIH_SHORT_LIMIT,
+            ..crate::actor::NativeTimeouts::PRODUCTION
+        },
+    );
+    handle.push_user_message(ConversationItem::user("p1-1 base message"));
+    let lease = fleet_commit_capture_turn(&handle, "pr90-p1-1-base", 1, "p11r1").await;
+    handle
+        .resolve_native_primary(lease, NativePrimaryDecision::Committed)
+        .await
+        .unwrap();
+    let before_items = handle.get_conversation().await;
+    let snap = crate::CompactionSnapshot::of(&before_items);
+    let after_items = vec![ConversationItem::user("[p1-1 compacted]")];
+
+    // Publish ONLY `authority.json` and return `Err(Indeterminate)` immediately without
+    // materializing `chat_history.jsonl`.
+    let (entered, release) = control.arm_rewrite();
+    let rw_task = tokio::spawn({
+        let handle = handle.clone();
+        let after_items = after_items.clone();
+        async move { handle.install_compaction(after_items, snap).await }
+    });
+    entered.await.unwrap();
+    release
+        .send(FleetGateAction::PublishAuthorityOnlyThenErrIndeterminate)
+        .unwrap();
+    let install = rw_task.await.unwrap();
+    assert_ne!(
+        install,
+        crate::CompactionInstall::Installed,
+        "unmaterialized compound rewrite must NOT be reported as Installed"
+    );
+    assert_eq!(
+        history_jsonl(&handle.get_conversation().await).unwrap(),
+        history_jsonl(&before_items).unwrap(),
+        "memory must stay at `before` while disk chat is still unmaterialized"
+    );
+    // While disk chat is still unmaterialized, reload stays failed closed.
+    assert_eq!(
+        handle.read_native_history().await.err(),
+        Some(NativeUnavailable::Indeterminate)
+    );
+
+    // Now simulate recovery materializing `chat_history.jsonl` to `after_items` on disk.
+    *disk.history.lock().unwrap() = after_items.clone();
+    let recovered = handle.read_native_history().await;
+    assert!(
+        recovered.is_ok(),
+        "once chat_history.jsonl is materialized, reload must adopt the landed rewrite: {recovered:?}"
+    );
+    assert_eq!(
+        history_jsonl(&handle.get_conversation().await).unwrap(),
+        history_jsonl(&after_items).unwrap(),
+        "memory must adopt `after_items` after materialization"
+    );
+    token.cancel();
+    worker.abort();
+}
+
+/// PR #90 review P2-1 regression: in Sub-branch A2 (`!intact` plain rewrite), `matches_now` must
+/// still be enforced when a non-compound legacy authority exists on disk. Otherwise Branch B's
+/// `matches_history` only validates the legacy checkpoint's prefix `[0..2]` and misses a diverged
+/// item at index 3.
+#[tokio::test]
+async fn pr90_p2_1_not_intact_plain_with_legacy_authority_refuses_diverged_tail() {
+    use crate::persistence::native::{NativePrimaryDecision, canonical_before, history_boundary, history_jsonl};
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+
+    // Create a non-compound legacy checkpoint covering `[0..2]`.
+    let disk = KpbDisk::default();
+    let (control, handle, token, worker) = fleet_fifo_spawn(
+        &disk,
+        crate::actor::NativeTimeouts {
+            reload_read: KPIH_SHORT_LIMIT,
+            ..crate::actor::NativeTimeouts::PRODUCTION
+        },
+    );
+    handle.push_user_message(ConversationItem::user("p2-1 item 0"));
+    let lease = fleet_commit_capture_turn(&handle, "pr90-p2-1-gen1", 1, "p21r1").await;
+    handle
+        .resolve_native_primary(lease, NativePrimaryDecision::Committed)
+        .await
+        .unwrap();
+    let mut base_items = handle.get_conversation().await;
+    let covered_prefix = base_items.len();
+    assert!(covered_prefix >= 2, "precondition: legacy gen covers prefix");
+    let legacy_auth = control.authority_bytes.lock().unwrap().clone().unwrap();
+    token.cancel();
+    worker.abort();
+
+    // Disk chat has `[0..covered_prefix + 2]`; memory mutates the final tail item (`!intact`,
+    // while `[0..covered_prefix]` stays identical so Branch B's `matches_history` would pass).
+    base_items.push(ConversationItem::user("p2-1 tail item a"));
+    base_items.push(ConversationItem::user("p2-1 tail item b ON DISK"));
+    *disk.history.lock().unwrap() = base_items.clone();
+    let mut mutated_mem = base_items.clone();
+    let tail_idx = mutated_mem.len() - 1;
+    mutated_mem[tail_idx] = ConversationItem::user("p2-1 tail item b MUTATED IN MEMORY");
+
+    let (control2, persistence2, worker2) = FleetFifoControl::new(disk.clone());
+    *control2.authority_bytes.lock().unwrap() = Some(legacy_auth);
+    let (_tx, rx) = mpsc::unbounded_channel();
+    let (event_tx, _event_rx) = mpsc::unbounded_channel();
+    let mut actor = ChatStateActor {
+        state: super::state::ChatState::new(mutated_mem, test_config()),
+        pruning_config: Default::default(),
+        persistence: Box::new(persistence2),
+        cmd_rx: rx,
+        event_tx,
+        cancellation_token: tokio_util::sync::CancellationToken::new(),
+        native_build_sequence: 0,
+        actor_nonce: 1,
+        native_timeouts: crate::actor::NativeTimeouts {
+            reload_read: KPIH_SHORT_LIMIT,
+            ..crate::actor::NativeTimeouts::PRODUCTION
+        },
+        hosted_mcp_drop_ledger: crate::HostedMcpDropLedger::default(),
+    };
+    actor.state.native.lineage = Some("mock".into());
+    actor.state.native.checkpoint = None;
+    actor.state.native.unavailable = Some(NativeUnavailable::Indeterminate);
+    actor.state.native.unavailable_clearable = true;
+    actor.state.native.reload_after_reject = true;
+    let after = vec![ConversationItem::user("[p2-1 plain compacted]")];
+    actor.state.native.timed_out_rewrite = Some(crate::persistence::native::NativeTimedOutRewrite {
+        intent: crate::persistence::native::NativeRewriteIntent {
+            kind: "compaction",
+            base_len: base_items.len(),
+            base_boundary: history_boundary(&base_items).unwrap(),
+            image: after.clone(),
+            compaction: true,
+            reseed: true,
+            strip_backup: false,
+        },
+        before_len: base_items.len(),
+        before_boundary: Some(history_boundary(&base_items).unwrap()),
+        after: after.clone(),
+        rewrite: crate::persistence::native::NativeHistoryRewrite {
+            before: canonical_before(&base_items).unwrap(),
+            image_bytes: history_jsonl(&after).unwrap().into(),
+            pre_strip_backup: false,
+            write: None,
+        },
+    });
+
+    actor.reload_after_reject_timeout().await;
+    assert!(
+        actor.state.native.timed_out_rewrite.is_some(),
+        "P2-1: !intact with legacy authority on disk and diverged tail must keep timed_out_rewrite"
+    );
+    assert!(
+        actor.state.native.reload_after_reject,
+        "P2-1: must keep reload_after_reject=true when tail item diverged"
+    );
+    assert_eq!(
+        actor.state.native.unavailable,
+        Some(NativeUnavailable::Indeterminate),
+        "P2-1: must stay failed closed when tail item diverged"
+    );
+    worker2.abort();
 }
