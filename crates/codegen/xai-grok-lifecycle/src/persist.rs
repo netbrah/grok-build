@@ -25,7 +25,7 @@ const TEMP_PREFIX: &str = ".tmp-";
 
 /// The kernel boot id a registration was made under.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct BootId(String);
+pub struct BootId(String);
 
 impl From<&str> for BootId {
     fn from(id: &str) -> Self {
@@ -34,8 +34,12 @@ impl From<&str> for BootId {
 }
 
 impl BootId {
-    /// The running kernel's boot id. `None` off Linux, or when it cannot be read; registrations then stay in memory.
-    pub(crate) fn current() -> Option<Self> {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// A missing identity cannot prove that a previous owner has stopped.
+    pub fn current() -> Option<Self> {
         #[cfg(target_os = "linux")]
         {
             const BOOT_ID_PATH: &str = "/proc/sys/kernel/random/boot_id";
@@ -57,11 +61,40 @@ impl BootId {
                 }
             }
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
+        {
+            let mut value = std::mem::MaybeUninit::<libc::timeval>::uninit();
+            let mut len = size_of::<libc::timeval>();
+            // SAFETY: sysctlbyname receives a sized, aligned output and no input.
+            let status = unsafe {
+                libc::sysctlbyname(
+                    c"kern.boottime".as_ptr(),
+                    value.as_mut_ptr().cast(),
+                    &mut len,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            if status != 0 || len != size_of::<libc::timeval>() {
+                return None;
+            }
+            // SAFETY: the kernel supplied the complete timeval.
+            let time = unsafe { value.assume_init() };
+            (time.tv_sec > 0).then(|| Self(format!("{}.{}", time.tv_sec, time.tv_usec)))
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             None
         }
     }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[test]
+fn boot_identity_is_available_and_repeatable() {
+    let id = BootId::current().unwrap();
+    assert!(!id.as_str().is_empty());
+    assert_eq!(Some(id), BootId::current());
 }
 
 /// On-disk home of the registered handlers.

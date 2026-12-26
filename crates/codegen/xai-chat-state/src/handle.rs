@@ -1,8 +1,10 @@
 //! Handle to communicate with ChatStateActor.
 
 use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
 
 use tokio::sync::{mpsc, oneshot};
+use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRegistrationKey;
 use xai_grok_sampling_types::{
     ConversationItem, ConversationRequest, DanglingToolCallReason, SamplingConfig, TokenUsage,
     ToolSpec, TraceContext, conversation::projection::TargetRoute,
@@ -14,13 +16,32 @@ use crate::types::{
     TurnCapture,
 };
 
+type SendResult = Result<(), mpsc::error::SendError<ChatStateCommand>>;
+
+#[derive(Clone)]
+enum CommandSink {
+    Standalone(mpsc::UnboundedSender<ChatStateCommand>),
+    Embedded(Arc<dyn Fn(ChatStateCommand) -> SendResult + Send + Sync>),
+}
+
+impl CommandSink {
+    #[allow(
+        clippy::result_large_err,
+        reason = "Pruning recovers the original command on rejection"
+    )]
+    fn send(&self, cmd: ChatStateCommand) -> SendResult {
+        match self {
+            Self::Standalone(tx) => tx.send(cmd),
+            Self::Embedded(dispatch) => dispatch(cmd),
+        }
+    }
+}
+
 /// Handle to communicate with ChatStateActor.
 /// This is cheap to clone and can be shared across tasks.
 pub struct ChatStateHandle {
-    cmd_tx: mpsc::UnboundedSender<ChatStateCommand>,
-    native_registration_key: Option<
-        xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRegistrationKey,
-    >,
+    cmd_tx: CommandSink,
+    native_registration_key: Option<NativeHistoryRegistrationKey>,
     #[cfg(test)]
     pub(crate) pair_install_probe:
         std::sync::Arc<std::sync::Mutex<Option<oneshot::Sender<crate::RequestTransportBinding>>>>,
@@ -57,7 +78,7 @@ impl Clone for ChatStateHandle {
 impl ChatStateHandle {
     pub(crate) fn with_native_registration_key(
         mut self,
-        key: xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRegistrationKey,
+        key: NativeHistoryRegistrationKey,
     ) -> Self {
         self.native_registration_key = Some(key);
         self
@@ -184,6 +205,19 @@ impl ChatStateHandle {
 
     /// Create a new handle with the given command sender.
     pub(crate) fn new(cmd_tx: mpsc::UnboundedSender<ChatStateCommand>) -> Self {
+        Self::from_sink(CommandSink::Standalone(cmd_tx))
+    }
+
+    /// Route commands through the enclosing actor's mailbox. On rejection,
+    /// `dispatch` must return the original command in the send error.
+    pub fn from_dispatch(
+        dispatch: impl Fn(ChatStateCommand) -> SendResult + Send + Sync + 'static,
+        key: NativeHistoryRegistrationKey,
+    ) -> Self {
+        Self::from_sink(CommandSink::Embedded(Arc::new(dispatch))).with_native_registration_key(key)
+    }
+
+    fn from_sink(cmd_tx: CommandSink) -> Self {
         Self {
             cmd_tx,
             native_registration_key: None,
@@ -198,14 +232,7 @@ impl ChatStateHandle {
     /// Useful for tests and situations where chat state tracking is not needed.
     pub fn noop() -> Self {
         let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
-        Self {
-            cmd_tx,
-            native_registration_key: None,
-            #[cfg(test)]
-            pair_install_probe: Default::default(),
-            #[cfg(test)]
-            bound_build_probe: Default::default(),
-        }
+        Self::new(cmd_tx)
     }
 
     // ═══ Fire-and-forget mutations ═══

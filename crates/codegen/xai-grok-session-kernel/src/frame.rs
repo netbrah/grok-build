@@ -132,6 +132,15 @@ pub enum FactKind {
     Import,
     ChildContract,
     Receipt,
+    /// Append canonical conversation items, or replace them at a checked cut.
+    ChatAppend,
+    ChatSnapshot,
+    UpdatesSnapshot,
+    RewindPoint,
+    Announcement,
+    Btw,
+    Event,
+    Checkpoint([u8; 16]),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

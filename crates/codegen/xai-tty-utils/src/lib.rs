@@ -70,8 +70,8 @@ pub use kill_on_drop::KillOnDrop;
 
 mod process_resources;
 pub use process_resources::{
-    ProcessCpu, ProcessResources, process_memory_limit, process_start_time, sample_process_cpu,
-    sample_process_memory, sample_process_resources,
+    ProcessCpu, ProcessIdentity, ProcessResources, probe_process, process_memory_limit,
+    process_start_time, sample_process_cpu, sample_process_memory, sample_process_resources,
 };
 
 mod process_scope;

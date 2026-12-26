@@ -506,6 +506,141 @@ pub fn run_agent_test_with_models<F, Fut>(
     )));
 }
 
+#[cfg(all(unix, feature = "test-support"))]
+#[test]
+fn store_actor_v1_roundtrip() {
+    use xai_chat_state::compaction_utils::{extract_user_query, is_real_user_turn};
+    use xai_grok_shell::sampling::ConversationItem;
+    use xai_grok_shell::session::info::Info;
+    use xai_grok_shell::session::storage::{JsonlStorageAdapter, StorageAdapter};
+
+    const USER: &str = "user_message_chunk";
+    const AGENT: &str = "agent_message_chunk";
+    const CHILD: &str = "GROK_TEST_STORE_ACTOR_V1_CHILD";
+
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "acp_harness::store_actor_v1_roundtrip",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .status()
+            .expect("run isolated session test");
+        assert!(status.success(), "session round trip failed with {status}");
+        return;
+    }
+
+    async fn disconnect(conn: acp::ClientSideConnection, id: &acp::SessionId) {
+        tokio::time::timeout(
+            RPC_TIMEOUT,
+            conn.close_session(acp::CloseSessionRequest::new(id.clone())),
+        )
+        .await
+        .expect("session/close timed out")
+        .expect("session/close failed");
+    }
+
+    run_agent_test(|cwd, server| async move {
+        let home = std::path::PathBuf::from(std::env::var_os("GROK_HOME").expect("test home"));
+        std::fs::write(
+            home.join("config.toml"),
+            format!(
+                r#"[endpoints]
+models_base_url = "{}"
+default_env_key = "XAI_API_KEY"
+[model.test-model]
+env_key = "XAI_API_KEY"
+"#,
+                server.url()
+            ),
+        )
+        .expect("configure the loopback model");
+        let connect = |client| connect_and_auth_live(client, "store-test", load_headless_config());
+        let (first, second) = ("before disconnect", "after resume");
+        server.set_agent_turns(["stored".to_owned(), "continued".to_owned()]);
+
+        let original = RecordingClient::default();
+        let (conn, _) = connect(original.clone()).await;
+        let id = new_session(&conn, &cwd).await;
+        prompt_turn(&conn, &id, first).await;
+        disconnect(conn, &id).await;
+        assert_eq!(original.recorded_text(), "stored");
+
+        let resumed = RecordingClient::default();
+        let (conn, _) = connect(resumed.clone()).await;
+        tokio::time::timeout(
+            RPC_TIMEOUT,
+            conn.resume_session(acp::ResumeSessionRequest::new(id.clone(), cwd.clone())),
+        )
+        .await
+        .expect("session/resume timed out")
+        .expect("session/resume failed");
+        prompt_turn(&conn, &id, second).await;
+        disconnect(conn, &id).await;
+        assert_eq!(resumed.recorded_text(), "continued");
+        assert!(
+            server
+                .conversations()
+                .iter()
+                .any(|c| c.last_reply().as_deref() == Some("stored")),
+            "the resumed model request must include the first answer"
+        );
+
+        let info = Info {
+            id: id.clone(),
+            cwd: cwd.to_string_lossy().into_owned(),
+        };
+        let saved = JsonlStorageAdapter::with_root(home.clone())
+            .load_session(&info)
+            .await
+            .expect("reopen the v1 session");
+        let history = saved
+            .chat_history
+            .iter()
+            .filter_map(|item| match item {
+                ConversationItem::User(_) if is_real_user_turn(item) => {
+                    Some((USER, extract_user_query(&item.text_content())))
+                }
+                ConversationItem::Assistant(_) => Some((AGENT, item.text_content())),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            history,
+            [
+                (USER, first.to_owned()),
+                (AGENT, original.recorded_text()),
+                (USER, second.to_owned()),
+                (AGENT, resumed.recorded_text()),
+            ]
+        );
+
+        let replay = RecordingClient::default();
+        let (conn, _) = connect(replay.clone()).await;
+        tokio::time::timeout(
+            RPC_TIMEOUT,
+            conn.load_session(acp::LoadSessionRequest::new(id.clone(), cwd)),
+        )
+        .await
+        .expect("session/load timed out")
+        .expect("session/load failed");
+        disconnect(conn, &id).await;
+        let updates = replay.recorded_updates();
+        let messages = updates
+            .iter()
+            .filter_map(|update| {
+                let kind = update["sessionUpdate"].as_str()?;
+                let text = update["content"]["text"].as_str()?;
+                matches!(kind, USER | AGENT).then(|| (kind, text.to_owned()))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(messages, history);
+        assert!(!home.join("sessions-v2").exists());
+    });
+}
+
 /// Live-proxy env contract under the harness ENV_LOCK (smoke-harness-spec.md, Layer 2):
 /// the `set_test_env` hygiene minus the mock base-URL/`XAI_API_KEY` pair, plus the ambient
 /// provider-key removals and the login-refresh decline. The credential itself is read from

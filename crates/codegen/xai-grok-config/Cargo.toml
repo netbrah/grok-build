@@ -35,6 +35,7 @@ xai-tty-utils = { workspace = true }
 xai-grok-version = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
 libc = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]

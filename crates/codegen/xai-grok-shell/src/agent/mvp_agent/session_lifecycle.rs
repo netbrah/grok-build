@@ -69,7 +69,7 @@ impl MvpAgent {
         let deadline = tokio::time::Instant::now() + CLOSE_TOTAL_BUDGET;
         self.wait_for_load_to_settle(id, stage_budget(deadline, CLOSE_ATTACH_SETTLE_WAIT))
             .await;
-        let Some(target) = self.resident_handle(id).map(|h| h.cmd_tx.clone()) else {
+        let Some(target) = self.resident_handle(id) else {
             return CloseOutcome::NotResident;
         };
         let intake = self.dispatch_lock(id);
@@ -79,7 +79,7 @@ impl MvpAgent {
                 .ok();
         match self.resident_handle(id).map(|h| h.cmd_tx.clone()) {
             None => return CloseOutcome::NotResident,
-            Some(current) if !current.same_channel(&target) => {
+            Some(current) if !current.same_channel(&target.cmd_tx) => {
                 return CloseOutcome::Superseded;
             }
             Some(_) => {}
@@ -94,6 +94,7 @@ impl MvpAgent {
         self.remove_session_terminal(id, SessionLiveState::Completed);
         self.drain_old_session_thread_within(id, stage_budget(deadline, DRAIN_OLD_THREAD_WAIT))
             .await;
+        crate::session::persistence::retire_writer(&target.persistence_tx);
         self.finalize_session_replica(id);
         CloseOutcome::Closed
     }
@@ -274,7 +275,9 @@ impl MvpAgent {
             thread,
             bound_toolset,
         } = withdrawn;
+        let writer = handle.persistence_tx.clone();
         self.discard_failed_install(handle, thread).await;
+        crate::session::persistence::retire_writer(&writer);
         #[cfg(test)]
         super::test_hooks::pause_at(super::test_hooks::AttachPause::BeforeRelease).await;
         self.end_local_workspace_session(id, WorkspaceBindingOwner::Install(bound_toolset));
@@ -288,7 +291,9 @@ impl MvpAgent {
             thread,
             bound_toolset,
         } = withdrawn;
+        let writer = handle.persistence_tx.clone();
         self.shutdown_install(handle);
+        crate::session::persistence::retire_writer(&writer);
         if let Some(thread) = thread.filter(|thread| !thread.is_finished()) {
             self.session_registry.set_thread(id, thread);
         }

@@ -13769,6 +13769,7 @@ dependencies = [
  "libc",
  "prod-mc-cli-chat-proxy-types",
  "ring",
+ "rustix 1.1.4",
  "schemars 1.0.4",
  "semver",
  "serde",
@@ -14005,6 +14006,7 @@ name = "xai-grok-lifecycle"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "libc",
  "nix 0.30.1",
  "parking_lot",
  "pretty_assertions",
@@ -14893,6 +14895,7 @@ dependencies = [
  "xai-grok-foreign-sessions",
  "xai-grok-hooks",
  "xai-grok-http",
+ "xai-grok-lifecycle",
  "xai-grok-login",
  "xai-grok-mcp",
  "xai-grok-memory",
@@ -14906,6 +14909,7 @@ dependencies = [
  "xai-grok-sandbox",
  "xai-grok-secrets",
  "xai-grok-session-events",
+ "xai-grok-session-kernel",
  "xai-grok-session-search",
  "xai-grok-shared",
  "xai-grok-shell-base",

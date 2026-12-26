@@ -43,6 +43,105 @@ pub fn process_start_time() -> Option<std::time::SystemTime> {
     imp::start_time()
 }
 
+/// Start time is an opaque kernel stamp comparable on one host and boot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProcessIdentity {
+    pub pid: u32,
+    pub pgid: u32,
+    pub start_time: u64,
+}
+
+/// Read the process group and birth stamp in the same OS snapshot.
+/// Only `Ok(None)` establishes absence. Permission and probe failures are unknown.
+pub fn probe_process(pid: u32) -> std::io::Result<Option<ProcessIdentity>> {
+    use std::io::{Error, ErrorKind};
+    if pid == 0 || pid > i32::MAX as u32 {
+        return Err(Error::new(ErrorKind::InvalidInput, "invalid process id"));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let stat = match std::fs::read(format!("/proc/{pid}/stat")) {
+            Ok(stat) => stat,
+            Err(e)
+                if e.kind() == ErrorKind::NotFound
+                    && std::path::Path::new("/proc/self/stat").is_file() =>
+            {
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
+        };
+        let bad = || Error::new(ErrorKind::InvalidData, "invalid process stat");
+        // comm can contain ')' and arbitrary non-UTF8 bytes. Fields start at 3.
+        let end = stat.iter().rposition(|&b| b == b')').ok_or_else(bad)?;
+        let fields = stat.get(end + 1..).ok_or_else(bad)?;
+        let mut fields = std::str::from_utf8(fields)
+            .map_err(|_| bad())?
+            .split_whitespace();
+        let pgid = fields.nth(2).and_then(|s| s.parse().ok()).ok_or_else(bad)?;
+        let start_time = fields
+            .nth(16)
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(bad)?;
+        Ok(Some(ProcessIdentity {
+            pid,
+            pgid,
+            start_time,
+        }))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
+        let size = size_of::<libc::proc_bsdinfo>() as i32;
+        // SAFETY: the flavor, output size and alignment match proc_bsdinfo.
+        let n = unsafe {
+            libc::proc_pidinfo(
+                pid as i32,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                info.as_mut_ptr().cast(),
+                size,
+            )
+        };
+        if n != size {
+            let error = Error::last_os_error();
+            return if n == 0 && error.raw_os_error() == Some(libc::ESRCH) {
+                Ok(None)
+            } else {
+                Err(error)
+            };
+        }
+        // SAFETY: proc_pidinfo initialized the whole struct.
+        let info = unsafe { info.assume_init() };
+        let start_time = info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec;
+        Ok(Some(ProcessIdentity {
+            pid: info.pbi_pid,
+            pgid: info.pbi_pgid,
+            start_time,
+        }))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    Err(Error::new(ErrorKind::Unsupported, "no peer process probe"))
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[test]
+fn process_identity_distinguishes_a_reaped_peer() {
+    let current = probe_process(std::process::id()).unwrap().unwrap();
+    assert!(current.pgid > 0 && current.start_time > 0);
+    assert_eq!(probe_process(current.pid).unwrap(), Some(current));
+    let mut cmd = std::process::Command::new("sleep");
+    cmd.arg("30");
+    let scope = crate::ProcessScope::new();
+    let (mut peer, _group) = scope.spawn_std(cmd).unwrap();
+    let pid = peer.id();
+    let seen = probe_process(pid);
+    peer.kill().unwrap();
+    peer.wait().unwrap();
+    assert_eq!(seen.unwrap().unwrap().pgid, pid);
+    assert_eq!(probe_process(pid).unwrap(), None);
+    assert!(probe_process(0).is_err());
+}
+
 /// cgroup v2 ceiling; `None` when unlimited or off Linux.
 pub fn process_memory_limit() -> Option<u64> {
     imp::memory_limit()

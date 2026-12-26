@@ -1,4 +1,4 @@
-//! Session persistence actor: every session-file write for a session flows through one FIFO channel, drained by [`SessionPersistence::run`].
+//! The session store orders chat and persistence messages. Its private FIFO serializes local writes.
 //!
 //! # Loss contract on hard power loss
 //!
@@ -12,6 +12,9 @@
 //!   A create additionally syncs the containing directory, and session-dir creation syncs every directory the new chain is created into.
 //!   So a first-time create (a session's first `summary.json`, and the session directory holding it) is durable once the write returns.
 //!   Windows has no directory fsync; there NTFS metadata journaling can roll a very recent create back to absent, never to garbage.
+
+#[path = "store_actor.rs"]
+pub(crate) mod store_actor;
 
 use chrono::{DateTime, Utc};
 use std::borrow::Cow;
@@ -240,6 +243,20 @@ pub struct SessionStateCopy {
 #[derive(Debug)]
 #[allow(clippy::large_enum_variant)]
 pub enum PersistenceMsg {
+    #[doc(hidden)]
+    AttachChat(Box<store_actor::AttachChat>),
+    #[doc(hidden)]
+    DispatchChat(Box<store_actor::DispatchChat>),
+    #[doc(hidden)]
+    Resume {
+        respond_to: tokio::sync::oneshot::Sender<
+            io::Result<crate::session::storage::PersistedDataLight>,
+        >,
+    },
+    #[doc(hidden)]
+    Retire(store_actor::Retire),
+    #[cfg(test)]
+    WorkerForTest(tokio::sync::oneshot::Sender<tokio::task::AbortHandle>),
     Update(SessionUpdate),
     AppendUpdateDurablyAndAck {
         update: SessionUpdate,
@@ -1884,10 +1901,6 @@ impl PersistenceHandle {
         *self.loaded_pin.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = pin;
     }
 
-    pub(crate) fn take_loaded_history_pin(&self) -> Option<xai_chat_state::persistence::native::LoadedHistoryPin> {
-        self.loaded_pin.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take()
-    }
-
     #[cfg(test)]
     pub(crate) fn is_disk_full(&self) -> bool {
         *self.disk_full_rx.borrow()
@@ -2050,291 +2063,50 @@ struct SessionPersistence {
 }
 
 impl SessionPersistence {
-    fn try_merge_text(prev: &mut acp::ContentBlock, new: &acp::ContentBlock) -> bool {
-        match (prev, new) {
-            (acp::ContentBlock::Text(prev_text), acp::ContentBlock::Text(new_text))
-                if prev_text.annotations.is_none()
-                    && prev_text.meta.is_none()
-                    && new_text.annotations.is_none()
-                    && new_text.meta.is_none() =>
-            {
-                prev_text.text.push_str(&new_text.text);
-                true
-            }
-            _ => false,
+    fn local(
+        info: Info,
+        storage: Arc<dyn StorageAdapter>,
+        rx: mpsc::UnboundedReceiver<PersistenceMsg>,
+        disk_full_tx: watch::Sender<bool>,
+        summary: crate::session::summary::SummaryGenerator,
+    ) -> Self {
+        Self {
+            info,
+            storage,
+            rx,
+            summary,
+            disk_full_tx,
+            pending_notification: None,
+            remote_sync: None,
+            legacy_sync_generation: None,
+            unpersisted_native_form_latch: None,
+            persisted_search_route: None,
+            resumed_search_route_check: ResumedSearchRouteCheck::default(),
+            created_fresh: false,
+            relay_sync: None,
+            registry_title_sync: None,
+            gateway: None,
+            search_index: crate::session::storage::search::SharedSearchIndex::never_indexed(),
+            disk_full_notified: false,
+            dirty_files: Default::default(),
+            pending_write_error: None,
+            last_usage_live: None,
+            last_usage_turn: None,
+            last_incoming_turn: None,
         }
     }
 
-    fn is_empty_chunk(update: &acp::SessionUpdate) -> bool {
-        match update {
-            acp::SessionUpdate::AgentMessageChunk(chunk)
-            | acp::SessionUpdate::AgentThoughtChunk(chunk) => {
-                let empty_text =
-                    matches!(&chunk.content, acp::ContentBlock::Text(t) if t.text.is_empty());
-                let no_meta = chunk.meta.is_none();
-                empty_text && no_meta
-            }
-            _ => false,
-        }
+    fn spawn(mut self, registration: LegacySyncRegistration, lease: store_actor::WriterLease) {
+        self.legacy_sync_generation = Some(registration.generation());
+        tokio::spawn(async move {
+            let _registration = registration;
+            store_actor::SessionStoreActor::run(self, Some(lease)).await;
+        });
     }
 
-    /// Attempt to merge consecutive ACP text notifications to reduce storage writes.
-    /// Returns Some(notification) if the pending notification should be written now.
-    fn maybe_merge_notification(
-        &mut self,
-        incoming: &acp::SessionNotification,
-    ) -> Option<acp::SessionNotification> {
-        // Always skip empty chunks: don't store them at all
-        if Self::is_empty_chunk(&incoming.update) {
-            return None;
-        }
-
-        let Some(pending) = self.pending_notification.take() else {
-            self.pending_notification = Some(incoming.clone());
-            return None;
-        };
-
-        let pending_update = pending.update.clone();
-        match (&incoming.update, pending_update) {
-            (
-                acp::SessionUpdate::AgentMessageChunk(new_chunk),
-                acp::SessionUpdate::AgentMessageChunk(mut pending_chunk),
-            )
-            | (
-                acp::SessionUpdate::AgentThoughtChunk(new_chunk),
-                acp::SessionUpdate::AgentThoughtChunk(mut pending_chunk),
-            ) => {
-                let did_merge = pending_chunk.meta.is_none()
-                    && new_chunk.meta.is_none()
-                    && Self::try_merge_text(&mut pending_chunk.content, &new_chunk.content);
-
-                if did_merge {
-                    let merged_update = match &incoming.update {
-                        acp::SessionUpdate::AgentMessageChunk(_) => {
-                            acp::SessionUpdate::AgentMessageChunk(pending_chunk)
-                        }
-                        acp::SessionUpdate::AgentThoughtChunk(_) => {
-                            acp::SessionUpdate::AgentThoughtChunk(pending_chunk)
-                        }
-                        _ => unreachable!(),
-                    };
-                    self.pending_notification = Some(
-                        acp::SessionNotification::new(incoming.session_id.clone(), merged_update)
-                            .meta(incoming.meta.clone()),
-                    );
-                    None
-                } else {
-                    self.pending_notification = Some(incoming.clone());
-                    Some(pending)
-                }
-            }
-            _ => {
-                self.pending_notification = Some(incoming.clone());
-                Some(pending)
-            }
-        }
-    }
-
-    async fn write_update(
-        &mut self,
-        update: &SessionUpdate,
-    ) -> Result<(), crate::session::storage::AppendUpdateError> {
-        let result = self
-            .storage
-            .append_update_commit_aware(&self.info, update)
-            .await;
-        self.observe_append_update(&result);
-        match &result {
-            Ok(()) | Err(crate::session::storage::AppendUpdateError::Committed(_)) => {
-                self.dirty_files.updates = true;
-            }
-            Err(crate::session::storage::AppendUpdateError::NotCommitted(error)) => {
-                self.note_write_failure(error);
-            }
-        }
-        result
-    }
-
-    fn note_write_failure(&mut self, error: &io::Error) {
-        if self.pending_write_error.is_none() {
-            self.pending_write_error = Some(io::Error::new(error.kind(), error.to_string()));
-        }
-    }
-
-    fn take_pending_write_error(&mut self) -> io::Result<()> {
-        match self.pending_write_error.take() {
-            Some(error) => Err(error),
-            None => Ok(()),
-        }
-    }
-
-    fn observe_io<T>(&mut self, result: &io::Result<T>) {
-        match result {
-            Ok(_) => self.clear_disk_full(),
-            Err(error) if is_disk_full_io_error(error) => self.mark_disk_full(),
-            Err(_) => {}
-        }
-    }
-
-    fn observe_append_update(
-        &mut self,
-        result: &Result<(), crate::session::storage::AppendUpdateError>,
-    ) {
-        match result {
-            Ok(()) => self.clear_disk_full(),
-            Err(
-                crate::session::storage::AppendUpdateError::NotCommitted(error)
-                | crate::session::storage::AppendUpdateError::Committed(error),
-            ) if is_disk_full_io_error(error) => self.mark_disk_full(),
-            Err(_) => {}
-        }
-    }
-
-    fn observe_append_chat(
-        &mut self,
-        result: &Result<(), crate::session::storage::AppendChatError>,
-    ) {
-        match result {
-            Ok(()) => self.clear_disk_full(),
-            Err(
-                crate::session::storage::AppendChatError::NotCommitted(error)
-                | crate::session::storage::AppendChatError::Committed(error),
-            ) if is_disk_full_io_error(error) => self.mark_disk_full(),
-            Err(_) => {}
-        }
-    }
-
-    fn mark_disk_full(&mut self) {
-        if !*self.disk_full_tx.borrow() {
-            let _ = self.disk_full_tx.send(true);
-        }
-        if self.disk_full_notified {
-            return;
-        }
-        self.disk_full_notified = true;
-        self.emit_disk_full_notification();
-    }
-
-    fn clear_disk_full(&mut self) {
-        if *self.disk_full_tx.borrow() {
-            let _ = self.disk_full_tx.send(false);
-        }
-        self.disk_full_notified = false;
-    }
-
-    fn emit_disk_full_notification(&self) {
-        let Some(gateway) = &self.gateway else {
-            return;
-        };
-        let notification = XaiSessionNotification {
-            session_id: self.info.id.clone(),
-            update: XaiSessionUpdate::RetryState(RetryState::Failed {
-                error_type: DISK_FULL_ERROR_TYPE.to_string(),
-                message: DISK_FULL_USER_MESSAGE.to_string(),
-            }),
-            meta: None,
-        };
-        if let Ok(params) = serde_json::value::to_raw_value(&notification) {
-            gateway.forward_fire_and_forget(acp::ExtNotification::new(
-                "x.ai/session_notification",
-                params.into(),
-            ));
-        }
-    }
-
-    async fn probe_writable(&self) -> io::Result<()> {
-        let dir = self
-            .storage
-            .updates_file_path(&self.info)
-            .and_then(|path| path.parent().map(Path::to_path_buf))
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::NotFound,
-                    "session directory is unknown; cannot probe disk space",
-                )
-            })?;
-        tokio::task::spawn_blocking(move || {
-            std::fs::create_dir_all(&dir)?;
-            let probe = dir.join(".disk_ok");
-            std::fs::write(&probe, b"ok")?;
-            let _ = std::fs::remove_file(&probe);
-            io::Result::Ok(())
-        })
-        .await
-        .map_err(io::Error::other)?
-    }
-
-    fn queue_acp_sync(&self, notification: acp::SessionNotification) {
-        if let Some(sync) = &self.remote_sync {
-            sync.queue(notification.clone());
-        }
-        if let Some(relay) = &self.relay_sync {
-            relay.queue(notification);
-        }
-    }
-
-    /// D1: retry a native form latch disk write that failed earlier (best-effort; stays pending on failure).
-    async fn retry_native_form_latch_write(&mut self) {
-        let Some(latch) = self.unpersisted_native_form_latch else {
-            return;
-        };
-        match self.storage.update_native_form_latch(&self.info, latch).await {
-            Ok(()) => self.unpersisted_native_form_latch = None,
-            Err(e) => tracing::warn!(?e, "native form latch disk write retry failed"),
-        }
-    }
-
-    /// Enable writeback for a session created `Local` before settings resolved.
-    /// Build the sync and (for a fresh session) backfill its local-only history.
-    /// No-op once syncing, so a repeat upgrade is harmless.
-    async fn upgrade_to_writeback(&mut self, auth_manager: Arc<xai_grok_login::AuthManager>) {
-        if self.remote_sync.is_some() {
-            return;
-        }
-        // Flush the merge-pending notification so the backfill re-reads it.
-        let _ = self.flush_pending().await;
-        let mut persisted = match self.storage.load_session(&self.info).await {
-            Ok(persisted) => persisted,
-            Err(error) => {
-                tracing::warn!(%error, "writeback upgrade: failed to load session for backfill");
-                return;
-            }
-        };
-        // D1: the disk summary misses a latch whose write failed; the sync must start from the in-memory one.
-        if let Some(latch) = self.unpersisted_native_form_latch {
-            persisted.summary.native_form_latch = Some(latch);
-            persisted.summary.native_form_latch_raw = None;
-        }
-        let remote_sync = match init_remote_sync(
-            &persisted.summary,
-            StorageMode::Writeback,
-            Some(auth_manager),
-            self.legacy_sync_generation,
-        ) {
-            Ok(Some(remote_sync)) => remote_sync,
-            // ZDR team, or nothing to do: leave the session local-only.
-            Ok(None) => return,
-            Err(error) => {
-                tracing::warn!(%error, "writeback upgrade: remote sync init failed");
-                return;
-            }
-        };
-        // Fresh-only backfill; see `backfill_updates_to_sync`.
-        let backfilled =
-            backfill_updates_to_sync(self.created_fresh, persisted.updates, &remote_sync);
-        if self.created_fresh {
-            tracing::info!(
-                session_id = %self.info.id,
-                backfilled,
-                "writeback enabled after settings arrival; backfilled local-only history",
-            );
-        } else {
-            tracing::info!(
-                session_id = %self.info.id,
-                "writeback enabled for resumed session; forward-only, no backfill",
-            );
-        }
-        self.remote_sync = Some(remote_sync);
+    #[cfg(test)]
+    async fn run(self) {
+        store_actor::SessionStoreActor::run(self, None).await;
     }
 
     fn finish_pending_append(
@@ -2350,867 +2122,6 @@ impl SessionPersistence {
                 PendingAppendOutcome::CommittedErr(notification, error)
             }
         }
-    }
-
-    /// Restore uncommitted failures; sync committed records before returning errors.
-    async fn drain_pending(&mut self) -> Result<(), crate::session::storage::AppendUpdateError> {
-        if let Some(notification) = self.pending_notification.take() {
-            // `write_update` latches.
-            // NotCommitted.
-            // This record is restored below for retry, so a latch from *this* miss is stale A fire-and-forget durable append (TurnCompleted drops its ack) would otherwise make the next.
-            let had_prior_latch = self.pending_write_error.is_some();
-            let result = self
-                .write_update(&SessionUpdate::Acp(Box::new(notification.clone())))
-                .await;
-            match Self::finish_pending_append(notification, result) {
-                PendingAppendOutcome::CommittedOk(notification) => {
-                    self.queue_acp_sync(notification);
-                }
-                PendingAppendOutcome::CommittedErr(notification, error) => {
-                    self.queue_acp_sync(notification);
-                    return Err(crate::session::storage::AppendUpdateError::Committed(error));
-                }
-                PendingAppendOutcome::NotCommittedErr(notification, error) => {
-                    self.pending_notification = Some(notification);
-                    if !had_prior_latch {
-                        self.pending_write_error = None;
-                    }
-                    return Err(crate::session::storage::AppendUpdateError::NotCommitted(
-                        error,
-                    ));
-                }
-            }
-        }
-        Ok(())
-    }
-
-    async fn handle_durable_append(
-        &mut self,
-        update: SessionUpdate,
-    ) -> Result<(), crate::session::storage::AppendUpdateError> {
-        match self.drain_pending().await {
-            Ok(()) => {}
-            // Pending is already in the file / page cache
-            // Aborting here would drop a fire-and-forget TurnCompleted (the ack is dropped after the turn pre-flush) with no retry
-            Err(crate::session::storage::AppendUpdateError::Committed(_)) => {}
-            Err(error) => return Err(error),
-        }
-        let result = self
-            .storage
-            .append_update_durable_commit_aware(&self.info, &update)
-            .await;
-        self.observe_append_update(&result);
-        match &result {
-            // Already fsynced at write time; stay off the dirty set.
-            Ok(()) => {}
-            // `write_all` reached the page cache (file barrier or bookkeeping failed)
-            // A later idle FlushAndAck must retry the fsync; TurnCompleted drops the ack after the turn's pre-flush, so this is the only retry path
-            Err(crate::session::storage::AppendUpdateError::Committed(_)) => {
-                self.dirty_files.updates = true;
-            }
-            // The latch is for buffered chat/update/rewind misses.
-            // This path already reports via AppendUpdateDurablyAndAck
-            // Latching would make the next FlushAndAck fail after it has already synced later prompt bytes (TurnCompleted drops its ack)
-            Err(crate::session::storage::AppendUpdateError::NotCommitted(_)) => {}
-        }
-        match (&update, &result) {
-            (SessionUpdate::Acp(notification), Ok(()))
-            | (
-                SessionUpdate::Acp(notification),
-                Err(crate::session::storage::AppendUpdateError::Committed(_)),
-            ) => self.queue_acp_sync((**notification).clone()),
-            _ => {}
-        }
-        result
-    }
-
-    /// Flush any pending merged ACP notification to disk and remote sync.
-    /// A no-op drain must not clear the disk-full latch.
-    async fn flush_pending(&mut self) -> io::Result<()> {
-        self.retry_native_form_latch_write().await;
-        let result = match self.drain_pending().await {
-            Ok(()) => Ok(()),
-            // JSONL reached the page cache; `write_update` already dirtied updates so the barrier sync retries fsync
-            // Returning Err here would withhold persist_ack after a successful prompt-byte sync (the same contract as chat Committed misses)
-            Err(crate::session::storage::AppendUpdateError::Committed(error)) => {
-                tracing::warn!(%error, "failed to write pending update");
-                Ok(())
-            }
-            Err(error) => Err(error.into_io_error()),
-        };
-        if let Err(error) = &result {
-            tracing::warn!(%error, "failed to write pending update");
-        }
-        if let Some(sync) = &self.remote_sync {
-            sync.flush();
-        }
-        if let Some(relay) = &self.relay_sync {
-            relay.flush();
-        }
-        result
-    }
-
-    /// Flush pending writes and sync the files dirtied since the last successful barrier to stable media; an idle barrier syncs nothing.
-    /// First error wins: a NotCommitted drain outranks a failed sync.
-    /// A Committed drain is already on the dirty set and does not fail the ack.
-    async fn flush_and_sync(&mut self) -> io::Result<()> {
-        let flushed = self.flush_pending().await;
-        let prior_write = self.take_pending_write_error();
-        let synced = self.sync_files_and_clear(self.dirty_files).await;
-        flushed.and(prior_write).and(synced)
-    }
-
-    /// Announce a newly adopted auto title (first generation or refresh) to the client, remote store, and session registry.
-    /// Called only after the title actually landed on disk, so a title rejected for racing a manual `/rename` is never announced.
-    fn announce_adopted_title(&self, title: String) {
-        crate::session::summary::notify_client(&self.gateway, &self.info, &title);
-        if let Some(sync) = &self.remote_sync {
-            sync.set_title(title.clone());
-        }
-        if let Some(reg) = self.registry_title_sync.as_ref()
-            && !reg.suppress_for_zdr
-        {
-            let client = reg.client.clone();
-            let sid = self.info.id.to_string();
-            tokio::spawn(async move {
-                let req = crate::agent::session_registry_client::UpdateRequest {
-                    summary: Some(title),
-                    first_prompt: None,
-                    last_turn_number: None,
-                    repo_head_at_end: None,
-                    restorable_turn_number: None,
-                };
-                if let Err(e) = client.update(&sid, &req).await {
-                    tracing::warn!(
-                        error = %e,
-                        session_id = %sid,
-                        "session registry summary sync failed after title update"
-                    );
-                }
-            });
-        }
-    }
-
-    /// [`Self::flush_and_sync`] over the full barrier file set: `CopyFile` snapshots the whole session directory regardless of dirtiness.
-    /// Does not consume `pending_write_error`: CopyFile is not the durability barrier.
-    /// Stealing the latch would let a later FlushAndAck ack after a buffered write never reached disk.
-    async fn flush_and_sync_all(&mut self) -> io::Result<()> {
-        let flushed = self.flush_pending().await;
-        let synced = self
-            .sync_files_and_clear(crate::session::storage::SessionFileSet::ALL)
-            .await;
-        flushed.and(synced)
-    }
-
-    async fn sync_files_and_clear(
-        &mut self,
-        files: crate::session::storage::SessionFileSet,
-    ) -> io::Result<()> {
-        if files.is_empty() {
-            return Ok(());
-        }
-        let synced = self
-            .storage
-            .sync_session_files_selected(&self.info, files)
-            .await;
-        match &synced {
-            Ok(()) => self.dirty_files = Default::default(),
-            Err(e) => tracing::warn!(?e, "Failed to sync session files to disk"),
-        }
-        synced
-    }
-
-    async fn run(mut self) {
-        // Persistence traffic counts as worktree activity, debounced to avoid per-message DB writes
-        // Long-resident sessions (leader/remote, active for days without a re-open) thus stay out of gc expiry
-        // The constructors fire the t=0 touch, so this starts at now().
-        let mut last_worktree_touch = std::time::Instant::now();
-        while let Some(msg) = self.rx.recv().await {
-            #[cfg(test)]
-            actor_pause::maybe_pause(&self.info.id.to_string(), &msg).await;
-            if last_worktree_touch.elapsed() >= WORKTREE_TOUCH_INTERVAL {
-                last_worktree_touch = std::time::Instant::now();
-                // Detached on purpose: opportunistic refresh, no ordering need.
-                spawn_worktree_touch(&self.info);
-            }
-            match msg {
-                PersistenceMsg::UpgradeToWriteback { auth_manager } => {
-                    self.upgrade_to_writeback(auth_manager).await;
-                }
-                PersistenceMsg::Flush => {
-                    let _ = self.flush_pending().await;
-                }
-                PersistenceMsg::CloseMemoryExport { session_id, respond_to } => {
-                    let superseded = || self.legacy_sync_generation
-                        .is_some_and(|generation| legacy_sync_superseded(&session_id, generation));
-                    let result = if self.info.id.0.as_ref() != session_id || superseded() {
-                        Err(io::Error::other("memory export session mismatch"))
-                    } else {
-                        let dir = session_dir(&self.info);
-                        let sync = self.remote_sync.take();
-                        async {
-                            if let Some(sync) = sync {
-                                sync.close_for_memory().await?;
-                            }
-                            tokio::task::spawn_blocking(move || persist_memory_export_closure(&dir))
-                                .await.map_err(io::Error::other)??;
-                            if superseded() {
-                                return Err(io::Error::other("memory export session changed"));
-                            }
-                            Ok(())
-                        }.await
-                    };
-                    let _ = respond_to.send(result);
-                }
-                PersistenceMsg::FlushAndAck { respond_to } => {
-                    let result = self.flush_and_sync().await;
-                    let _ = respond_to.send(result);
-                }
-                PersistenceMsg::ProbeWritable { respond_to } => {
-                    let result = self.probe_writable().await;
-                    self.observe_io(&result);
-                    let _ = respond_to.send(result);
-                }
-                PersistenceMsg::Update(update) => {
-                    match update {
-                        SessionUpdate::Acp(notification) => {
-                            // ACP notifications use merging to coalesce consecutive text chunks
-                            if let Some(to_write) = self.maybe_merge_notification(&notification) {
-                                match self
-                                    .write_update(&SessionUpdate::Acp(Box::new(to_write.clone())))
-                                    .await
-                                {
-                                    Ok(())
-                                    | Err(crate::session::storage::AppendUpdateError::Committed(
-                                        _,
-                                    )) => {
-                                        self.queue_acp_sync(to_write);
-                                    }
-                                    Err(error) => tracing::warn!(%error, "failed to write update"),
-                                }
-                            }
-                        }
-                        SessionUpdate::Xai(_) => {
-                            // xAI notifications are written directly without merging
-                            if let Err(error) = self.write_update(&update).await {
-                                tracing::warn!(%error, "failed to write update");
-                            }
-                        }
-                    }
-                }
-                PersistenceMsg::AppendUpdateDurablyAndAck { update, respond_to } => {
-                    let result = self.handle_durable_append(update).await;
-                    // A dropped receiver is a fire-and-forget durable append (e.g. the TurnCompleted terminal).
-                    // Its errors would otherwise vanish with the unread ack
-                    if let Err(Err(error)) = respond_to.send(result) {
-                        tracing::warn!(%error, "failed to write durable update");
-                    }
-                }
-                PersistenceMsg::Chat(chat_msg) => {
-                    let result = self
-                        .storage
-                        .append_chat_message_commit_aware(&self.info, &chat_msg)
-                        .await;
-                    self.observe_append_chat(&result);
-                    match &result {
-                        Ok(()) => self.dirty_files.chat = true,
-                        Err(crate::session::storage::AppendChatError::Committed(error)) => {
-                            tracing::warn!(
-                                %error,
-                                "failed to write chat bookkeeping after append"
-                            );
-                            self.dirty_files.chat = true;
-                        }
-                        Err(crate::session::storage::AppendChatError::NotCommitted(error)) => {
-                            tracing::warn!(%error, "failed to write chat message");
-                            self.note_write_failure(error);
-                        }
-                    }
-                }
-                PersistenceMsg::AppendCwdSwitchAndAck { item, respond_to } => {
-                    let result = self
-                        .storage
-                        .append_cwd_switch_commit_aware(&self.info, &item)
-                        .await
-                        .map_err(|error| match error {
-                            crate::session::storage::AppendCwdSwitchError::NotCommitted(error) => {
-                                xai_chat_state::StrictAppendError::NotCommitted(error)
-                            }
-                            crate::session::storage::AppendCwdSwitchError::Committed {
-                                acknowledgement,
-                                source,
-                            } => xai_chat_state::StrictAppendError::Committed {
-                                acknowledgement,
-                                source,
-                            },
-                        });
-                    let _ = respond_to.send(result);
-                }
-                PersistenceMsg::GuardedLegacyReplace(messages) => {
-                    let result = self
-                        .storage
-                        .guarded_legacy_replace(&self.info, &messages)
-                        .await;
-                    self.observe_io(&result);
-                    if let Err(error) = result {
-                        tracing::warn!(?error, "guarded legacy snapshot failed");
-                    }
-                }
-                PersistenceMsg::ReplaceChatHistory(messages) => {
-                    tracing::info!(
-                        num_messages = messages.len(),
-                        "Replacing chat history (compaction)"
-                    );
-                    let result = self
-                        .storage
-                        .replace_chat_history(&self.info, &messages)
-                        .await;
-                    self.observe_io(&result);
-                    if let Err(e) = result {
-                        tracing::warn!(?e, "failed to replace chat history");
-                    }
-                }
-                PersistenceMsg::ReadNativeHistory { respond_to } => {
-                    let result = self.storage.read_native_history(&self.info).await;
-                    let _ = respond_to.send(result);
-                }
-                PersistenceMsg::ReadNativeReconcile { respond_to } => {
-                    let result = match self.flush_and_sync().await {
-                        Ok(()) => self.storage.read_native_reconcile(&self.info).await,
-                        Err(_) => Err(xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Persistence),
-                    };
-                    let _ = respond_to.send(result);
-                }
-                PersistenceMsg::PersistNativeRewriteAndAck { rewrite, respond_to } => {
-                    let pending = rewrite.write.as_ref().map(|write| write.pending.clone());
-                    let result = match self.flush_and_sync().await {
-                        Ok(()) => self.storage.persist_native_rewrite_and_ack(&self.info, rewrite).await,
-                        Err(_) => Err(xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Persistence),
-                    };
-                    let acknowledged = result.is_ok();
-                    let _ = respond_to.send(result);
-                    if acknowledged && let Some(pending) = pending {
-                        if let Err(reason) = self
-                            .storage
-                            .retire_native_projection_recovery(&self.info, pending)
-                            .await
-                        {
-                            tracing::warn!(?reason, "native rewrite retirement remains charged");
-                        }
-                    }
-                }
-                PersistenceMsg::PersistNativeProjectionAndAck { write, respond_to } => {
-                    let pending = write.pending.clone();
-                    let result = match self.flush_and_sync().await {
-                        Ok(()) => self.storage.persist_native_projection_and_ack(&self.info, write).await,
-                        Err(_) => Err(xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Persistence),
-                    };
-                    let acknowledged = result.is_ok();
-                    let _ = respond_to.send(result);
-                    if acknowledged {
-                        if let Err(reason) = self
-                            .storage
-                            .retire_native_projection_recovery(&self.info, pending)
-                            .await
-                        {
-                            tracing::warn!(?reason, "native projection retirement remains charged");
-                        }
-                    }
-                }
-                PersistenceMsg::PersistNativeCheckpointAndAck {
-                    write,
-                    pending,
-                    respond_to,
-                } => {
-                    let retire = pending.clone();
-                    let result = match self.flush_and_sync().await {
-                        Ok(()) => self.storage.persist_native_checkpoint_and_ack(&self.info, write, Some(pending)).await,
-                        Err(_) => Err(xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Persistence),
-                    };
-                    let acknowledged = result.is_ok();
-                    let _ = respond_to.send(result);
-                    if acknowledged {
-                        if let Err(reason) = self
-                            .storage
-                            .retire_native_projection_recovery(&self.info, retire)
-                            .await
-                        {
-                            tracing::warn!(?reason, "native checkpoint retirement remains charged");
-                        }
-                    }
-                }
-                PersistenceMsg::PersistNativeGenerationAndAck { write, respond_to } => {
-                    let result = match self.flush_and_sync().await {
-                        Ok(()) => self.storage.persist_native_generation_and_ack(&self.info, write).await,
-                        Err(_) => Err(xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Persistence),
-                    };
-                    let _ = respond_to.send(result);
-                }
-                PersistenceMsg::ReplaceChatHistoryForStripAndAck {
-                    messages,
-                    respond_to,
-                } => {
-                    let result = crate::session::storage::strip_rewrite_gated(
-                        self.storage.as_ref(),
-                        &self.info,
-                        &messages,
-                    )
-                    .await;
-                    self.observe_io(&result);
-                    if let Err(e) = &result {
-                        tracing::warn!(?e, "image-strip history rewrite failed");
-                    }
-                    let _ = respond_to.send(result);
-                }
-                PersistenceMsg::StampSessionIdentity {
-                    identity,
-                    respond_to,
-                } => {
-                    #[cfg(test)]
-                    {
-                        STAMPS_SERVED.set(STAMPS_SERVED.get() + 1);
-                        if FAIL_NEXT_STAMP.replace(false) {
-                            let _ =
-                                respond_to.send(Err(io::Error::other("injected stamp failure")));
-                            continue;
-                        }
-                    }
-                    let result = self
-                        .storage
-                        .stamp_session_identity(&self.info, identity)
-                        .await;
-                    self.observe_io(&result);
-                    if let Ok(identity) = &result
-                        && let Some(sync) = &self.remote_sync
-                    {
-                        sync.set_agent_id(identity.agent_id.clone());
-                    }
-                    let _ = respond_to.send(result);
-                }
-                PersistenceMsg::SetRemoteAgentId(agent_id) => {
-                    if let Some(sync) = &self.remote_sync {
-                        sync.set_agent_id(agent_id);
-                    }
-                }
-                PersistenceMsg::CurrentModel {
-                    model_id,
-                    agent,
-                    reasoning_effort,
-                    context_window,
-                } => {
-                    if let Err(e) = self
-                        .storage
-                        .update_current_model_and_agent(
-                            &self.info,
-                            &model_id,
-                            Some(&agent),
-                            reasoning_effort,
-                            context_window,
-                        )
-                        .await
-                    {
-                        tracing::warn!(?e, "failed to update current model");
-                    }
-                    if let Some(sync) = &self.remote_sync {
-                        sync.set_model_id(model_id.0.to_string());
-                    }
-                }
-                PersistenceMsg::PlanState(state) => {
-                    // Atomic-rename: durable at write time, never on the dirty set A failed plan write must not latch into `pending_write_error`.
-                    // Latching here would make the next.
-                    // FlushAndAck fail after it has already synced those bytes.
-                    let result = self.storage.write_plan_state(&self.info, &state).await;
-                    self.observe_io(&result);
-                    if let Err(e) = result {
-                        tracing::warn!(?e, "failed to write plan state");
-                    }
-                }
-                PersistenceMsg::PlanModeState(state) => {
-                    if let Err(e) = self.storage.write_plan_mode_state(&self.info, &state).await {
-                        tracing::warn!(?e, "failed to write plan mode state");
-                    }
-                }
-                PersistenceMsg::NativeFormLatch(latch) => {
-                    match self.storage.update_native_form_latch(&self.info, latch).await {
-                        Ok(()) => self.unpersisted_native_form_latch = None,
-                        Err(e) => {
-                            tracing::warn!(?e, "failed to write native form latch; retrying on the next flush");
-                            self.unpersisted_native_form_latch = Some(latch);
-                        }
-                    }
-                    if let Some(sync) = &self.remote_sync {
-                        sync.set_native_form_latch(latch);
-                    }
-                }
-                PersistenceMsg::SearchRoute(route) => {
-                    self.resumed_search_route_check.observe(route);
-                    if self.persisted_search_route != Some(route) {
-                        match self.storage.update_search_route(&self.info, route).await {
-                            Ok(()) => self.persisted_search_route = Some(route),
-                            Err(e) => tracing::warn!(?e, "failed to write search route"),
-                        }
-                    }
-                }
-                PersistenceMsg::GoalModeState(state) => {
-                    if let Err(e) = self.storage.write_goal_mode_state(&self.info, &state).await {
-                        tracing::warn!(?e, "failed to write goal mode state");
-                    }
-                }
-                PersistenceMsg::DeleteGoalModeState { respond_to } => {
-                    let result = self.storage.delete_goal_mode_state(&self.info).await;
-                    if let Err(e) = &result {
-                        tracing::warn!(?e, "failed to delete goal mode state");
-                    }
-                    let _ = respond_to.send(result);
-                }
-                PersistenceMsg::WorkflowRunState(manifest) => {
-                    if let Err(error) = self
-                        .storage
-                        .write_workflow_run_state(&self.info, &manifest)
-                        .await
-                    {
-                        tracing::warn!(run_id = %manifest.state.run_id, ?error, "failed to write workflow run state");
-                    }
-                }
-                PersistenceMsg::WorkflowRunStateAndAck {
-                    manifest,
-                    respond_to,
-                } => {
-                    let result = self
-                        .storage
-                        .write_workflow_run_state(&self.info, &manifest)
-                        .await;
-                    if let Err(error) = &result {
-                        tracing::warn!(run_id = %manifest.state.run_id, ?error, "failed to write acknowledged workflow run state");
-                    }
-                    let _ = respond_to.send(result);
-                }
-                PersistenceMsg::DeleteWorkflowRunState(run_id) => {
-                    if let Err(e) = self
-                        .storage
-                        .delete_workflow_run_state(&self.info, &run_id)
-                        .await
-                    {
-                        tracing::warn!(%run_id, ?e, "failed to delete workflow run state");
-                    }
-                }
-                PersistenceMsg::ContentChunk(content_chunks) => {
-                    let content_part = content_chunks
-                        .content_chunks
-                        .into_iter()
-                        .filter_map(|content_chunk| match content_chunk {
-                            acp::ContentBlock::Text(text) => Some(text.text),
-                            _ => None,
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    self.summary.update(content_part);
-
-                    // Notify session search index so this turn becomes searchable
-                    crate::session::storage::search::notify_session_updated(
-                        self.search_index.decision().writer(),
-                        &self.info.id.to_string(),
-                        &self.info.cwd,
-                    );
-                }
-                PersistenceMsg::GeneratedTitle(title) => {
-                    // Auto-generated titles must never overwrite a title the user set via `/rename`
-                    // `set_generated_title_if_absent` writes only when the session still has no title (checked atomically under the summary lock)
-                    // A manual rename that raced this generation thus wins, and its title is not clobbered locally or on remotes
-                    match self
-                        .storage
-                        .set_generated_title_if_absent(&self.info, title.clone())
-                        .await
-                    {
-                        Ok(true) => self.announce_adopted_title(title),
-                        Ok(false) => {
-                            tracing::debug!(
-                                "skipped auto-generated title; session already has a title"
-                            );
-                        }
-                        Err(e) => {
-                            tracing::warn!(?e, "failed to persist generated session title");
-                        }
-                    }
-                }
-                PersistenceMsg::RegenerateTitle(title) => {
-                    // Overwrites an existing auto title but never a manual `/rename` (enforced atomically under the summary lock)
-                    match self
-                        .storage
-                        .regenerate_generated_title(&self.info, title.clone())
-                        .await
-                    {
-                        Ok(true) => self.announce_adopted_title(title),
-                        Ok(false) => {
-                            tracing::debug!("skipped title refresh; session has a manual title");
-                        }
-                        Err(e) => {
-                            tracing::warn!(?e, "failed to persist refreshed session title");
-                        }
-                    }
-                }
-                PersistenceMsg::LastRecap(recap) => {
-                    if let Err(e) = self.storage.set_last_recap(&self.info, recap).await {
-                        tracing::warn!(?e, "failed to persist session recap");
-                    }
-                }
-                PersistenceMsg::ManualTitleRenamed(title) => {
-                    if let Some(sync) = &self.remote_sync {
-                        sync.set_manual_title(title);
-                    }
-                }
-                PersistenceMsg::ResetTitleToAuto => {
-                    self.summary.reset();
-                    if let Some(sync) = &self.remote_sync {
-                        sync.clear_title();
-                    }
-                }
-                PersistenceMsg::ShareToBackend {
-                    messages,
-                    respond_to,
-                } => {
-                    let reply = self.remote_sync.as_ref().map(|sync| {
-                        let (tx, rx) = tokio::sync::oneshot::channel();
-                        sync.share(messages, tx);
-                        rx
-                    });
-                    let _ = respond_to.send(reply);
-                }
-                PersistenceMsg::LastTurnSummary(summary) => {
-                    if let Err(e) = self
-                        .storage
-                        .set_last_turn_summary(&self.info, summary)
-                        .await
-                    {
-                        tracing::warn!(?e, "failed to persist last turn summary");
-                    }
-                }
-                PersistenceMsg::RewindPoint(point) => {
-                    let result = self.storage.append_rewind_point(&self.info, &point).await;
-                    self.observe_io(&result);
-                    match result {
-                        Ok(()) => self.dirty_files.rewind_points = true,
-                        Err(e) => {
-                            tracing::warn!(?e, "failed to write rewind point");
-                            self.note_write_failure(&e);
-                        }
-                    }
-                }
-                PersistenceMsg::TruncateRewindPoints { from_index } => {
-                    if let Err(e) = self
-                        .storage
-                        .truncate_rewind_points_from(&self.info, from_index)
-                        .await
-                    {
-                        tracing::warn!(?e, from_index, "failed to truncate rewind points");
-                    }
-                }
-                PersistenceMsg::MergeRewindPointsFrom { target_index } => {
-                    if let Err(e) = self
-                        .storage
-                        .merge_rewind_points_from(&self.info, target_index)
-                        .await
-                    {
-                        tracing::warn!(?e, target_index, "failed to merge rewind points");
-                    }
-                }
-                PersistenceMsg::CollectionId(collection_id) => {
-                    if let Err(e) = self
-                        .storage
-                        .update_collection_id(&self.info, &collection_id)
-                        .await
-                    {
-                        tracing::warn!(?e, "failed to write collection id");
-                    }
-                }
-                PersistenceMsg::NextTraceTurn {
-                    next_trace_turn,
-                    request_id,
-                } => {
-                    if let Err(e) = self
-                        .storage
-                        .update_next_trace_turn(&self.info, next_trace_turn, request_id.as_deref())
-                        .await
-                    {
-                        tracing::warn!(?e, "failed to write next trace turn");
-                    }
-                }
-                PersistenceMsg::WakeStart {
-                    start,
-                    abort,
-                    respond_to,
-                } => {
-                    let result = self
-                        .storage
-                        .update_wake_start(&self.info, start, abort)
-                        .await;
-                    let result = if result.is_ok() {
-                        self.flush_and_sync().await
-                    } else {
-                        result
-                    };
-                    let _ = respond_to.send(result);
-                }
-                PersistenceMsg::WakeAbort { prior, respond_to } => {
-                    let result = self.storage.restore_wake_summary(&self.info, prior).await;
-                    let result = if result.is_ok() {
-                        self.flush_and_sync().await
-                    } else {
-                        result
-                    };
-                    let _ = respond_to.send(result);
-                }
-                #[cfg(test)]
-                PersistenceMsg::HoldForTest {
-                    entered,
-                    mut release,
-                } => {
-                    let _ = entered.send(());
-                    let _ = (&mut release).await;
-                }
-                PersistenceMsg::Signals(signals) => {
-                    if let Err(e) = self.storage.write_signals(&self.info, &signals).await {
-                        tracing::warn!(?e, "failed to write session signals");
-                    }
-                }
-                PersistenceMsg::UsageTurn {
-                    turn_number,
-                    live,
-                    respond_to,
-                } => {
-                    let result = self.persist_usage_turn(turn_number, &live).await;
-                    if let Err(e) = &result {
-                        tracing::warn!(?e, turn_number, "failed to write session usage");
-                    }
-                    let _ = respond_to.send(result);
-                }
-                PersistenceMsg::AnnouncementState(state) => {
-                    if let Err(e) = self
-                        .storage
-                        .write_announcement_state(&self.info, &state)
-                        .await
-                    {
-                        tracing::warn!(?e, "failed to write announcement state");
-                    }
-                }
-                PersistenceMsg::Feedback(entry) => {
-                    if let Err(e) = self.storage.append_feedback(&self.info, &entry).await {
-                        tracing::warn!(?e, "failed to write feedback entry");
-                    }
-                }
-                PersistenceMsg::Btw(entry) => {
-                    if let Err(e) = self.storage.append_btw(&self.info, &entry).await {
-                        tracing::warn!(?e, "failed to write btw entry");
-                    }
-                }
-                PersistenceMsg::GitHead { commit, branch } => {
-                    if let Err(e) = self
-                        .storage
-                        .update_git_head(&self.info, commit, branch)
-                        .await
-                    {
-                        tracing::warn!(?e, "failed to persist git HEAD");
-                    }
-                }
-                PersistenceMsg::CompactionCheckpoint(checkpoint) => {
-                    if let Err(e) = self
-                        .storage
-                        .write_compaction_checkpoint(&self.info, &checkpoint)
-                        .await
-                    {
-                        tracing::warn!(?e, "failed to write compaction checkpoint file");
-                    }
-                }
-                PersistenceMsg::CompactionRequest(request) => {
-                    if let Err(e) = self
-                        .storage
-                        .write_compaction_request(&self.info, &request)
-                        .await
-                    {
-                        tracing::warn!(?e, "failed to write compaction request artifact");
-                    }
-                }
-                PersistenceMsg::RecapRequest(request) => {
-                    if let Err(e) = self.storage.write_recap_request(&self.info, &request).await {
-                        tracing::warn!(?e, "failed to write recap request artifact");
-                    }
-                }
-                PersistenceMsg::CompactionSegment(segment) => {
-                    if let Err(e) = self
-                        .storage
-                        .write_compaction_segment(&self.info, &segment)
-                        .await
-                    {
-                        tracing::warn!(?e, "failed to write compaction segment");
-                    }
-                }
-                PersistenceMsg::CopyFile { one_shot } => {
-                    // Snapshot is best-effort. Leave the write-failure latch for FlushAndAck so persist_ack cannot fire after a miss.
-                    let _ = self.flush_and_sync_all().await;
-
-                    let result = self.copy_session_dir_to_memory().await;
-                    let _ = one_shot.send(result);
-                }
-            }
-        }
-
-        let _ = self.flush_pending().await;
-        // R-lrs-d1: a latch whose disk write still fails at exit is lost on restart (documented residual).
-        if let Some(latch) = self.unpersisted_native_form_latch {
-            tracing::warn!(
-                session_id = %self.info.id,
-                ?latch,
-                "native form latch never reached disk before the persistence actor exited; it is lost on restart"
-            );
-        }
-    }
-
-    async fn copy_session_dir_to_memory(&self) -> anyhow::Result<SessionStateCopy> {
-        let session_dir = session_dir(&self.info);
-        tokio::task::spawn_blocking(move || {
-            let mut files = Vec::new();
-
-            if !session_dir.exists() {
-                return Ok(SessionStateCopy { files });
-            }
-
-            collect_session_files_recursive(&session_dir, &session_dir, &mut files);
-            collect_mcp_stderr_logs(&mut files);
-
-            Ok(SessionStateCopy { files })
-        })
-        .await?
-    }
-}
-
-impl SessionPersistence {
-    async fn persist_usage_turn(
-        &mut self,
-        turn_number: u32,
-        live: &crate::session::usage_file::UsageSummary,
-    ) -> io::Result<()> {
-        let mut file = self
-            .storage
-            .read_usage(&self.info)
-            .await?
-            .unwrap_or_else(|| {
-                crate::session::usage_file::SessionUsageFile::new(self.info.id.to_string())
-            });
-        // Fork copies parent usage.json verbatim; always restamp so the child is not attributed to the parent after new turns
-        file.session_id = self.info.id.to_string();
-        file.restore_apply_cursor(self.last_incoming_turn, self.last_usage_turn);
-        file.apply_turn(
-            turn_number,
-            Utc::now().to_rfc3339(),
-            live,
-            self.last_usage_live.as_ref(),
-        );
-        let (incoming, written) = file.apply_cursor();
-        self.storage.write_usage(&self.info, &file).await?;
-        self.last_usage_live = Some(live.clone());
-        self.last_incoming_turn = incoming;
-        self.last_usage_turn = written;
-        Ok(())
     }
 }
 
@@ -3522,6 +2433,8 @@ pub(crate) async fn new(
     let root_dir = effective_grok_home();
     #[cfg(not(test))]
     let root_dir = grok_home();
+    let mut opening = store_actor::Opening::reserve(&session_dir(info)).await?;
+    opening.retire().await;
     let storage = JsonlStorageAdapter::with_root(root_dir);
     storage.reopen_native_durable(info).await;
 
@@ -3550,46 +2463,33 @@ pub(crate) async fn new(
     }
 
     let (handle, rx, summary_tx, disk_full_tx) = actor_channel();
-    let legacy_sync_registration = register_legacy_sync(&info, &handle.tx);
+    let legacy_sync_registration = register_legacy_sync(info, &handle.tx);
     let legacy_sync_generation = legacy_sync_registration.generation();
 
-    let info_clone = info.clone();
-    let storage: Arc<dyn StorageAdapter> = Arc::new(storage);
-    let remote_sync = init_remote_sync(&summary, storage_mode, auth_manager, Some(legacy_sync_generation))?;
-    tokio::task::spawn(async move {
-        let _legacy_sync_registration = legacy_sync_registration;
-        let persistence = SessionPersistence {
-            unpersisted_native_form_latch: None,
-            persisted_search_route: None,
-            resumed_search_route_check: ResumedSearchRouteCheck::default(),
-            legacy_sync_generation: Some(legacy_sync_generation),
-            info: info_clone,
-            storage: storage.clone(),
-            pending_notification: None,
-            rx,
-            remote_sync: remote_sync.clone(),
-            created_fresh: true,
-            relay_sync,
-            summary: crate::session::summary::SummaryGenerator::new(
-                crate::session::summary::SummaryConfig {
-                    sampling_client,
-                    model: session_summary_model,
-                    persistence_tx: summary_tx,
-                },
-            ),
-            registry_title_sync,
-            gateway,
-            search_index,
-            disk_full_tx,
-            disk_full_notified: false,
-            dirty_files: Default::default(),
-            pending_write_error: None,
-            last_usage_live: None,
-            last_usage_turn: None,
-            last_incoming_turn: None,
-        };
-        persistence.run().await;
-    });
+    let remote_sync = init_remote_sync(
+        &summary,
+        storage_mode,
+        auth_manager,
+        Some(legacy_sync_generation),
+    )?;
+    let mut input = SessionPersistence::local(
+        info.clone(),
+        Arc::new(storage),
+        rx,
+        disk_full_tx,
+        crate::session::summary::SummaryGenerator::new(crate::session::summary::SummaryConfig {
+            sampling_client,
+            model: session_summary_model,
+            persistence_tx: summary_tx,
+        }),
+    );
+    input.created_fresh = true;
+    input.remote_sync = remote_sync;
+    input.relay_sync = relay_sync;
+    input.registry_title_sync = registry_title_sync;
+    input.gateway = gateway;
+    input.search_index = search_index;
+    input.spawn(legacy_sync_registration, opening.publish(&handle));
 
     Ok((handle, identity))
 }
@@ -3627,6 +2527,8 @@ pub(crate) async fn new_with_explicit_dir(
     session_summary_model: String,
     open: ExplicitSessionOpen,
 ) -> io::Result<PersistenceHandle> {
+    let mut opening = store_actor::Opening::reserve(&target_dir).await?;
+    opening.retire().await;
     let storage = JsonlStorageAdapter::with_explicit_session_dir(target_dir);
     #[cfg(test)]
     let storage = NEXT_NATIVE_PROJECTION_PROBE.with(|slot| match slot.borrow_mut().take() {
@@ -3688,49 +2590,21 @@ pub(crate) async fn new_with_explicit_dir(
     }
 
     let (handle, rx, summary_tx, disk_full_tx) = actor_channel();
-    let legacy_sync_registration = register_legacy_sync_without_remote(&info, &handle.tx);
-    let legacy_sync_generation = legacy_sync_registration.generation();
-
-    let info_clone = info.clone();
-    let storage: Arc<dyn StorageAdapter> = Arc::new(storage);
-    tokio::task::spawn(async move {
-        let _legacy_sync_registration = legacy_sync_registration;
-        let persistence = SessionPersistence {
-            unpersisted_native_form_latch: None,
-            persisted_search_route: None,
-            resumed_search_route_check: ResumedSearchRouteCheck::default(),
-            legacy_sync_generation: Some(legacy_sync_generation),
-            info: info_clone,
-            storage: storage.clone(),
-            pending_notification: None,
-            rx,
-            remote_sync: None,
-            created_fresh: false,
-            relay_sync: None,
-            // Subagent sessions live under explicit dirs and are hidden from the session list:
-            // suppress `session_title` LLM side-calls completely.
-            summary: crate::session::summary::SummaryGenerator::new_disabled(
-                crate::session::summary::SummaryConfig {
-                    sampling_client,
-                    model: session_summary_model,
-                    persistence_tx: summary_tx,
-                },
-            ),
-            registry_title_sync: None,
-            gateway: None,
-            // A bootstrap never sees a subagent session: `list_sessions_sync` drops hidden summaries, and a subagent kind is hidden
-            // Skip it here too
-            search_index: crate::session::storage::search::SharedSearchIndex::never_indexed(),
-            disk_full_tx,
-            disk_full_notified: false,
-            dirty_files: Default::default(),
-            pending_write_error: None,
-            last_usage_live: None,
-            last_usage_turn: None,
-            last_incoming_turn: None,
-        };
-        persistence.run().await;
-    });
+    let legacy_sync_registration = register_legacy_sync_without_remote(info, &handle.tx);
+    let input = SessionPersistence::local(
+        info.clone(),
+        Arc::new(storage),
+        rx,
+        disk_full_tx,
+        crate::session::summary::SummaryGenerator::new_disabled(
+            crate::session::summary::SummaryConfig {
+                sampling_client,
+                model: session_summary_model,
+                persistence_tx: summary_tx,
+            },
+        ),
+    );
+    input.spawn(legacy_sync_registration, opening.publish(&handle));
 
     Ok(handle)
 }
@@ -3755,6 +2629,27 @@ pub struct PersistedInfo {
     pub workflow_runs: Vec<crate::session::workflow::store::RestoredWorkflowRun>,
 }
 
+impl PersistedInfo {
+    fn loaded(
+        persisted: crate::session::storage::PersistedDataLight,
+        storage: &dyn StorageAdapter,
+        info: &Info,
+    ) -> Self {
+        Self {
+            summary: persisted.summary,
+            chat_history: persisted.chat_history,
+            plan_state: persisted.plan_state,
+            plan_mode_state: persisted.plan_mode_state,
+            updates_file_path: storage.updates_file_path(info),
+            rewind_points_file_path: storage.rewind_points_file_path(info),
+            signals: persisted.signals,
+            announcement_state: persisted.announcement_state,
+            goal_mode_state: persisted.goal_mode_state,
+            workflow_runs: persisted.workflow_runs,
+        }
+    }
+}
+
 /// On NotFound, try pulling from backend. Returns pulled info or the original error.
 async fn pull_on_miss(
     info: &Info,
@@ -3775,10 +2670,35 @@ fn deleted_session_error(session_id: &str) -> io::Error {
     io::Error::other(format!("session id {session_id} was deleted and cannot be resumed"))
 }
 
+pub(crate) fn retire_writer(tx: &mpsc::UnboundedSender<PersistenceMsg>) {
+    store_actor::retire_writer(tx);
+}
+
+#[cfg(test)]
 pub(crate) async fn load_light(
     info: &Info,
     backend: Option<&crate::remote::BackendClient>,
     starts_attempt: bool,
+    deps: SessionDeps,
+) -> io::Result<(PersistedInfo, PersistenceHandle)> {
+    load_session_owner(info, backend, starts_attempt, || Ok(None), !starts_attempt, deps).await
+}
+
+pub(crate) async fn load_for_attach(
+    info: &Info,
+    backend: Option<&crate::remote::BackendClient>,
+    resident: impl Fn() -> io::Result<Option<mpsc::UnboundedSender<PersistenceMsg>>>,
+    deps: SessionDeps,
+) -> io::Result<(PersistedInfo, PersistenceHandle)> {
+    load_session_owner(info, backend, false, resident, false, deps).await
+}
+
+async fn load_session_owner(
+    info: &Info,
+    backend: Option<&crate::remote::BackendClient>,
+    starts_attempt: bool,
+    resident: impl Fn() -> io::Result<Option<mpsc::UnboundedSender<PersistenceMsg>>>,
+    join_open: bool,
     deps: SessionDeps,
 ) -> io::Result<(PersistedInfo, PersistenceHandle)> {
     if crate::session::tombstone::is_deleted(info.id.0.as_ref()) {
@@ -3801,16 +2721,45 @@ pub(crate) async fn load_light(
     let root_dir = grok_home();
     let storage = JsonlStorageAdapter::with_root(root_dir.clone());
 
-    let (mut persisted, loaded_info) = match storage.load_session_without_updates(info).await {
-        Ok(p) => (p, info.clone()),
-        Err(e) => match backend {
-            Some(client) => {
-                let pulled = pull_on_miss(info, client, e).await?;
-                let p = storage.load_session_without_updates(&pulled).await?;
-                (p, pulled)
+    let mut loaded_info = info.clone();
+    let mut opening = store_actor::Opening::reserve(&session_dir(info)).await?;
+    let mut source = backend;
+    let mut persisted = loop {
+        // Check the winning attach under the physical-directory reservation.
+        // A sender kept by background work does not imply a resident chat.
+        let warm = resident()?;
+        if let Some(handle) = opening.live()
+            && (join_open || warm.is_some_and(|tx| tx.same_channel(&handle.tx)))
+        {
+            let (respond_to, response) = tokio::sync::oneshot::channel();
+            if handle.tx.send(PersistenceMsg::Resume { respond_to }).is_ok()
+                && let Ok(result) = response.await
+            {
+                match result {
+                    Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {}
+                    result => {
+                        let data = result?;
+                        drop(opening);
+                        touch_worktree_for_session(&loaded_info).await;
+                        return Ok((PersistedInfo::loaded(data, &storage, &loaded_info), handle));
+                    }
+                }
             }
-            None => return Err(e),
-        },
+        }
+        opening.retire().await;
+        match storage.load_session_without_updates(&loaded_info).await {
+            Ok(data) => break data,
+            Err(error) => {
+                let Some(client) = source.take() else {
+                    return Err(error);
+                };
+                loaded_info = pull_on_miss(info, client, error).await?;
+                if session_dir(&loaded_info) != session_dir(info) {
+                    drop(opening);
+                    opening = store_actor::Opening::reserve(&session_dir(&loaded_info)).await?;
+                }
+            }
+        }
     };
     storage.reopen_native_durable(&loaded_info).await;
     // Touch on load too: resuming must reset the worktree's gc expiry clock.
@@ -3826,22 +2775,8 @@ pub(crate) async fn load_light(
         persisted.summary.attempt_id = Some(identity.attempt_id);
     }
 
-    let updates_file_path = storage.updates_file_path(&loaded_info);
-    let rewind_points_file_path = storage.rewind_points_file_path(&loaded_info);
-
     let chat_pin = persisted.chat_pin.take();
-    let mut persisted_info = PersistedInfo {
-        summary: persisted.summary,
-        chat_history: persisted.chat_history,
-        plan_state: persisted.plan_state,
-        plan_mode_state: persisted.plan_mode_state,
-        updates_file_path,
-        rewind_points_file_path,
-        signals: persisted.signals,
-        announcement_state: persisted.announcement_state,
-        goal_mode_state: persisted.goal_mode_state,
-        workflow_runs: persisted.workflow_runs,
-    };
+    let mut persisted_info = PersistedInfo::loaded(persisted, &storage, &loaded_info);
 
     let (handle, rx, summary_tx, disk_full_tx) = actor_channel();
     handle.set_loaded_history_pin(chat_pin);
@@ -3872,46 +2807,24 @@ pub(crate) async fn load_light(
         Some(legacy_sync_generation),
     )?;
 
-    let has_title = !persisted_info.summary.display_title().is_empty();
-    let resumed_search_route = persisted_info.summary.search_route;
-    tokio::task::spawn(async move {
-        let _legacy_sync_registration = legacy_sync_registration;
-        let mut summary_gen = crate::session::summary::SummaryGenerator::new(
-            crate::session::summary::SummaryConfig {
-                sampling_client,
-                model: session_summary_model,
-                persistence_tx: summary_tx,
-            },
-        );
-        if has_title {
-            summary_gen.mark_done();
-        }
-        let persistence = SessionPersistence {
-            unpersisted_native_form_latch: None,
-            persisted_search_route: None,
-            resumed_search_route_check: ResumedSearchRouteCheck::new(resumed_search_route),
-            legacy_sync_generation: Some(legacy_sync_generation),
-            info: loaded_info,
-            storage: storage.clone(),
-            pending_notification: None,
-            rx,
-            remote_sync: remote_sync.clone(),
-            created_fresh: false,
-            relay_sync,
-            summary: summary_gen,
-            registry_title_sync,
-            gateway,
-            search_index,
-            disk_full_tx,
-            disk_full_notified: false,
-            dirty_files: Default::default(),
-            pending_write_error: None,
-            last_usage_live: None,
-            last_usage_turn: None,
-            last_incoming_turn: None,
-        };
-        persistence.run().await;
-    });
+    let mut summary =
+        crate::session::summary::SummaryGenerator::new(crate::session::summary::SummaryConfig {
+            sampling_client,
+            model: session_summary_model,
+            persistence_tx: summary_tx,
+        });
+    if !persisted_info.summary.display_title().is_empty() {
+        summary.mark_done();
+    }
+    let mut input = SessionPersistence::local(loaded_info, storage, rx, disk_full_tx, summary);
+    input.resumed_search_route_check =
+        ResumedSearchRouteCheck::new(persisted_info.summary.search_route);
+    input.remote_sync = remote_sync;
+    input.relay_sync = relay_sync;
+    input.registry_title_sync = registry_title_sync;
+    input.gateway = gateway;
+    input.search_index = search_index;
+    input.spawn(legacy_sync_registration, opening.publish(&handle));
 
     Ok((persisted_info, handle))
 }
