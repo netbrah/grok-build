@@ -261,10 +261,11 @@ fn trim_middle(text: &str, max_bytes: usize) -> Option<String> {
     let tail_len = max_bytes.saturating_sub(head_len);
     let head_end = floor_char_boundary(text, head_len);
     let tail_start = ceil_char_boundary(text, text.len().saturating_sub(tail_len)).max(head_end);
-    let head = text.get(..head_end).unwrap_or_default();
-    let tail = text.get(tail_start..).unwrap_or_default();
-    let omitted = text.len().saturating_sub(head.len() + tail.len());
-    Some(format!("{head}\n[... {omitted} bytes omitted ...]\n{tail}"))
+    let omitted = tail_start - head_end;
+    let marker = format!("\n[... {omitted} bytes omitted ...]\n");
+    Some(xai_grok_secrets::redact_secrets_head_tail(
+        text, head_len, tail_len, &marker,
+    ))
 }
 
 fn floor_char_boundary(text: &str, index: usize) -> usize {
@@ -422,6 +423,46 @@ mod tests {
         // Stripping the blob is not condensation: the model is not told reasoning was omitted.
         assert!(!condensed.stats.is_condensed());
         assert!(condensed.stats.prompt_note().is_none());
+    }
+
+    #[test]
+    fn capture_scrubs_both_seams_of_tool_results_and_arguments() {
+        fn crossing_seams(cap: usize) -> String {
+            let head = cap * 2 / 3;
+            let tail = cap - head;
+            let prefix = " api_key=HeadEdge";
+            let suffix = "TailEdge0123456789abcdef ";
+            format!(
+                "{}{prefix}0123456789abcdef {} Bearer {suffix}{}",
+                "a".repeat(head - prefix.len()),
+                "m".repeat(12 * 1024),
+                "z".repeat(tail - suffix.len()),
+            )
+        }
+
+        let mut items = tool_loop(1, 0);
+        for item in &mut items {
+            match item {
+                ConversationItem::Assistant(a) if !a.tool_calls.is_empty() => {
+                    a.tool_calls[0].arguments = crossing_seams(TOOL_ARGS_TIERS[0]).into();
+                }
+                ConversationItem::ToolResult(result) => {
+                    result.content = crossing_seams(TOOL_RESULT_TIERS[0]).into();
+                }
+                _ => {}
+            }
+        }
+        let budget = TranscriptBudget {
+            max_bytes: 10 * 1024,
+            max_items: 10,
+        };
+        let captured = condense_turn_transcript(items, budget).unwrap();
+        assert_eq!(captured.stats.tool_args_trimmed, 1);
+        assert_eq!(captured.stats.tool_results_trimmed, 1);
+        assert_eq!(captured.json.matches("bytes omitted").count(), 2);
+        assert_eq!(captured.json.matches("[REDACTED_SECRET]").count(), 4);
+        assert!(!captured.json.contains("HeadEdge"));
+        assert!(!captured.json.contains("TailEdge"));
     }
 
     #[test]

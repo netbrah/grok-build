@@ -215,7 +215,7 @@ fn bundled_catalog_parses_rich_rows() {
     let sonnet5 = &entries["claude-sonnet-5.5"].info;
     assert_eq!(sonnet5.api_backend, ApiBackend::Messages);
     assert_eq!(sonnet5.cache_ttl.as_deref(), Some("1h"));
-    assert_eq!(sonnet5.multi_agent_v2, Some(true));
+    assert_eq!(sonnet5.multi_agent_v2, Some(false), "Sonnet 5.5 stays quarantined");
     for (key, entry) in &entries {
         if key.as_str().starts_with("claude-") {
             assert_eq!(

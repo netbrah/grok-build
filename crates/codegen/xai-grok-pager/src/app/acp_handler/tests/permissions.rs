@@ -655,3 +655,115 @@
         assert!(agent.permission_stashed_pane.is_none());
     }
 
+    #[test]
+    fn enabling_yolo_preserves_queued_children_and_stashes_until_last_response() {
+        use crate::app::actions::Action;
+        use crate::app::agent_view::AgentPane;
+        use crate::app::dispatch::dispatch;
+        use tokio::sync::oneshot::error::TryRecvError;
+
+        let mut app = make_app_with_agent("sess-1");
+        let agent = app.agents.get_mut(&AgentId(0)).unwrap();
+        agent.set_active_pane(AgentPane::Scrollback, true);
+        agent.prompt.set_text("draft");
+        let mut enqueue = |child: Option<&str>| {
+            let (mut msg, rx) = make_permission_message("sess-1");
+            if let Some(id) = child {
+                let AcpClientMessage::RequestPermission(args) = &mut msg else { unreachable!() };
+                args.request.meta.get_or_insert_with(Default::default).insert(
+                    xai_grok_workspace::permission::types::SUBAGENT_ATTRIBUTION_META_KEY.to_owned(),
+                    serde_json::json!({
+                        "sessionId": id, "subagentType": "reviewer", "subagentDescription": id,
+                    }),
+                );
+            }
+            handle(msg, &mut app);
+            rx
+        };
+        let mut root = enqueue(None);
+        let mut first = enqueue(Some("first"));
+        let mut other_root = enqueue(None);
+        let mut second = enqueue(Some("second"));
+        let _ = dispatch(Action::SetYoloMode(true), &mut app);
+        for rx in [&mut root, &mut other_root] {
+            assert!(matches!(rx.try_recv().unwrap().unwrap().outcome, acp::RequestPermissionOutcome::Selected(_)));
+        }
+        assert!(matches!(first.try_recv(), Err(TryRecvError::Empty)));
+        assert!(matches!(second.try_recv(), Err(TryRecvError::Empty)));
+        let agent = test_agent(&app, AgentId(0));
+        assert_eq!(agent.permission_queue.len(), 2);
+        assert_eq!(agent.active_pane, AgentPane::Prompt);
+        assert_eq!(agent.permission_stashed_pane, Some(AgentPane::Scrollback));
+        let select = || Action::PermissionSelect(acp::PermissionOptionId::new("allow-once"));
+        let _ = dispatch(select(), &mut app);
+        first.try_recv().unwrap().unwrap();
+        assert!(matches!(second.try_recv(), Err(TryRecvError::Empty)));
+        let _ = dispatch(select(), &mut app);
+        second.try_recv().unwrap().unwrap();
+        let agent = test_agent(&app, AgentId(0));
+        assert_eq!(agent.active_pane, AgentPane::Scrollback);
+        assert_eq!(agent.prompt.text(), "draft");
+    }
+
+    #[test]
+    fn subagent_permission_meta_blocks_parent_yolo_auto_approve_renders_label_and_dismisses_by_correlated_key() {
+        use std::sync::Arc;
+        let mut app = make_app_with_agent("sess-1");
+        app.agents
+            .get_mut(&AgentId(0))
+            .unwrap()
+            .session
+            .set_yolo_mode_for_test(true);
+
+        let correlated_id = "subagent:child-42:permission:call_1#1";
+        let mut meta = serde_json::Map::new();
+        meta.insert(
+            xai_grok_workspace::permission::types::SUBAGENT_ATTRIBUTION_META_KEY.to_owned(),
+            serde_json::json!({
+                "sessionId": "child-42",
+                "subagentType": "code-reviewer",
+                "subagentDescription": "Audit auth flow",
+            }),
+        );
+        let req = acp::RequestPermissionRequest::new(
+            acp::SessionId::new(Arc::from("sess-1")),
+            acp::ToolCallUpdate::new(
+                acp::ToolCallId::new(Arc::from(correlated_id)),
+                acp::ToolCallUpdateFields::new().title(Some("Run bash".into())),
+            ),
+            vec![acp::PermissionOption::new(
+                acp::PermissionOptionId::new(Arc::from("allow-once")),
+                "Allow once".to_owned(),
+                acp::PermissionOptionKind::AllowOnce,
+            )],
+        )
+        .meta(Some(meta));
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        let msg = xai_acp_lib::AcpClientMessage::RequestPermission(xai_acp_lib::AcpArgs {
+            request: req,
+            response_tx: tx,
+        });
+        assert!(handle(msg, &mut app));
+
+        // Parent pane YOLO MUST NOT auto-approve a subagent prompt carrying x.ai/subagent meta.
+        assert!(
+            rx.try_recv().is_err(),
+            "parent YOLO must not auto-approve a ceilinged subagent permission request"
+        );
+        let agent = test_agent(&app, AgentId(0));
+        assert_eq!(agent.permission_queue.len(), 1);
+        assert_eq!(
+            agent.permission_queue[0].subagent_label.as_deref(),
+            Some("Subagent \"Audit auth flow\" (code-reviewer):")
+        );
+
+        // InteractionResolved with the exact correlated key dismisses the modal cleanly.
+        assert!(
+            app.agents
+                .get_mut(&AgentId(0))
+                .unwrap()
+                .dismiss_resolved_interaction(correlated_id)
+        );
+        assert!(test_agent(&app, AgentId(0)).permission_queue.is_empty());
+    }
+

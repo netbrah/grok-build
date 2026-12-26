@@ -33,7 +33,7 @@ fn class(access: &AccessKind) -> Class {
         AccessKind::MCPTool { .. } => Class::Mcp,
         AccessKind::WebFetch(_) => Class::WebFetch,
         AccessKind::AgentMessage { .. } => Class::AgentMessage,
-        AccessKind::Tool(_) => Class::Tool,
+        AccessKind::TeamCoordination { .. } | AccessKind::Tool(_) => Class::Tool,
     }
 }
 /// Every tool the daemon advertises, with a representative call and the class the gate must give it.

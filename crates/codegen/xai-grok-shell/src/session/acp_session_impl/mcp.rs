@@ -5,15 +5,13 @@ use super::*;
 use crate::session::mcp_servers::{McpOauthDiscovery, SharedMcpState, Superseded};
 use xai_grok_telemetry::instrument_task;
 use xai_grok_telemetry::region::Parent;
-/// Wire the session's elicitation inbox into a freshly built client so its `elicitation/create` requests reach the coordinator.
+/// Advertise elicitation during the handshake when the session has an inbox.
 /// Takes the already-locked `McpState` so each caller keeps its own lock scope.
-pub(super) fn attach_elicitation_tx(
+pub(super) fn configure_elicitation_advertisement(
     state: &crate::session::mcp_servers::McpState,
     client: &crate::session::mcp_servers::McpClient,
 ) {
-    if let Some(tx) = state.elicitation_tx() {
-        client.set_elicitation_tx(Some(tx));
-    }
+    client.set_advertise_elicitation(state.elicitation_tx().is_some());
 }
 impl SessionActor {
     /// Waits until init is complete, starting it if nothing owns it. An abandoned pass is re-owned once.
@@ -385,7 +383,7 @@ impl SessionActor {
         if let Some(tx) = event_tx {
             new_client.set_event_tx(Some(tx));
         }
-        attach_elicitation_tx(&*self.mcp_state.lock().await, &new_client);
+        configure_elicitation_advertisement(&*self.mcp_state.lock().await, &new_client);
         let arc = std::sync::Arc::new(new_client);
         let install = |mcp_state: &mut McpState| {
             mcp_state
@@ -592,7 +590,7 @@ impl SessionActor {
                         if let Some(tx) = state.client_event_tx() {
                             client.set_event_tx(Some(tx));
                         }
-                        attach_elicitation_tx(&state, &client);
+                        configure_elicitation_advertisement(&state, &client);
                     }
                     let arc = std::sync::Arc::new(client);
                     let registrations =
@@ -1129,7 +1127,7 @@ impl SessionActor {
         )
         .await
         .map_err(|e| e.to_string())?;
-        attach_elicitation_tx(&*self.mcp_state.lock().await, &new_client);
+        configure_elicitation_advertisement(&*self.mcp_state.lock().await, &new_client);
         new_client
             .ensure_initialized()
             .await

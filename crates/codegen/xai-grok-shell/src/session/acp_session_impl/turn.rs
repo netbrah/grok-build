@@ -3181,7 +3181,7 @@ impl SessionActor {
                 .then(|| json_schema.clone())
                 .flatten();
             let bridge = self.agent.borrow().tool_bridge().clone();
-            let messaging_grant = if bridge
+            let has_active_agent_message = bridge
                 .read_resource::<
                     xai_grok_tools::implementations::grok_build::task::types::AgentMessageSenderResource,
                 >()
@@ -3190,12 +3190,21 @@ impl SessionActor {
                 && bridge
                     .tool_for_kind(xai_grok_tools::types::tool::ToolKind::ActiveAgentMessage)
                     .await
-                    .is_some()
-            {
-                child_tool_projection::ChildMessagingGrant::Granted
-            } else {
-                child_tool_projection::ChildMessagingGrant::Ungranted
-            };
+                    .is_some();
+            let has_team_coordination = bridge
+                .read_resource::<
+                    xai_grok_tools::implementations::grok_build::task::types::NativeAgentsEnabled,
+                >()
+                .await
+                .is_some_and(|enabled| enabled.0)
+                && bridge
+                    .tool_for_kind(xai_grok_tools::types::tool::ToolKind::TeamCoordination)
+                    .await
+                    .is_some();
+            let messaging_grant = child_tool_projection::ChildMessagingGrant::from_flags(
+                has_active_agent_message,
+                has_team_coordination,
+            );
             let bridge_projection = self.bridge_projection_for_turn(
                 prepared_tools.as_ref(),
                 structured_schema.clone(),

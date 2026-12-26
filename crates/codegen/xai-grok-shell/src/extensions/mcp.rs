@@ -862,7 +862,7 @@ pub async fn call_mcp_tool(
 ) -> Result<McpCallResponse, String> {
     let span = tracing::Span::current();
     span.record("tool_name", tool_name);
-    let (client, target) = {
+    let (client, target, inbox) = {
         let state = mcp_state.lock().await;
 
         // Resolve: (name + url) > url-only > name-only.
@@ -890,7 +890,7 @@ pub async fn call_mcp_tool(
         };
 
         let client = state.get_client(&target).cloned();
-        (client, target)
+        (client, target, state.elicitation_tx())
     };
 
     span.record("server_name", target.as_str());
@@ -899,7 +899,7 @@ pub async fn call_mcp_tool(
 
     let tool_timeout_sec = client.tool_timeout_for(tool_name);
     let timeout = std::time::Duration::from_secs(tool_timeout_sec);
-    let result = tokio::time::timeout(timeout, client.call_tool(tool_name, arguments))
+    let result = tokio::time::timeout(timeout, client.call_tool(tool_name, arguments, inbox))
         .await
         .map_err(|_| format!("tool '{}' timed out after {}s", tool_name, tool_timeout_sec))?
         .map_err(|e| format!("tool call failed: {}", e))?;
@@ -1328,23 +1328,16 @@ pub(crate) async fn read_mcp_resource(
     server_name: &str,
     uri: &str,
 ) -> Result<McpReadResourceResponse, String> {
-    let client = {
+    let (client, inbox) = {
         let state = mcp_state.lock().await;
-        Arc::clone(
-            state
-                .get_client(server_name)
-                .ok_or_else(|| format!("server '{}' not found", server_name))?,
-        )
+        let client = state
+            .get_client(server_name)
+            .ok_or_else(|| format!("server '{}' not found", server_name))?;
+        (Arc::clone(client), state.elicitation_tx())
     };
 
-    let _request = client.begin_outbound_request();
-    let mcp_service = client
-        .ensure_initialized()
-        .await
-        .map_err(|e| format!("MCP init failed: {}", e))?;
-
-    let result = mcp_service
-        .read_resource(rmcp::model::ReadResourceRequestParams::new(uri))
+    let result = client
+        .read_resource(rmcp::model::ReadResourceRequestParams::new(uri), inbox)
         .await
         .map_err(|e| format!("resource read failed: {}", e))?;
 
@@ -1479,26 +1472,19 @@ impl xai_grok_tools::types::resources::McpResourceProvider for McpStateResourceP
         server: String,
         uri: String,
     ) -> Result<xai_grok_tools::types::resources::McpResourceReadResult, String> {
-        let client = {
+        let (client, inbox) = {
             let state = self.0.lock().await;
-            Arc::clone(
-                state
-                    .get_client(&server)
-                    .ok_or_else(|| format!("MCP server '{server}' not found"))?,
-            )
+            let client = state
+                .get_client(&server)
+                .ok_or_else(|| format!("MCP server '{server}' not found"))?;
+            (Arc::clone(client), state.elicitation_tx())
         };
 
-        let _request = client.begin_outbound_request();
-        let mcp_service = client
-            .ensure_initialized()
-            .await
-            .map_err(|e| format!("MCP init failed: {e}"))?;
-
-        // `RunningService::read_resource` (not `Peer::read_resource`) drives SEP-2322
-        // `input_required` rounds through the client handler, so elicitation requests on
-        // resource reads reach the HITL bridge like tool calls do.
-        let result = mcp_service
-            .read_resource(rmcp::model::ReadResourceRequestParams::new(uri.clone()))
+        let result = client
+            .read_resource(
+                rmcp::model::ReadResourceRequestParams::new(uri.clone()),
+                inbox,
+            )
             .await
             .map_err(|e| format!("resource read failed: {e}"))?;
 

@@ -7,6 +7,7 @@ use rmcp::model::{
 };
 use rmcp::service::InboundStreamOrigin;
 use tokio::sync::{Notify, oneshot};
+use tokio_util::sync::CancellationToken;
 
 /// Caps the notes on one tool result against a server that loops on elicitation.
 const MAX_REFUSAL_NOTES: usize = 3;
@@ -133,8 +134,16 @@ impl ElicitationInbox {
 /// A refusal becomes a note on an agent tool call's result.
 #[derive(Debug, Default)]
 pub(crate) struct RequestTracker {
-    running: parking_lot::Mutex<Vec<Arc<CallAsks>>>,
+    running: parking_lot::Mutex<RunningCalls>,
     next_service: AtomicU64,
+    send_bound: Notify,
+}
+
+#[derive(Debug, Default)]
+struct RunningCalls {
+    calls: Vec<Arc<CallAsks>>,
+    // A late, untagged request can still belong to a cancelled sibling.
+    had_multiple_inboxes: bool,
 }
 
 /// One rmcp service of a client. A recovered service numbers its requests from the start again.
@@ -143,8 +152,15 @@ pub(crate) struct ServiceId(u64);
 
 #[derive(Debug, Default)]
 struct CallAsks {
+    inbox: Option<ElicitationInbox>,
+    cancelled: CancellationToken,
     state: parking_lot::Mutex<CallAskState>,
     ask_ended: Notify,
+}
+
+tokio::task_local! {
+    // rmcp invokes the handler inline for input_required on direct calls and resource reads.
+    static INLINE_CALL: Arc<CallAsks>;
 }
 
 /// Notes describe the latest `tools/call` send. That covers the answers it carried and the input requests raised during it.
@@ -152,14 +168,21 @@ struct CallAsks {
 struct CallAskState {
     /// Counts the sends. An input request raised during an earlier send is ignored when it ends.
     send_seq: u64,
-    /// The service and rmcp id of the latest send. Streamable HTTP tags each input request raised during a send with its id.
-    request_id: Option<(ServiceId, RequestId)>,
+    send: SendState,
     /// Input requests raised during the latest send that have not ended.
     open: usize,
     /// Refused MRTR input requests. The latest send carries their answers, or the next send once it goes out.
     answered: Vec<ElicitationRefusal>,
     /// Refused `elicitation/create` requests raised during the latest send.
     raised: Vec<ElicitationRefusal>,
+}
+
+#[derive(Debug, Default)]
+enum SendState {
+    #[default]
+    Untracked,
+    Sending(ServiceId),
+    Bound(ServiceId, RequestId),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -175,9 +198,24 @@ impl RequestTracker {
         ServiceId(self.next_service.fetch_add(1, Ordering::Relaxed))
     }
 
-    pub(crate) fn begin_request(self: &Arc<Self>) -> RunningRequest {
-        let asks = Arc::new(CallAsks::default());
-        self.running.lock().push(Arc::clone(&asks));
+    pub(crate) fn begin_request(
+        self: &Arc<Self>,
+        inbox: Option<ElicitationInbox>,
+    ) -> RunningRequest {
+        let asks = Arc::new(CallAsks {
+            inbox,
+            ..Default::default()
+        });
+        let mut running = self.running.lock();
+        if let Some(other) = running.calls.first() {
+            let same_inbox = match (&other.inbox, &asks.inbox) {
+                (Some(a), Some(b)) => Arc::ptr_eq(&a.inner, &b.inner),
+                (None, None) => true,
+                _ => false,
+            };
+            running.had_multiple_inboxes |= !same_inbox;
+        }
+        running.calls.push(Arc::clone(&asks));
         RunningRequest {
             tracker: Arc::clone(self),
             asks,
@@ -185,39 +223,53 @@ impl RequestTracker {
     }
 
     /// Records a server's `elicitation/create` request on the request it was raised during.
-    /// An untagged request, or one tagged with an id no send has recorded yet, belongs only to a sole running request.
-    pub(crate) fn begin_server_ask(
+    /// Untagged transport requests need a single possible caller.
+    pub(crate) async fn begin_server_ask(
         &self,
         service: ServiceId,
         origin: Option<&InboundStreamOrigin>,
     ) -> AskGuard {
-        let tagged_id = match origin {
-            Some(InboundStreamOrigin::OutboundRequest(id)) => Some(id),
-            Some(InboundStreamOrigin::Unassociated) => return AskGuard::unowned(),
-            None => None,
-        };
-        let running = self.running.lock();
-        let owner = tagged_id
-            .and_then(|id| {
-                running
-                    .iter()
-                    .find(|asks| asks.state.lock().request_id == Some((service, id.clone())))
-            })
-            .or_else(|| match running.as_slice() {
-                [only] => Some(only),
-                _ => None,
-            });
-        let Some(asks) = owner else {
-            return AskGuard::unowned();
-        };
-        let mut state = asks.state.lock();
-        state.open += 1;
-        AskGuard::owned(
-            asks,
-            AskKind::Raised {
-                send_seq: state.send_seq,
-            },
-        )
+        loop {
+            let bound = self.send_bound.notified();
+            {
+                let running = self.running.lock();
+                let mut pending = false;
+                for asks in &running.calls {
+                    let mut state = asks.state.lock();
+                    let matches = match (origin, &state.send) {
+                        (
+                            Some(InboundStreamOrigin::OutboundRequest(id)),
+                            SendState::Bound(s, sent),
+                        ) => *s == service && sent == id,
+                        (Some(InboundStreamOrigin::OutboundRequest(_)), SendState::Sending(s)) => {
+                            pending |= *s == service;
+                            false
+                        }
+                        (None, SendState::Sending(s) | SendState::Bound(s, _)) if *s != service => {
+                            false
+                        }
+                        (None, _) => INLINE_CALL
+                            .try_with(|call| Arc::ptr_eq(call, asks))
+                            .unwrap_or(!running.had_multiple_inboxes && running.calls.len() == 1),
+                        _ => false,
+                    };
+                    if matches {
+                        state.open += 1;
+                        return AskGuard::owned(
+                            asks,
+                            AskKind::Raised {
+                                send_seq: state.send_seq,
+                            },
+                        );
+                    }
+                }
+                if !pending {
+                    return AskGuard::unowned();
+                }
+            }
+            // rmcp exposes a request's id only after it has queued the send.
+            bound.await;
+        }
     }
 }
 
@@ -229,23 +281,28 @@ pub(crate) struct RunningRequest {
 }
 
 impl RunningRequest {
+    pub(crate) async fn scope<F: std::future::Future>(&self, call: F) -> F::Output {
+        INLINE_CALL.scope(self.asks.clone(), call).await
+    }
+
     pub(crate) fn begin_answer_ask(&self) -> AskGuard {
         AskGuard::owned(&self.asks, AskKind::Answer)
     }
 
     /// Starts a `tools/call` send, including a re-send after a reconnect, before it goes out.
     /// Input requests raised during an earlier send no longer describe the result.
-    pub(crate) fn begin_send(&self) {
+    pub(crate) fn begin_send(&self, service: ServiceId) {
         let mut state = self.asks.state.lock();
         state.send_seq += 1;
-        state.request_id = None;
+        state.send = SendState::Sending(service);
         state.open = 0;
         state.raised.clear();
     }
 
     /// Records the service and rmcp id of the send [`Self::begin_send`] started.
     pub(crate) fn bind_send(&self, service: ServiceId, request_id: &RequestId) {
-        self.asks.state.lock().request_id = Some((service, request_id.clone()));
+        self.asks.state.lock().send = SendState::Bound(service, request_id.clone());
+        self.tracker.send_bound.notify_waiters();
     }
 
     /// The server answered the latest send with `input_required`. It has seen every earlier answer.
@@ -288,10 +345,14 @@ impl RunningRequest {
 
 impl Drop for RunningRequest {
     fn drop(&mut self) {
-        self.tracker
-            .running
-            .lock()
-            .retain(|asks| !Arc::ptr_eq(asks, &self.asks));
+        self.asks.cancelled.cancel();
+        let mut running = self.tracker.running.lock();
+        running.calls.retain(|asks| !Arc::ptr_eq(asks, &self.asks));
+        if running.calls.is_empty() {
+            running.had_multiple_inboxes = false;
+        }
+        drop(running);
+        self.tracker.send_bound.notify_waiters();
     }
 }
 
@@ -305,7 +366,7 @@ pub struct OutboundRequest {
 impl OutboundRequest {
     pub(crate) fn new(tracker: &Arc<RequestTracker>) -> OutboundRequest {
         OutboundRequest {
-            _request: tracker.begin_request(),
+            _request: tracker.begin_request(None),
         }
     }
 }
@@ -377,8 +438,6 @@ pub(crate) fn refusal_note(server_name: &str, refusal: ElicitationRefusal) -> St
     )
 }
 
-pub type SharedElicitationTx = Arc<parking_lot::Mutex<Option<ElicitationInbox>>>;
-
 pub fn decline_result() -> ElicitResult {
     ElicitResult::new(ElicitationAction::Decline)
 }
@@ -397,7 +456,6 @@ pub fn accept_result(content: Option<serde_json::Value>) -> ElicitResult {
 
 /// Show one server input request to the user and record how it ended on `ask`.
 pub(crate) async fn bridge_elicit(
-    bridge: &SharedElicitationTx,
     server_name: &str,
     params: ElicitRequestParams,
     mut ask: AskGuard,
@@ -411,11 +469,13 @@ pub(crate) async fn bridge_elicit(
         return decline_result();
     };
 
-    let sender = bridge.lock().clone();
-    let Some(tx) = sender else {
+    let Some((caller, _)) = &ask.owner else {
+        return decline_result();
+    };
+    let Some(tx) = &caller.inbox else {
         tracing::debug!(
             server = %server_name,
-            "elicitation request with no bridge installed; declining"
+            "elicitation has no caller inbox; declining"
         );
         ask.outcome = AskOutcome::Refused(ElicitationRefusal::Unshown);
         return decline_result();
@@ -436,7 +496,11 @@ pub(crate) async fn bridge_elicit(
         return cancel_result();
     }
 
-    let result = match response_rx.await {
+    let response = tokio::select! {
+        _ = caller.cancelled.cancelled() => return cancel_result(),
+        response = response_rx => response,
+    };
+    let result = match response {
         Ok(result) => result,
         Err(_) => {
             tracing::warn!(
@@ -539,7 +603,6 @@ mod tests {
 
     #[tokio::test]
     async fn no_bridge_declines() {
-        let bridge: SharedElicitationTx = Arc::new(parking_lot::Mutex::new(None));
         let schema = ElicitationSchema::builder()
             .required_property(
                 "email",
@@ -552,14 +615,14 @@ mod tests {
             message: "hi".into(),
             requested_schema: schema,
         };
-        let result = bridge_elicit(&bridge, "srv", params, AskGuard::unowned()).await;
+        let result = bridge_elicit("srv", params, AskGuard::unowned()).await;
         assert_eq!(result.action, ElicitationAction::Decline);
     }
 
     #[tokio::test]
     async fn bridge_accept_with_content() {
         let inbox = ElicitationInbox::new();
-        let bridge: SharedElicitationTx = Arc::new(parking_lot::Mutex::new(Some(inbox.clone())));
+        let call = Arc::new(RequestTracker::default()).begin_request(Some(inbox.clone()));
 
         let schema = ElicitationSchema::builder()
             .required_property(
@@ -582,7 +645,7 @@ mod tests {
             }))));
         });
 
-        let result = bridge_elicit(&bridge, "srv", params, AskGuard::unowned()).await;
+        let result = bridge_elicit("srv", params, call.begin_answer_ask()).await;
         handle.await.unwrap();
         assert_eq!(result.action, ElicitationAction::Accept);
         assert_eq!(
@@ -600,16 +663,17 @@ mod tests {
     #[tokio::test]
     async fn abandoned_bridge_closes_job_channel() {
         let inbox = ElicitationInbox::new();
-        let bridge: SharedElicitationTx = Arc::new(parking_lot::Mutex::new(Some(inbox.clone())));
+        let call = Arc::new(RequestTracker::default()).begin_request(Some(inbox.clone()));
         let params = ElicitRequestParams::UrlElicitationParams {
             meta: None,
             message: "open".into(),
             url: "https://example.com".into(),
             elicitation_id: "e1".into(),
         };
-        let task = tokio::spawn(async move {
-            bridge_elicit(&bridge, "srv", params, AskGuard::unowned()).await
-        });
+        let task =
+            tokio::spawn(
+                async move { bridge_elicit("srv", params, call.begin_answer_ask()).await },
+            );
         let mut job = inbox.recv().await.expect("job");
         task.abort();
         let _ = task.await;
@@ -622,14 +686,14 @@ mod tests {
     async fn closed_channel_cancels() {
         let inbox = ElicitationInbox::new();
         inbox.close();
-        let bridge: SharedElicitationTx = Arc::new(parking_lot::Mutex::new(Some(inbox)));
+        let call = Arc::new(RequestTracker::default()).begin_request(Some(inbox.clone()));
         let params = ElicitRequestParams::UrlElicitationParams {
             meta: None,
             message: "open".into(),
             url: "https://example.com".into(),
             elicitation_id: "e1".into(),
         };
-        let result = bridge_elicit(&bridge, "srv", params, AskGuard::unowned()).await;
+        let result = bridge_elicit("srv", params, call.begin_answer_ask()).await;
         assert_eq!(result.action, ElicitationAction::Cancel);
     }
 
@@ -777,19 +841,8 @@ mod tests {
         }
     }
 
-    fn installed_bridge() -> (ElicitationInbox, SharedElicitationTx) {
-        let inbox = ElicitationInbox::new();
-        let bridge: SharedElicitationTx = Arc::new(parking_lot::Mutex::new(Some(inbox.clone())));
-        (inbox, bridge)
-    }
-
-    /// Run one elicitation through `bridge`, answering it with `answer`.
-    async fn answer_one(
-        inbox: &ElicitationInbox,
-        bridge: &SharedElicitationTx,
-        ask: AskGuard,
-        answer: ElicitResult,
-    ) {
+    /// Run one elicitation through the caller's inbox and answer it.
+    async fn answer_one(inbox: &ElicitationInbox, ask: AskGuard, answer: ElicitResult) {
         let responder = {
             let inbox = inbox.clone();
             tokio::spawn(async move {
@@ -797,12 +850,12 @@ mod tests {
                 let _ = job.response_tx.send(answer);
             })
         };
-        let _ = bridge_elicit(bridge, "srv", url_params("e"), ask).await;
+        let _ = bridge_elicit("srv", url_params("e"), ask).await;
         responder.await.expect("responder");
     }
 
     fn send(call: &RunningRequest, request_id: RequestId) {
-        call.begin_send();
+        call.begin_send(ServiceId(0));
         call.bind_send(ServiceId(0), &request_id);
     }
 
@@ -822,10 +875,10 @@ mod tests {
 
     #[tokio::test]
     async fn declined_and_cancelled_elicitations_annotate_the_call_result() {
-        let (inbox, bridge) = installed_bridge();
-        let call = Arc::new(RequestTracker::default()).begin_request();
-        answer_one(&inbox, &bridge, call.begin_answer_ask(), decline_result()).await;
-        answer_one(&inbox, &bridge, call.begin_answer_ask(), cancel_result()).await;
+        let inbox = ElicitationInbox::new();
+        let call = Arc::new(RequestTracker::default()).begin_request(Some(inbox.clone()));
+        answer_one(&inbox, call.begin_answer_ask(), decline_result()).await;
+        answer_one(&inbox, call.begin_answer_ask(), cancel_result()).await;
         assert_eq!(
             expected(&[ElicitationRefusal::Declined, ElicitationRefusal::Cancelled]),
             annotated(call).await
@@ -834,26 +887,19 @@ mod tests {
 
     #[tokio::test]
     async fn accepted_elicitation_leaves_the_call_result_alone() {
-        let (inbox, bridge) = installed_bridge();
-        let call = Arc::new(RequestTracker::default()).begin_request();
-        answer_one(
-            &inbox,
-            &bridge,
-            call.begin_answer_ask(),
-            accept_result(None),
-        )
-        .await;
+        let inbox = ElicitationInbox::new();
+        let call = Arc::new(RequestTracker::default()).begin_request(Some(inbox.clone()));
+        answer_one(&inbox, call.begin_answer_ask(), accept_result(None)).await;
         assert_eq!(expected(&[]), annotated(call).await);
     }
 
     #[tokio::test]
     async fn abandoned_elicitation_annotates_as_withdrawn() {
-        let (inbox, bridge) = installed_bridge();
-        let call = Arc::new(RequestTracker::default()).begin_request();
+        let inbox = ElicitationInbox::new();
+        let call = Arc::new(RequestTracker::default()).begin_request(Some(inbox.clone()));
         let task = tokio::spawn({
-            let bridge = Arc::clone(&bridge);
             let ask = call.begin_answer_ask();
-            async move { bridge_elicit(&bridge, "srv", url_params("e"), ask).await }
+            async move { bridge_elicit("srv", url_params("e"), ask).await }
         });
         let _job = inbox.recv().await.expect("job");
         task.abort();
@@ -866,10 +912,8 @@ mod tests {
 
     #[tokio::test]
     async fn unshown_elicitation_annotates_the_call_result() {
-        let no_bridge: SharedElicitationTx = Arc::new(parking_lot::Mutex::new(None));
-        let call = Arc::new(RequestTracker::default()).begin_request();
-        let result =
-            bridge_elicit(&no_bridge, "srv", url_params("e"), call.begin_answer_ask()).await;
+        let call = Arc::new(RequestTracker::default()).begin_request(None);
+        let result = bridge_elicit("srv", url_params("e"), call.begin_answer_ask()).await;
         assert_eq!(ElicitationAction::Decline, result.action);
         assert_eq!(
             expected(&[ElicitationRefusal::Unshown]),
@@ -881,8 +925,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn refusal_arriving_after_the_result_is_reported() {
         let tracker = Arc::new(RequestTracker::default());
-        let call = tracker.begin_request();
-        let ask = tracker.begin_server_ask(ServiceId(0), None);
+        let call = tracker.begin_request(None);
+        let ask = tracker.begin_server_ask(ServiceId(0), None).await;
         let decline = tokio::spawn(async move {
             let mut ask = ask;
             tokio::time::sleep(ASK_END_GRACE / 2).await;
@@ -896,8 +940,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn request_still_open_after_the_grace_is_reported_as_withdrawn() {
         let tracker = Arc::new(RequestTracker::default());
-        let call = tracker.begin_request();
-        let _still_open = tracker.begin_server_ask(ServiceId(0), None);
+        let call = tracker.begin_request(None);
+        let _still_open = tracker.begin_server_ask(ServiceId(0), None).await;
         assert_eq!(
             expected(&[ElicitationRefusal::Withdrawn]),
             annotated(call).await
@@ -906,13 +950,12 @@ mod tests {
 
     #[tokio::test]
     async fn elicitation_create_is_recorded_on_the_sole_running_call() {
-        let (inbox, bridge) = installed_bridge();
+        let inbox = ElicitationInbox::new();
         let tracker = Arc::new(RequestTracker::default());
-        let call = tracker.begin_request();
+        let call = tracker.begin_request(Some(inbox.clone()));
         answer_one(
             &inbox,
-            &bridge,
-            tracker.begin_server_ask(ServiceId(0), None),
+            tracker.begin_server_ask(ServiceId(0), None).await,
             decline_result(),
         )
         .await;
@@ -925,45 +968,40 @@ mod tests {
     /// Nothing ties an `elicitation/create` request to one of several running calls.
     #[tokio::test]
     async fn elicitation_create_during_overlapping_calls_annotates_neither() {
-        let (inbox, bridge) = installed_bridge();
+        let inbox = ElicitationInbox::new();
         let tracker = Arc::new(RequestTracker::default());
-        let first = tracker.begin_request();
-        let second = tracker.begin_request();
-        answer_one(
-            &inbox,
-            &bridge,
-            tracker.begin_server_ask(ServiceId(0), None),
-            decline_result(),
-        )
-        .await;
+        let first = tracker.begin_request(Some(inbox.clone()));
+        let second = tracker.begin_request(Some(inbox.clone()));
+        let ask = tracker.begin_server_ask(ServiceId(0), None).await;
+        let result = bridge_elicit("srv", url_params("e"), ask).await;
+        assert_eq!(result.action, ElicitationAction::Decline);
         assert_eq!(expected(&[]), annotated(first).await);
         assert_eq!(expected(&[]), annotated(second).await);
     }
 
     #[tokio::test]
     async fn retried_attempt_ignores_the_failed_attempt_refusals() {
-        let (inbox, bridge) = installed_bridge();
+        let inbox = ElicitationInbox::new();
         let tracker = Arc::new(RequestTracker::default());
-        let failed = tracker.begin_request();
-        answer_one(&inbox, &bridge, failed.begin_answer_ask(), decline_result()).await;
+        let failed = tracker.begin_request(Some(inbox.clone()));
+        answer_one(&inbox, failed.begin_answer_ask(), decline_result()).await;
         drop(failed);
-        let retry = tracker.begin_request();
+        let retry = tracker.begin_request(Some(inbox.clone()));
         assert_eq!(expected(&[]), annotated(retry).await);
     }
 
     #[tokio::test]
     async fn tagged_elicitation_create_is_recorded_on_the_send_it_names() {
-        let (inbox, bridge) = installed_bridge();
+        let inbox = ElicitationInbox::new();
         let tracker = Arc::new(RequestTracker::default());
-        let tagged = tracker.begin_request();
-        let other = tracker.begin_request();
+        let tagged = tracker.begin_request(Some(inbox.clone()));
+        let other = tracker.begin_request(Some(inbox.clone()));
         send(&tagged, RequestId::Number(7));
         send(&other, RequestId::Number(8));
         let origin = InboundStreamOrigin::OutboundRequest(RequestId::Number(7));
         answer_one(
             &inbox,
-            &bridge,
-            tracker.begin_server_ask(ServiceId(0), Some(&origin)),
+            tracker.begin_server_ask(ServiceId(0), Some(&origin)).await,
             decline_result(),
         )
         .await;
@@ -974,22 +1012,66 @@ mod tests {
         assert_eq!(expected(&[]), annotated(other).await);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn cancelling_a_sibling_withdraws_only_its_tagged_server_request() {
+        let tracker = Arc::new(RequestTracker::default());
+        let a = ElicitationInbox::new();
+        let b = ElicitationInbox::new();
+        let first = tracker.begin_request(Some(a.clone()));
+        let second = tracker.begin_request(Some(b.clone()));
+        send(&first, RequestId::Number(1));
+        send(&second, RequestId::Number(2));
+        let first_id = InboundStreamOrigin::OutboundRequest(RequestId::Number(1));
+        let second_id = InboundStreamOrigin::OutboundRequest(RequestId::Number(2));
+        let ask_a = tracker
+            .begin_server_ask(ServiceId(0), Some(&first_id))
+            .await;
+        let ask_b = tracker
+            .begin_server_ask(ServiceId(0), Some(&second_id))
+            .await;
+        let pending_a = tokio::spawn(bridge_elicit("srv", url_params("a"), ask_a));
+        let pending_b = tokio::spawn(bridge_elicit("srv", url_params("b"), ask_b));
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            let job_a = a.recv().await.unwrap();
+            let job_b = b.recv().await.unwrap();
+            drop(first);
+            assert_eq!(pending_a.await.unwrap().action, ElicitationAction::Cancel);
+            assert!(job_a.response_tx.is_closed());
+            for origin in [Some(&first_id), None] {
+                let late = tracker.begin_server_ask(ServiceId(0), origin).await;
+                let result = bridge_elicit("srv", url_params("late"), late).await;
+                assert_eq!(result.action, ElicitationAction::Decline);
+            }
+            job_b.response_tx.send(accept_result(None)).unwrap();
+            assert_eq!(pending_b.await.unwrap().action, ElicitationAction::Accept);
+            assert_eq!(expected(&[]), annotated(second).await);
+
+            let next = tracker.begin_request(Some(b.clone()));
+            let ask = tracker.begin_server_ask(ServiceId(0), None).await;
+            answer_one(&b, ask, decline_result()).await;
+            assert_eq!(
+                expected(&[ElicitationRefusal::Declined]),
+                annotated(next).await
+            );
+        })
+        .await
+        .expect("a late ask must never wait on the surviving sibling");
+    }
+
     /// rmcp returns the send's id only after the request is out.
     #[tokio::test]
     async fn input_request_raised_before_the_send_id_is_recorded_belongs_to_that_send() {
-        let (inbox, bridge) = installed_bridge();
+        let inbox = ElicitationInbox::new();
         let tracker = Arc::new(RequestTracker::default());
-        let call = tracker.begin_request();
-        call.begin_send();
+        let call = tracker.begin_request(Some(inbox.clone()));
+        call.begin_send(ServiceId(0));
         let origin = InboundStreamOrigin::OutboundRequest(RequestId::Number(9));
-        answer_one(
-            &inbox,
-            &bridge,
-            tracker.begin_server_ask(ServiceId(0), Some(&origin)),
-            decline_result(),
-        )
-        .await;
-        call.bind_send(ServiceId(0), &RequestId::Number(9));
+        let ask = tracker.begin_server_ask(ServiceId(0), Some(&origin));
+        let (ask, ()) = tokio::join!(biased; ask, async {
+            call.bind_send(ServiceId(0), &RequestId::Number(9));
+        });
+        answer_one(&inbox, ask, decline_result()).await;
         assert_eq!(
             expected(&[ElicitationRefusal::Declined]),
             annotated(call).await
@@ -999,17 +1081,17 @@ mod tests {
     /// A recovered rmcp service numbers its requests from the start again.
     #[tokio::test]
     async fn reused_request_id_reaches_the_live_send() {
-        let (inbox, bridge) = installed_bridge();
+        let inbox = ElicitationInbox::new();
         let tracker = Arc::new(RequestTracker::default());
-        let on_dead_service = tracker.begin_request();
-        on_dead_service.begin_send();
+        let on_dead_service = tracker.begin_request(Some(inbox.clone()));
+        on_dead_service.begin_send(ServiceId(1));
         on_dead_service.bind_send(ServiceId(1), &RequestId::Number(3));
-        let live = tracker.begin_request();
-        live.begin_send();
+        let live = tracker.begin_request(Some(inbox.clone()));
+        live.begin_send(ServiceId(2));
         live.bind_send(ServiceId(2), &RequestId::Number(3));
         let origin = InboundStreamOrigin::OutboundRequest(RequestId::Number(3));
-        let ask = tracker.begin_server_ask(ServiceId(2), Some(&origin));
-        answer_one(&inbox, &bridge, ask, decline_result()).await;
+        let ask = tracker.begin_server_ask(ServiceId(2), Some(&origin)).await;
+        answer_one(&inbox, ask, decline_result()).await;
         assert_eq!(
             expected(&[ElicitationRefusal::Declined]),
             annotated(live).await
@@ -1019,47 +1101,38 @@ mod tests {
 
     #[tokio::test]
     async fn unassociated_elicitation_create_annotates_no_call() {
-        let (inbox, bridge) = installed_bridge();
+        let inbox = ElicitationInbox::new();
         let tracker = Arc::new(RequestTracker::default());
-        let call = tracker.begin_request();
+        let call = tracker.begin_request(Some(inbox.clone()));
         let origin = InboundStreamOrigin::Unassociated;
-        answer_one(
-            &inbox,
-            &bridge,
-            tracker.begin_server_ask(ServiceId(0), Some(&origin)),
-            decline_result(),
-        )
-        .await;
+        let ask = tracker.begin_server_ask(ServiceId(0), Some(&origin)).await;
+        let result = bridge_elicit("srv", url_params("e"), ask).await;
+        assert_eq!(result.action, ElicitationAction::Decline);
         assert_eq!(expected(&[]), annotated(call).await);
     }
 
     /// An `x.ai/mcp/call` or resource read on the same client makes an untagged input request ambiguous.
     #[tokio::test]
     async fn outbound_request_keeps_an_untagged_elicitation_off_the_tool_call() {
-        let (inbox, bridge) = installed_bridge();
+        let inbox = ElicitationInbox::new();
         let tracker = Arc::new(RequestTracker::default());
-        let call = tracker.begin_request();
+        let call = tracker.begin_request(Some(inbox.clone()));
         let _outbound = OutboundRequest::new(&tracker);
-        answer_one(
-            &inbox,
-            &bridge,
-            tracker.begin_server_ask(ServiceId(0), None),
-            decline_result(),
-        )
-        .await;
+        let ask = tracker.begin_server_ask(ServiceId(0), None).await;
+        let result = bridge_elicit("srv", url_params("e"), ask).await;
+        assert_eq!(result.action, ElicitationAction::Decline);
         assert_eq!(expected(&[]), annotated(call).await);
     }
 
     #[tokio::test]
     async fn resend_forgets_refusals_raised_during_the_failed_send() {
-        let (inbox, bridge) = installed_bridge();
+        let inbox = ElicitationInbox::new();
         let tracker = Arc::new(RequestTracker::default());
-        let call = tracker.begin_request();
+        let call = tracker.begin_request(Some(inbox.clone()));
         send(&call, RequestId::Number(1));
         answer_one(
             &inbox,
-            &bridge,
-            tracker.begin_server_ask(ServiceId(0), None),
+            tracker.begin_server_ask(ServiceId(0), None).await,
             decline_result(),
         )
         .await;
@@ -1070,9 +1143,9 @@ mod tests {
     #[tokio::test]
     async fn input_request_from_an_earlier_send_is_ignored_when_it_ends() {
         let tracker = Arc::new(RequestTracker::default());
-        let call = tracker.begin_request();
+        let call = tracker.begin_request(None);
         send(&call, RequestId::Number(1));
-        let stale = tracker.begin_server_ask(ServiceId(0), None);
+        let stale = tracker.begin_server_ask(ServiceId(0), None).await;
         send(&call, RequestId::Number(2));
         drop(stale);
         assert_eq!(expected(&[]), annotated(call).await);
@@ -1080,9 +1153,9 @@ mod tests {
 
     #[tokio::test]
     async fn mrtr_refusal_is_still_noted_after_a_resend() {
-        let (inbox, bridge) = installed_bridge();
-        let call = Arc::new(RequestTracker::default()).begin_request();
-        answer_one(&inbox, &bridge, call.begin_answer_ask(), decline_result()).await;
+        let inbox = ElicitationInbox::new();
+        let call = Arc::new(RequestTracker::default()).begin_request(Some(inbox.clone()));
+        answer_one(&inbox, call.begin_answer_ask(), decline_result()).await;
         send(&call, RequestId::Number(1));
         send(&call, RequestId::Number(2));
         assert_eq!(
@@ -1093,17 +1166,11 @@ mod tests {
 
     #[tokio::test]
     async fn later_mrtr_round_replaces_an_earlier_refusal() {
-        let (inbox, bridge) = installed_bridge();
-        let call = Arc::new(RequestTracker::default()).begin_request();
-        answer_one(&inbox, &bridge, call.begin_answer_ask(), decline_result()).await;
+        let inbox = ElicitationInbox::new();
+        let call = Arc::new(RequestTracker::default()).begin_request(Some(inbox.clone()));
+        answer_one(&inbox, call.begin_answer_ask(), decline_result()).await;
         call.note_input_required();
-        answer_one(
-            &inbox,
-            &bridge,
-            call.begin_answer_ask(),
-            accept_result(None),
-        )
-        .await;
+        answer_one(&inbox, call.begin_answer_ask(), accept_result(None)).await;
         assert_eq!(expected(&[]), annotated(call).await);
     }
 
@@ -1118,10 +1185,10 @@ mod tests {
 
     #[tokio::test]
     async fn refusal_notes_stop_at_the_named_cap() {
-        let (inbox, bridge) = installed_bridge();
-        let call = Arc::new(RequestTracker::default()).begin_request();
+        let inbox = ElicitationInbox::new();
+        let call = Arc::new(RequestTracker::default()).begin_request(Some(inbox.clone()));
         for _ in 0..MAX_REFUSAL_NOTES + 2 {
-            answer_one(&inbox, &bridge, call.begin_answer_ask(), decline_result()).await;
+            answer_one(&inbox, call.begin_answer_ask(), decline_result()).await;
         }
         assert_eq!(
             expected(&[ElicitationRefusal::Declined; MAX_REFUSAL_NOTES]),

@@ -148,6 +148,9 @@ fn spawn_ctx(parent_cwd: PathBuf) -> SubagentSpawnContext {
         subagent_sampling_semaphore: Arc::new(tokio::sync::Semaphore::new(
             xai_grok_tools::implementations::grok_build::task::admission::DEFAULT_MAX_CONCURRENT,
         )),
+        parent_permission_capabilities: None,
+        parent_pending_interactions: None,
+        interaction_routing_session_id: None,
     }
 }
 const SPAWN_TIMEOUT: Duration = Duration::from_secs(90);

@@ -8,8 +8,8 @@ use super::super::types::{SubagentOwner, SubagentRequest, SubagentResult, Subage
 use super::graph::NestedSpawner;
 use super::queue::{QueuedCaller, QueuedSpawn, StartOrigin};
 use super::{
-    ChildRunOutput, ChildRunner, LimitedSpawnOrigin, SubagentCoordinator, SubagentLimitDecision,
-    SubagentLimitNotice,
+    ChildRunOutput, ChildRunner, DurableResumeMetadata, LimitedSpawnOrigin, SubagentCoordinator,
+    SubagentLimitDecision, SubagentLimitNotice,
 };
 
 impl<R: ChildRunner> SubagentCoordinator<R> {
@@ -63,16 +63,31 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
             ));
             return;
         }
-        // Native (v2) named agents: validate the name, enforce the per-team
-        // cap, and reserve the name before admission (re-expressed from
-        // open-grok@240c99c9 coordinator/spawn.rs:50).
-        if let Err(error) = self.register_native_spawn(&mut request) {
-            let _ = result_tx.send(rejected_spawn_result(&id, &error, false));
+        let running = self.session_running_count(&request.parent_session_id);
+        // Only a registration ack lets the caller return while queued.
+        // Native background starts still wait for promotion.
+        let waits_in_slot = spawner.is_some() && registered_tx.is_none();
+        let admission = self.admission.admit(&request, running, waits_in_slot);
+        if waits_in_slot && let AdmissionDecision::Reject(error) = &admission {
+            self.notify_limit(
+                &request,
+                SubagentLimitDecision::RejectedAtConcurrentLimit {
+                    limit: self.admission.max_concurrent(),
+                },
+            );
+            let _ = result_tx.send(SubagentResult::failed(id.clone(), id, error.message()));
             return;
         }
-        // Capture before `insert_nested` moves `spawner`.
+        // Root spawns default to depth 1 (preserving explicit overrides such as loop depth 0).
+        if spawner.is_none() {
+            request.runtime_overrides.spawn_depth.get_or_insert(1);
+        }
+        self.inherit_resume_metadata(&mut request);
+        // Capture spawner identity before `insert_nested` moves `spawner`.
         let spawner_session_id = spawner.as_ref().map(|nested| nested.session_id.clone());
-        // The node must exist before any record that can be looked up by `id`.
+        let spawner_child_id = spawner.as_ref().map(|nested| nested.child_id.clone());
+        // The node must exist before any record that can be looked up by `id`, and before
+        // reserving a native name (so a missing spawner never squats a task name).
         match spawner {
             Some(spawner) => {
                 // Unreachable while reparent only names spawners in `active`.
@@ -93,9 +108,15 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
                 .graph
                 .insert_root_child(&id, &request.parent_session_id),
         }
-        self.inherit_resume_subagent_type(request.as_mut());
-        let running = self.session_running_count(&request.parent_session_id);
-        match self.admission.admit(&request, running) {
+        // Native (v2) named agents: validate the name, enforce the per-team
+        // cap, and reserve the name before starting or queueing. Roll back the graph node
+        // on failure so rejected spawns leave no orphan lineage entry.
+        if let Err(error) = self.register_native_spawn(&mut request, spawner_child_id.as_deref()) {
+            self.graph.remove(&id);
+            let _ = result_tx.send(rejected_spawn_result(&id, &error, false));
+            return;
+        }
+        match admission {
             AdmissionDecision::Start => self.start_child(
                 *request,
                 Some(result_tx),
@@ -162,6 +183,7 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
                 let result = SubagentResult::failed(id.clone(), id, error.message());
                 self.finish_never_started(
                     *request,
+                    spawner_session_id,
                     Some(result_tx),
                     result,
                     std::time::Instant::now(),
@@ -203,6 +225,15 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
             request.runtime_overrides.loop_task_id =
                 spawner.request.runtime_overrides.loop_task_id.clone();
         }
+        // Older resume records may have no depth. Keep a known native depth
+        // and otherwise fall back to the actual spawner, never the root.
+        if request.resume_from.is_none() || request.runtime_overrides.spawn_depth.is_none() {
+            let spawner_depth = spawner.request.runtime_overrides.spawn_depth.unwrap_or(1);
+            request.runtime_overrides.spawn_depth = Some(spawner_depth.saturating_add(1));
+        }
+        request
+            .runtime_overrides
+            .restrict_to(spawner.request.runtime_overrides.ceiling());
         Ok(Some(NestedSpawner {
             child_id: spawner.request.id.clone(),
             session_id: spawner_session_id,
@@ -240,6 +271,7 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
     pub(super) fn finish_never_started(
         &mut self,
         mut request: SubagentRequest,
+        spawner_session_id: Option<String>,
         spawn_reply: Option<oneshot::Sender<SubagentResult>>,
         result: SubagentResult,
         since: std::time::Instant,
@@ -262,7 +294,7 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
                 ),
                 generation: super::ActiveChildGeneration::new(),
                 agent_address: None,
-                spawner_session_id: None,
+                spawner_session_id,
                 wake_of: None,
                 request,
             },
@@ -277,8 +309,7 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
         );
     }
 
-    /// In-memory resume source wins over the caller's default type before admission.
-    fn inherit_resume_subagent_type(&self, request: &mut SubagentRequest) {
+    fn inherit_resume_metadata(&self, request: &mut SubagentRequest) {
         let Some(resume_id) = request
             .resume_from
             .as_deref()
@@ -286,18 +317,31 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
         else {
             return;
         };
-        if let Some(source) = self.completed.get(resume_id) {
-            if source.request.parent_session_id == request.parent_session_id {
-                request.subagent_type = source.request.subagent_type.clone();
+        let source = match self.completed.get(resume_id) {
+            Some(child) if child.request.parent_session_id == request.parent_session_id => {
+                let runtime = &child.request.runtime_overrides;
+                DurableResumeMetadata {
+                    subagent_type: child.request.subagent_type.clone(),
+                    spawn_depth: runtime.spawn_depth,
+                    ceiling: runtime.ceiling(),
+                }
             }
-            return;
+            Some(_) => return,
+            None => {
+                let Some(source) = self
+                    .runner
+                    .durable_resume_metadata(resume_id, &request.parent_session_id)
+                else {
+                    return;
+                };
+                source
+            }
+        };
+        request.subagent_type = source.subagent_type;
+        if source.spawn_depth.is_some() {
+            request.runtime_overrides.spawn_depth = source.spawn_depth;
         }
-        if let Some(subagent_type) = self
-            .runner
-            .durable_resume_type(resume_id, &request.parent_session_id)
-        {
-            request.subagent_type = subagent_type;
-        }
+        request.runtime_overrides.restrict_to(source.ceiling);
     }
 }
 

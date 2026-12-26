@@ -34,7 +34,7 @@ use xai_tool_types::SubagentContextRequest;
 /// `spawn_agent` input. `reasoning_effort` and `service_tier` are
 /// deliberately absent (spec D-9): `deny_unknown_fields` rejects them
 /// model-visibly.
-#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SpawnAgentInput {
     /// Stable lowercase name for the named agent: letters, digits, `_`.
@@ -51,7 +51,7 @@ pub struct SpawnAgentInput {
     pub fork_turns: Option<String>,
 }
 
-#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct MessageInput {
     /// Canonical task path, relative task name, or agent ID.
@@ -60,37 +60,35 @@ pub struct MessageInput {
     pub message: String,
 }
 
-#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FollowupTaskInput {
+    /// Canonical task path, relative task name, or agent ID.
+    pub target: String,
+    /// The message body (nonempty, at most 32768 bytes).
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ListInput {
     /// Optional canonical task-path prefix filter (no trailing slash).
     pub path_prefix: Option<String>,
 }
 
-#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WaitInput {
     /// Deadline in milliseconds. Defaults to 30000; maximum 600000; 0 polls.
     pub timeout_ms: Option<u64>,
 }
 
-#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct InterruptInput {
     /// The agent whose current turn should be interrupted.
     pub target: String,
 }
-
-macro_rules! dynamic_input {
-    ($($input:ty),+ $(,)?) => {$(
-        impl From<$input> for crate::types::tool_io::ToolInput {
-            fn from(input: $input) -> Self {
-                Self::Dynamic(serde_json::to_value(input).expect("native tool input is serializable"))
-            }
-        }
-    )+};
-}
-dynamic_input!(SpawnAgentInput, MessageInput, ListInput, WaitInput, InterruptInput);
 
 /// The TOOLS-DARK gate (spec G18): every tool in this module fails with a
 /// model-visible `tool_unavailable` error unless the host injected
@@ -243,19 +241,7 @@ macro_rules! native_tool {
     };
 }
 
-// WT kind mapping (the source's dedicated `AgentCollaboration` kind has no
-// WT counterpart; no new `ToolKind` variant is added in this stage):
-// `spawn_agent` rides the `Task` kind so the existing child tool policy
-// strips it at max depth; the five collaboration tools ride the
-// `ActiveAgentMessage` kind and stay visible to children (siblings
-// message each other through the mailbox). Kind consumers that treat
-// `ActiveAgentMessage` as the v1 root-only `send_subagent_message` tool
-// must exempt these fixed wire names via `V2_COLLABORATION_TOOL_NAMES`
-// (see `child_tool_projection::child_safe_tool_specs`).
-
-/// Client names of the five v2 collaboration tools (not `spawn_agent`,
-/// which rides the `Task` kind). The v2 protocol pins these wire names,
-/// so name-based exemption is stable for kind consumers.
+/// Client names of the five v2 collaboration tools (excluding `spawn_agent`).
 pub const V2_COLLABORATION_TOOL_NAMES: &[&str] = &[
     "send_message",
     "followup_task",
@@ -263,11 +249,22 @@ pub const V2_COLLABORATION_TOOL_NAMES: &[&str] = &[
     "wait_agent",
     "interrupt_agent",
 ];
+
+/// Client names of all six v2 team coordination tools (every tool with `ToolKind::TeamCoordination`).
+pub const V2_TEAM_COORDINATION_TOOL_NAMES: &[&str] = &[
+    "spawn_agent",
+    "send_message",
+    "followup_task",
+    "list_agents",
+    "wait_agent",
+    "interrupt_agent",
+];
+
 native_tool!(
     SpawnAgentTool,
     "spawn_agent",
     SpawnAgentInput,
-    ToolKind::Task,
+    ToolKind::TeamCoordination,
     false,
     "Start a named background agent. task_name uses lowercase letters, digits, and underscores. fork_turns defaults to all; use none for fresh context or a positive integer string for recent turns. Same-model forks retain compatible history; cross-model forks use a plaintext digest. The host's depth and permission limits still apply. Reuse an existing task with followup_task.",
     spawn
@@ -276,7 +273,7 @@ native_tool!(
     SendMessageTool,
     "send_message",
     MessageInput,
-    ToolKind::ActiveAgentMessage,
+    ToolKind::TeamCoordination,
     false,
     "Deliver a message promptly to an agent by canonical task path, relative task name, or ID. Does not start a turn when the recipient is idle. Use followup_task to assign work.",
     send
@@ -284,8 +281,8 @@ native_tool!(
 native_tool!(
     FollowupTaskTool,
     "followup_task",
-    MessageInput,
-    ToolKind::ActiveAgentMessage,
+    FollowupTaskInput,
+    ToolKind::TeamCoordination,
     false,
     "Send work to a non-root agent. Starts a turn when idle and delivers promptly when running. Reuses a completed named agent with its own model, role, working directory, and history.",
     followup
@@ -294,8 +291,8 @@ native_tool!(
     ListAgentsTool,
     "list_agents",
     ListInput,
-    ToolKind::ActiveAgentMessage,
-    true,
+    ToolKind::TeamCoordination,
+    false,
     "List this team's named agents and lifecycle status without exposing transcripts. Optionally filter by a canonical task-path prefix without a trailing slash.",
     list
 );
@@ -303,8 +300,8 @@ native_tool!(
     WaitAgentTool,
     "wait_agent",
     WaitInput,
-    ToolKind::ActiveAgentMessage,
-    true,
+    ToolKind::TeamCoordination,
+    false,
     "Wait for agent messages or final-status activity. Returns an activity summary, not message contents. Ends early for steered user input. timeout_ms defaults to 30000, maximum 600000; 0 polls.",
     wait
 );
@@ -312,7 +309,7 @@ native_tool!(
     InterruptAgentTool,
     "interrupt_agent",
     InterruptInput,
-    ToolKind::ActiveAgentMessage,
+    ToolKind::TeamCoordination,
     false,
     "Interrupt an agent's current turn without deleting its history or task identity. The agent remains reusable with followup_task. Cannot target the root or yourself.",
     interrupt
@@ -390,7 +387,7 @@ async fn send(ctx: ToolCallContext, input: MessageInput) -> Result<ToolOutput, T
     .await
 }
 
-async fn followup(ctx: ToolCallContext, input: MessageInput) -> Result<ToolOutput, ToolError> {
+async fn followup(ctx: ToolCallContext, input: FollowupTaskInput) -> Result<ToolOutput, ToolError> {
     let (_, identity) = resources(&ctx).await?;
     let mut message = message(
         &identity,
@@ -575,18 +572,33 @@ mod tests {
         assert!(ok.fork_turns.is_none());
     }
 
-    /// MA-4 pre-roll (micro-fix A): const/registry drift guard.
-    /// `child_tool_projection::child_safe_tool_specs` exempts v2 child-wire
-    /// tools BY NAME (`V2_COLLABORATION_TOOL_NAMES`) while filtering by KIND
-    /// (`ActiveAgentMessage`); a rename or a newly added ActiveAgentMessage
-    /// tool without a const update would silently change what v2 children
-    /// keep. Fail closed: enumerate every ActiveAgentMessage tool the real
-    /// registry declares and pin the split against the const.
+    /// Registry drift guard: all six native v2 team-coordination tools must declare
+    /// `ToolKind::TeamCoordination` (never `ActiveAgentMessage` or `Task`), and
+    /// `ToolKind::ActiveAgentMessage` must belong solely to `send_subagent_message`.
     #[test]
     fn v2_collaboration_const_covers_registry_active_agent_message_tools() {
         use crate::registry::types::ToolRegistryBuilder;
         use crate::types::tool::ToolKind;
         let registry = ToolRegistryBuilder::new();
+        let registry_team: std::collections::BTreeSet<String> = registry
+            .known_tool_kinds()
+            .into_iter()
+            .filter(|(_, kind)| matches!(kind, ToolKind::TeamCoordination))
+            .map(|(id, _)| {
+                id.rsplit_once(':')
+                    .map(|(_, name)| name.to_owned())
+                    .unwrap_or(id)
+            })
+            .collect();
+        let expected_team: std::collections::BTreeSet<String> = V2_TEAM_COORDINATION_TOOL_NAMES
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect();
+        assert_eq!(
+            registry_team, expected_team,
+            "registry TeamCoordination tools drifted from V2_TEAM_COORDINATION_TOOL_NAMES"
+        );
+
         let registry_aam: std::collections::BTreeSet<String> = registry
             .known_tool_kinds()
             .into_iter()
@@ -597,26 +609,18 @@ mod tests {
                     .unwrap_or(id)
             })
             .collect();
-        let expected: std::collections::BTreeSet<String> = V2_COLLABORATION_TOOL_NAMES
-            .iter()
-            .map(|name| (*name).to_owned())
-            .chain(
-                [crate::implementations::grok_build::SEND_SUBAGENT_MESSAGE_TOOL_NAME]
-                    .into_iter()
-                    .map(str::to_owned),
-            )
-            .collect();
+        let expected_aam: std::collections::BTreeSet<String> =
+            [crate::implementations::grok_build::SEND_SUBAGENT_MESSAGE_TOOL_NAME.to_owned()]
+                .into_iter()
+                .collect();
         assert_eq!(
-            registry_aam, expected,
-            "registry ActiveAgentMessage tools drifted from V2_COLLABORATION_TOOL_NAMES (+v1); \
-             update the const when renaming or adding these tools"
+            registry_aam, expected_aam,
+            "ToolKind::ActiveAgentMessage must contain only send_subagent_message"
         );
-        // The M-2b child-wire exemption is name-based: a v1 name in the const
-        // would let the root-only send_subagent_message ride onto the child wire.
         assert!(
             !V2_COLLABORATION_TOOL_NAMES
                 .contains(&crate::implementations::grok_build::SEND_SUBAGENT_MESSAGE_TOOL_NAME),
-            "v1 send_subagent_message must never be in the v2 exemption const"
+            "v1 send_subagent_message must never be in V2_COLLABORATION_TOOL_NAMES"
         );
     }
 }

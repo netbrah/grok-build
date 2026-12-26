@@ -22,7 +22,12 @@ pub(super) fn handle_permission_request(
         return false;
     };
 
+    let subagent_attr = subagent_attribution(&perm.request);
+    // Only auto-approve root-session prompts under client YOLO. When the server explicitly prompts
+    // for a subagent (carrying `_meta["x.ai/subagent"]`), the child has a non-bypass capability
+    // ceiling and MUST NOT be silently auto-approved by the parent pane's YOLO flag.
     if agent.session.is_yolo()
+        && subagent_attr.is_none()
         && let Some(allow) = perm
             .request
             .options
@@ -113,7 +118,7 @@ fn enqueue_permission(
             selected: McpScope::Tool,
         });
 
-    let subagent_label = resolve_subagent_label(agent, &perm.request.session_id);
+    let subagent_label = resolve_subagent_label(agent, &perm.request);
 
     let (title, description, bash_command_raw) = build_permission_display(
         &perm.request,
@@ -172,8 +177,39 @@ fn enqueue_permission(
     true
 }
 
-fn resolve_subagent_label(agent: &AgentView, session_id: &acp::SessionId) -> Option<String> {
-    let sid = session_id.0.as_ref();
+pub(in crate::app) fn subagent_attribution(
+    req: &acp::RequestPermissionRequest,
+) -> Option<xai_grok_workspace::permission::types::SubagentAttribution> {
+    req.meta
+        .as_ref()
+        .and_then(|meta| meta.get(xai_grok_workspace::permission::types::SUBAGENT_ATTRIBUTION_META_KEY))
+        .and_then(|value| serde_json::from_value(value.clone()).ok())
+}
+
+fn resolve_subagent_label(
+    agent: &AgentView,
+    req: &acp::RequestPermissionRequest,
+) -> Option<String> {
+    if let Some(attr) = subagent_attribution(req) {
+        if let Some(info) = agent.subagent_sessions.get(attr.session_id.as_str()) {
+            return Some(format!(
+                "Subagent \"{}\" ({}):",
+                info.description, info.subagent_type
+            ));
+        }
+        let desc = if attr.subagent_description.trim().is_empty() {
+            attr.subagent_type.as_str()
+        } else {
+            attr.subagent_description.as_str()
+        };
+        let kind = if attr.subagent_type.trim().is_empty() {
+            "subagent"
+        } else {
+            attr.subagent_type.as_str()
+        };
+        return Some(format!("Subagent \"{desc}\" ({kind}):"));
+    }
+    let sid = req.session_id.0.as_ref();
     if let Some(ref root_sid) = agent.session.session_id
         && root_sid.0.as_ref() == sid
     {

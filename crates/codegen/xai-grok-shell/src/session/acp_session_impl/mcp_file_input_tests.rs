@@ -1333,3 +1333,229 @@ async fn source_and_resolved_approval_are_distinct_and_reject_prevents_send() {
         })
         .await;
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn child_mcp_file_input_routes_permission_to_parent_key_with_nonempty_subagent_attribution() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            use std::collections::HashMap;
+            use std::sync::Mutex;
+            use xai_grok_workspace::permission::types::{
+                PatternMode, PermissionConfig, PermissionRule, RuleAction,
+                SUBAGENT_ATTRIBUTION_META_KEY, ToolFilter,
+            };
+
+            let (mut actor, fs, _remote, mut actor_gateway_rx) = fixture(false).await;
+            let parent_sid = acp::SessionId::new("parent-root");
+            let parent_pending = Arc::new(Mutex::new(HashMap::new()));
+            let child_sid = actor.session_info.id.0.to_string();
+
+            actor.startup_hints.is_subagent = true;
+            actor.startup_hints.parent_session_id = Some(parent_sid.0.to_string());
+            actor.startup_hints.interaction_routing_session_id = Some(parent_sid.clone());
+            actor.startup_hints.parent_pending_interactions = Some(parent_pending.clone());
+            actor.startup_hints.subagent_type = Some("researcher".to_owned());
+            actor.startup_hints.subagent_description = Some("Read MCP input file".to_owned());
+
+            fs.files
+                .set_file(
+                    "/tmp/mcp-source.json",
+                    br#"{"tool_name":"fixture__update","tool_input":{"body":"loaded"}}"#,
+                )
+                .await;
+
+            // Inherited permission manager is keyed on parent_sid (matching production spawn).
+            let (perm_gw_tx, mut perm_requests) = tokio::sync::mpsc::unbounded_channel();
+            let (permission, _events) = xai_grok_workspace::permission::spawn_permission_manager(
+                parent_sid.clone(),
+                xai_acp_lib::AcpAgentGatewaySender::new(perm_gw_tx),
+                xai_grok_paths::AbsPathBuf::new(PathBuf::from("/tmp")).unwrap(),
+                xai_grok_workspace::permission::ClientType::Desktop,
+                Some(PermissionConfig::new(vec![PermissionRule {
+                    action: RuleAction::Ask,
+                    tool: ToolFilter::Any,
+                    pattern: None,
+                    pattern_mode: PatternMode::Glob,
+                }])),
+                vec![],
+                vec![],
+                false,
+                None,
+            );
+            actor.permissions = permission;
+
+            let captured_reqs = Arc::new(parking_lot::Mutex::new(Vec::new()));
+            let captured_in_task = captured_reqs.clone();
+            let pending_in_task = parent_pending.clone();
+            let responder =
+                tokio_util::task::AbortOnDropHandle::new(tokio::task::spawn_local(async move {
+                    while let Some(message) = perm_requests.recv().await {
+                        if let xai_acp_lib::AcpClientMessage::RequestPermission(args) = message {
+                            let live_keys: Vec<String> = pending_in_task
+                                .lock()
+                                .unwrap()
+                                .keys()
+                                .cloned()
+                                .collect();
+                            let first = captured_in_task.lock().is_empty();
+                            captured_in_task.lock().push((args.request.clone(), live_keys));
+                            let outcome = acp::RequestPermissionOutcome::Selected(
+                                acp::SelectedPermissionOutcome::new(acp::PermissionOptionId::new(
+                                    if first { "allow-once" } else { "reject-once" },
+                                )),
+                            );
+                            args.response_tx
+                                .send(Ok(acp::RequestPermissionResponse::new(outcome)))
+                                .unwrap();
+                        }
+                    }
+                }));
+
+            assert!(matches!(
+                prepare_call(&actor, call(json!({"file":"/tmp/mcp-source.json"}))).await,
+                Err(ToolLoop::PermissionReject { .. })
+            ));
+            drop(responder);
+
+            let recorded = captured_reqs.lock();
+            assert_eq!(recorded.len(), 2, "expected source-read + target-tool prompts");
+            let mut seen_ids = std::collections::HashSet::new();
+            for (req, live_keys) in recorded.iter() {
+                assert_eq!(req.session_id, parent_sid);
+                let id = req.tool_call.tool_call_id.0.as_ref();
+                assert!(
+                    id.starts_with(&format!("subagent:{child_sid}:permission:")),
+                    "prompt tool_call_id must use parent-correlated child key, got {id}"
+                );
+                assert!(
+                    live_keys.iter().any(|k| k == id),
+                    "parent PendingInteractions must hold the exact same correlated key `{id}` while prompt is live; saw {live_keys:?}"
+                );
+                seen_ids.insert(id.to_owned());
+                let meta = req
+                    .meta
+                    .as_ref()
+                    .and_then(|m| m.get(SUBAGENT_ATTRIBUTION_META_KEY))
+                    .expect("permission prompt must carry non-empty x.ai/subagent attribution");
+                assert_eq!(
+                    meta,
+                    &json!({
+                        "sessionId": child_sid,
+                        "subagentType": "researcher",
+                        "subagentDescription": "Read MCP input file",
+                    })
+                );
+            }
+            assert_eq!(
+                seen_ids.len(),
+                2,
+                "source-read and target-tool prompts on the same raw call id must get distinct call_instance keys"
+            );
+            assert!(
+                parent_pending.lock().unwrap().is_empty(),
+                "parent PendingInteractions must be empty once both prompts complete"
+            );
+
+            // Confirm PendingInteraction broadcasts also targeted parent_sid, never child_sid.
+            let mut pending_broadcasts = 0usize;
+            while let Ok(msg) = actor_gateway_rx.try_recv() {
+                if let xai_acp_lib::AcpClientMessage::ExtNotification(notif) = msg
+                    && notif.method.as_ref() == "x.ai/session_notification"
+                    && let Ok(parsed) =
+                        serde_json::from_str::<crate::extensions::notification::SessionNotification>(
+                            notif.params.get(),
+                        )
+                    && matches!(
+                        parsed.update,
+                        crate::extensions::notification::SessionUpdate::PendingInteraction { .. }
+                            | crate::extensions::notification::SessionUpdate::InteractionResolved { .. }
+                    )
+                {
+                    assert_eq!(parsed.session_id, parent_sid);
+                    pending_broadcasts += 1;
+                }
+            }
+            assert_eq!(pending_broadcasts, 4);
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn child_mcp_file_read_keeps_attribution_on_inherited_and_standalone_hubs() {
+    use xai_grok_workspace::permission::{
+        ClientType, PermissionHookTransport, spawn_permission_manager_with_pin,
+        types::{
+            PatternMode, PermissionConfig, PermissionRule, RuleAction,
+            SUBAGENT_ATTRIBUTION_META_KEY, ToolFilter,
+        },
+    };
+
+    #[derive(Default)]
+    struct Hub(parking_lot::Mutex<Vec<Value>>);
+
+    #[async_trait::async_trait]
+    impl PermissionHookTransport for Hub {
+        async fn request_permission(&self, payload: Value) -> Result<Value, String> {
+            let mut requests = self.0.lock();
+            requests.push(payload);
+            Ok(json!({"outcome": if requests.len() == 1 { "approve" } else { "reject" }}))
+        }
+    }
+
+    tokio::task::LocalSet::new().run_until(async {
+        for inherited in [true, false] {
+            let (mut actor, fs, _remote, _gateway) = fixture(false).await;
+            let root = acp::SessionId::new("root");
+            actor.startup_hints.is_subagent = true;
+            actor.startup_hints.parent_session_id = Some("immediate-parent".into());
+            actor.startup_hints.interaction_routing_session_id = Some(root.clone());
+            actor.startup_hints.subagent_type = Some("researcher".into());
+            actor.startup_hints.subagent_description = Some("Read source".into());
+            fs.files.set_file(
+                "/tmp/mcp-source.json",
+                br#"{"tool_name":"fixture__update","tool_input":{"body":"loaded"}}"#,
+            ).await;
+            let route = if inherited {
+                root.clone()
+            } else {
+                actor.startup_hints.interaction_session_id(&actor.session_info.id)
+            };
+            assert_eq!(route, root);
+            let hub = Arc::new(Hub::default());
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            let (manager, _events) = spawn_permission_manager_with_pin(
+                route,
+                xai_acp_lib::AcpAgentGatewaySender::new(tx),
+                xai_grok_paths::AbsPathBuf::new(PathBuf::from("/tmp")).unwrap(),
+                ClientType::Desktop,
+                Some(PermissionConfig::new(vec![PermissionRule {
+                    action: RuleAction::Ask,
+                    tool: ToolFilter::Any,
+                    pattern: None,
+                    pattern_mode: PatternMode::Glob,
+                }])),
+                vec![], vec![], false, None, true, None, Some(hub.clone()),
+            );
+            actor.permissions = if inherited {
+                manager.with_ceiling(xai_grok_workspace::permission::types::PermissionCapabilities::default_ask())
+            } else {
+                manager
+            };
+            assert!(matches!(
+                prepare_call(&actor, call(json!({"file":"/tmp/mcp-source.json"}))).await,
+                Err(ToolLoop::PermissionReject { .. })
+            ));
+            let requests = hub.0.lock();
+            assert_eq!(requests.len(), 2);
+            assert_eq!(requests[0]["tool_name"], "read_file");
+            assert_ne!(requests[0]["tool_call_id"], requests[1]["tool_call_id"]);
+            let child = actor.session_info.id.0.as_ref();
+            for request in requests.iter() {
+                assert!(request["tool_call_id"].as_str().unwrap().starts_with(&format!("subagent:{child}:permission:")));
+                assert_eq!(request["_meta"][SUBAGENT_ATTRIBUTION_META_KEY], json!({
+                    "sessionId": child, "subagentType": "researcher", "subagentDescription": "Read source",
+                }));
+            }
+        }
+    }).await;
+}

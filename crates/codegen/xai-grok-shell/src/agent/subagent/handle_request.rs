@@ -26,6 +26,7 @@ use xai_grok_tools::implementations::grok_build::task::types::ActiveAgentMessage
 use xai_grok_tools::implementations::grok_build::task::types::SubagentCapabilityModeExt;
 use xai_grok_tools::implementations::{grok_build, opencode};
 use xai_grok_tools::types::tool::ToolKind;
+use xai_grok_workspace::permission::types::PermissionCapabilities;
 pub(super) static SUBAGENTS_ACTIVE: xai_grok_telemetry::activity::ActivityGauge =
     xai_grok_telemetry::activity::ActivityGauge::work(
         xai_grok_telemetry::activity::SUBAGENTS_ACTIVE_KEY,
@@ -40,6 +41,37 @@ pub(super) fn agent_memory_scope_for_mode(
     mode: crate::config::MemoryMode,
 ) -> Option<xai_grok_agent::config::MemoryScope> {
     scope.filter(|_| !mode.is_v2())
+}
+
+pub(super) fn agent_memory_prompt(
+    scope: xai_grok_agent::config::MemoryScope,
+    name: &str,
+    cwd: &Path,
+) -> Option<String> {
+    use xai_grok_tools::util::markdown::MarkdownFile;
+
+    if Path::new(name).file_name()? != name {
+        return None;
+    }
+    let memory = scope.resolve_dir(name, cwd);
+    let root = if memory.is_project_scoped {
+        cwd.to_path_buf()
+    } else {
+        xai_grok_config::grok_home()
+    };
+    // A redirect of the agent directory itself must not redefine the boundary.
+    let approved = dunce::canonicalize(&root)
+        .ok()?
+        .join(memory.path.strip_prefix(&root).ok()?);
+    let content =
+        MarkdownFile::open(&approved, &memory.path.join("MEMORY.md"))?.read_prefix(25 * 1024)?;
+    let text = content.lines().take(200).collect::<Vec<_>>().join("\n");
+    (!text.is_empty()).then(|| {
+        format!(
+            "\n\n<agent-memory>\nMemory directory: {}\n\n{text}\n</agent-memory>",
+            memory.path.display()
+        )
+    })
 }
 const _: () = assert!(
     PARENT_ACK_SITES * PARENT_ACK_TIMEOUT.as_millis()
@@ -446,18 +478,17 @@ pub(crate) async fn run_shell_child(
                         .map(SubagentSetupFailure::meta_dir)
                 })
                 .and_then(|meta_dir| {
-                    durable_resume_source_from_meta(
-                        &meta_dir.join("meta.json"),
-                        &ctx.parent_session_id,
-                    )
+                    durable_resume_meta(&meta_dir.join("meta.json"), &ctx.parent_session_id)
                 })
                 .or_else(|| {
-                    durable_resume_source_for(&request.id, &ctx.parent_session_id, &ctx.parent_cwd)
+                    durable_resume_meta_for(&request.id, &ctx.parent_session_id, &ctx.parent_cwd)
                 })
+                .map(ResumeSourceData::from)
         }
         #[cfg(not(test))]
         {
-            durable_resume_source_for(&request.id, &ctx.parent_session_id, &ctx.parent_cwd)
+            durable_resume_meta_for(&request.id, &ctx.parent_session_id, &ctx.parent_cwd)
+                .map(ResumeSourceData::from)
         }
     } else if let Some(resume_id) = request
         .resume_from
@@ -477,9 +508,8 @@ pub(crate) async fn run_shell_child(
             }
             SubagentResumeLookup::Completed(info) => Some(ResumeSourceData::from(*info)),
             SubagentResumeLookup::Missing => {
-                match durable_resume_source_for(resume_id, &ctx.parent_session_id, &ctx.parent_cwd)
-                {
-                    Some(info) => Some(info),
+                match durable_resume_meta_for(resume_id, &ctx.parent_session_id, &ctx.parent_cwd) {
+                    Some(meta) => Some(ResumeSourceData::from(meta)),
                     None => {
                         let error = format!(
                             "Cannot resume from subagent '{resume_id}': not found. \
@@ -959,6 +989,13 @@ pub(crate) async fn run_shell_child(
         .runtime_overrides
         .spawn_depth
         .unwrap_or(ctx.parent_depth + 1);
+    if !request.owner.is_workflow() && child_depth > ctx.subagents_max_depth {
+        let error = format!(
+            "Subagent nesting depth {child_depth} exceeds maximum depth {}",
+            ctx.subagents_max_depth
+        );
+        return child_run_output(failure_result(&request, &error), completion_data, None);
+    }
     let tools_before_policy = definition.tool_config.tools.len();
     let allow_nested_subagents = child_depth < ctx.subagents_max_depth;
     xai_grok_subagent_resolution::apply_child_tool_policy(
@@ -989,9 +1026,64 @@ pub(crate) async fn run_shell_child(
             )
         });
     }
+    let is_plugin_agent = definition.plugin_name.is_some();
+    let yolo_policy_block = xai_grok_workspace::permission::resolution::yolo_disabled_by_policy();
+    let mut parent_caps = ctx.parent_permission_capabilities.unwrap_or_else(|| {
+        if ctx.yolo_mode {
+            PermissionCapabilities::bypass()
+        } else if let Some(mode) = ctx
+            .agent_config
+            .as_ref()
+            .and_then(|c| c.cli_agent_overrides.permission_mode.as_ref())
+        {
+            mode.capabilities()
+        } else {
+            PermissionCapabilities::default_ask()
+        }
+    });
+    if let Some(spawner_ceiling) = request.runtime_overrides.permission_ceiling {
+        parent_caps = parent_caps.intersect(spawner_ceiling);
+    }
+    let mut child_caps = definition.child_permission_ceiling();
+    if is_plugin_agent {
+        child_caps = child_caps.intersect(PermissionMode::Default.capabilities());
+    }
+    let mut effective_permission_caps = parent_caps.intersect(child_caps);
+    if yolo_policy_block.is_some() {
+        effective_permission_caps = effective_permission_caps.without_bypass();
+    }
+    let agent_permission_mode = resolve_subagent_permission_mode(
+        PermissionMode::from_capabilities(effective_permission_caps),
+        is_plugin_agent,
+        yolo_policy_block,
+    );
+    if agent_permission_mode != definition.permission_mode {
+        if is_plugin_agent {
+            tracing::warn!(
+                agent = %definition.name,
+                plugin = ?definition.plugin_name,
+                "ignoring escalating permissionMode on plugin agent (not supported for security)"
+            );
+        } else if yolo_policy_block.is_some()
+            && definition.permission_mode == PermissionMode::BypassPermissions
+        {
+            tracing::warn!(
+                agent = %definition.name,
+                "ignoring subagent permissionMode=bypassPermissions: always-approve disabled by managed policy"
+            );
+        }
+    }
+    definition.permission_mode = agent_permission_mode;
+    definition.permission_capabilities_ceiling = Some(effective_permission_caps);
+
+    let ceiling = SubagentInheritedCeiling {
+        capability_mode: effective_runtime.capability_mode,
+        permission_ceiling: Some(effective_permission_caps),
+    };
     if let Some(validated) = super::mod_adapter::detect(&definition, &ctx) {
         return super::mod_adapter::run(super::mod_adapter::Dispatch {
             validated,
+            ceiling,
             request,
             ctx,
             completion_data,
@@ -1287,6 +1379,8 @@ pub(crate) async fn run_shell_child(
         InitialContextSource::Resumed => "resumed",
     };
     let subagent_meta = SubagentMeta {
+        spawn_depth: Some(child_depth),
+        ceiling,
         subagent_id: subagent_id.clone(),
         attempt_id: attempt_id.clone(),
         parent_session_id: ctx.parent_session_id.clone(),
@@ -1565,27 +1659,6 @@ pub(crate) async fn run_shell_child(
         effective_sampling_config.attribution_callback.clone();
     let agent_memory_scope = agent_memory_scope_for_mode(definition.memory, ctx.memory_mode);
     let agent_name_for_memory = definition.name.clone();
-    let is_plugin_agent = definition.plugin_name.is_some();
-    let yolo_policy_block = xai_grok_workspace::permission::resolution::yolo_disabled_by_policy();
-    let agent_permission_mode = resolve_subagent_permission_mode(
-        definition.permission_mode.clone(),
-        is_plugin_agent,
-        yolo_policy_block,
-    );
-    if agent_permission_mode != definition.permission_mode {
-        if is_plugin_agent {
-            tracing::warn!(
-                agent = %definition.name,
-                plugin = ?definition.plugin_name,
-                "ignoring permissionMode on plugin agent (not supported for security)"
-            );
-        } else {
-            tracing::warn!(
-                agent = %definition.name,
-                "ignoring subagent permissionMode=bypassPermissions: always-approve disabled by managed policy"
-            );
-        }
-    }
     if let Some(scope) = agent_memory_scope {
         let memory_tools: Vec<xai_grok_tools::registry::types::ToolConfig> = vec![
             (&grok_build::ReadFileTool).into(),
@@ -1597,32 +1670,14 @@ pub(crate) async fn run_shell_child(
                 definition.tool_config.tools.push(tc);
             }
         }
-        let resolved_mem = scope.resolve_dir(&agent_name_for_memory, &ctx.parent_cwd);
-        let memory_dir = &resolved_mem.path;
-        let memory_md = memory_dir.join("MEMORY.md");
-        if memory_md.is_file()
-            && let Ok(content) = std::fs::read_to_string(&memory_md)
+        if let Some(injection) = agent_memory_prompt(scope, &agent_name_for_memory, &ctx.parent_cwd)
         {
-            const MAX_LINES: usize = 200;
-            const MAX_BYTES: usize = 25 * 1024;
-            let truncated: String = content
-                .lines()
-                .take(MAX_LINES)
-                .collect::<Vec<_>>()
-                .join("\n");
-            let truncated =
-                xai_grok_tools::util::truncate::truncate_str(&truncated, MAX_BYTES).to_string();
-            if !truncated.is_empty() {
-                let injection = format!(
-                    "\n\n<agent-memory>\nMemory directory: {}\n\n{truncated}\n</agent-memory>",
-                    memory_dir.display()
-                );
-                definition.prompt_body =
-                    Some(definition.prompt_body.unwrap_or_default() + injection.as_str());
-            }
+            definition
+                .prompt_body
+                .get_or_insert_default()
+                .push_str(&injection);
         }
     }
-    let is_plugin_agent = definition.plugin_name.is_some();
     if let Some(ref hooks_config) = definition.hooks {
         if is_plugin_agent {
             tracing::warn!(
@@ -1794,9 +1849,35 @@ pub(crate) async fn run_shell_child(
         crate::session::StartupHints {
             inherited_prefix_len: Some(inherited_prefix_len),
             is_subagent: true,
+            is_native_agent_child: request.runtime_overrides.native_agent.is_some(),
             non_interactive: ctx.parent_non_interactive,
             parent_session_id: Some(ctx.parent_session_id.clone()),
-            subagent_type: Some(request.subagent_type.clone()),
+            subagent_type: Some(
+                if !request.subagent_type.trim().is_empty() {
+                    request.subagent_type.clone()
+                } else {
+                    definition.name.clone()
+                },
+            ),
+            subagent_description: Some(
+                if !request.description.trim().is_empty() {
+                    request.description.clone()
+                } else if !definition.description.trim().is_empty() {
+                    definition.description.clone()
+                } else if !request.subagent_type.trim().is_empty() {
+                    request.subagent_type.clone()
+                } else {
+                    definition.name.clone()
+                },
+            ),
+            permission_ceiling: Some(effective_permission_caps),
+            parent_pending_interactions: ctx.parent_pending_interactions.clone(),
+            interaction_routing_session_id: ctx.interaction_routing_session_id.clone().or_else(
+                || {
+                    (!ctx.parent_session_id.is_empty())
+                        .then(|| acp::SessionId::new(ctx.parent_session_id.clone()))
+                },
+            ),
             preserve_inherited_system: verbatim_mirror_fork,
             parent_cwd: Some(ctx.parent_cwd.clone()),
             defer_history_install: is_wake,
@@ -1872,11 +1953,7 @@ pub(crate) async fn run_shell_child(
         ctx.managed_mcp_state.clone(),
         ctx.managed_mcp_proxy_base_url.clone(),
         effective_model_id,
-        ctx.yolo_mode
-            || matches!(
-                agent_permission_mode,
-                xai_grok_agent::config::PermissionMode::BypassPermissions
-            ),
+        effective_permission_caps.allow_bypass,
         false,
         None,
         ctx.inference_idle_timeout_secs,
@@ -1892,7 +1969,7 @@ pub(crate) async fn run_shell_child(
         agent_message_sender,
         ctx.goal_enabled,
         ctx.background_workflows_enabled,
-        true,
+        allow_nested_subagents,
         ctx.subagents_max_depth,
         ctx.workflow_max_concurrent_agents,
         ctx.media_gen_batch_limits,
@@ -2068,11 +2145,7 @@ pub(crate) async fn run_shell_child(
                         .clone(),
                 }),
             };
-            let promoted = if is_wake {
-                reporter.started_deferred(child).await
-            } else {
-                reporter.started(child).await
-            };
+            let promoted = reporter.started_with_ceiling(child, ceiling, is_wake).await;
             if !promoted {
                 drop(release);
                 false

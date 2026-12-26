@@ -375,6 +375,7 @@ impl xai_tool_runtime::Tool for TaskTool {
             parent_session_id,
             parent_prompt_id,
             foreground_wait,
+            inherited_ceiling,
         ) = {
             let res = resources.lock().await;
 
@@ -413,6 +414,10 @@ impl xai_tool_runtime::Tool for TaskTool {
                 .map(|p| p.0.clone())
                 .filter(|prompt_id| !prompt_id.is_empty());
             let foreground_wait = res.get::<SubagentForegroundWait>().cloned();
+            let inherited_ceiling = res
+                .get::<SubagentInheritedCeiling>()
+                .copied()
+                .unwrap_or_default();
 
             (
                 depth,
@@ -426,6 +431,7 @@ impl xai_tool_runtime::Tool for TaskTool {
                 parent_session_id,
                 parent_prompt_id,
                 foreground_wait,
+                inherited_ceiling,
             )
         };
 
@@ -659,8 +665,13 @@ impl xai_tool_runtime::Tool for TaskTool {
                 reasoning_effort: effort,
                 persona: None,
                 // JSON cannot set this field. Compat-harness adapters still
-                // populate it in-process; model-facing spawns stay `None`.
-                capability_mode: input.capability_mode,
+                // populate it in-process; intersect with any inherited spawner ceiling so nested
+                // spawns cannot widen beyond their immediate spawner.
+                capability_mode: intersect_capability_modes(
+                    input.capability_mode,
+                    inherited_ceiling.capability_mode,
+                ),
+                permission_ceiling: inherited_ceiling.permission_ceiling,
                 isolation: input.isolation,
                 // Model-issued `task` spawns never override the harness; the
                 // parent agent decides the flavor (the `/goal` harness override
@@ -700,9 +711,16 @@ impl xai_tool_runtime::Tool for TaskTool {
                         .unwrap_or_else(|| "Agent could not be started".to_owned()),
                 ));
             }
+            let task_name = result.native_task_name.unwrap_or_else(|| {
+                if native.task_name.starts_with("/root/") {
+                    native.task_name.clone()
+                } else {
+                    format!("/root/{}", native.task_name)
+                }
+            });
             return Ok(ToolOutput::Dynamic(
                 serde_json::json!({
-                    "task_name": format!("/root/{}", native.task_name),
+                    "task_name": task_name,
                     "agent_id": result.subagent_id,
                 })
                 .into(),
@@ -3884,7 +3902,7 @@ mod tests {
             xai_tool_runtime::Tool::run(
                 &crate::implementations::grok_build::native_agents::FollowupTaskTool,
                 test_ctx(native_v2_resources(backend).into_shared()),
-                crate::implementations::grok_build::native_agents::MessageInput {
+                crate::implementations::grok_build::native_agents::FollowupTaskInput {
                     target: "/root/worker".to_string(),
                     message: "more work".to_string(),
                 },

@@ -1,7 +1,6 @@
 use std::collections::BTreeSet;
 
 use xai_grok_sampling_types::ToolSpec;
-use xai_grok_tools::implementations::grok_build::V2_COLLABORATION_TOOL_NAMES;
 use xai_grok_tools::types::tool::ToolKind;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -12,8 +11,29 @@ pub(super) enum ChildToolProjection {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ChildMessagingGrant {
-    Granted,
     Ungranted,
+    Granted,
+    TeamCoordination,
+    Both,
+}
+
+impl ChildMessagingGrant {
+    pub(super) fn from_flags(active_agent_message: bool, team_coordination: bool) -> Self {
+        match (active_agent_message, team_coordination) {
+            (false, false) => Self::Ungranted,
+            (true, false) => Self::Granted,
+            (false, true) => Self::TeamCoordination,
+            (true, true) => Self::Both,
+        }
+    }
+
+    pub(super) fn allows_active_agent_message(self) -> bool {
+        matches!(self, Self::Granted | Self::Both)
+    }
+
+    pub(super) fn allows_team_coordination(self) -> bool {
+        matches!(self, Self::TeamCoordination | Self::Both)
+    }
 }
 
 pub(super) fn child_safe_tool_specs(
@@ -22,22 +42,19 @@ pub(super) fn child_safe_tool_specs(
     messaging_grant: ChildMessagingGrant,
     kind_for_name: impl Fn(&str) -> Option<ToolKind>,
 ) -> Vec<ToolSpec> {
-    // Unknown names are parent-only capabilities; granted messaging exempts only the active-message kind.
-    // v2 collaboration tools share that kind and stay available to children.
+    // Unknown names are parent-only capabilities. Both `ActiveAgentMessage` and
+    // `TeamCoordination` require explicit per-capability grants; no tool name is
+    // unconditionally whitelisted across the child boundary.
     match projection {
         ChildToolProjection::Rebuilt | ChildToolProjection::VerbatimMirror => specs
             .into_iter()
-            .filter(|spec| {
-                if V2_COLLABORATION_TOOL_NAMES.contains(&spec.name.as_str()) {
-                    return true;
-                }
-                match kind_for_name(&spec.name) {
-                    Some(ToolKind::ActiveAgentMessage) => {
-                        messaging_grant == ChildMessagingGrant::Granted
-                    }
-                    Some(_) => true,
-                    None => false,
-                }
+            .filter(|spec| match kind_for_name(&spec.name) {
+                Some(ToolKind::ActiveAgentMessage) => messaging_grant.allows_active_agent_message(),
+                Some(ToolKind::TeamCoordination) => messaging_grant.allows_team_coordination(),
+                // Subagents never expose interactive ask-user tools on their wire.
+                Some(ToolKind::AskUser) => false,
+                Some(_) => true,
+                None => false,
             })
             .collect(),
     }

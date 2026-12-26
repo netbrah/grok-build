@@ -35,6 +35,39 @@ fn test_snapshot(
     terminal_snapshot(request, result, None, None, 0)
 }
 #[test]
+fn agent_memory_prompt_is_bounded_at_lines_and_utf8_boundaries() {
+    use xai_grok_agent::config::MemoryScope;
+    let temp = tempfile::tempdir().unwrap();
+    let scope = MemoryScope::Project;
+    let dir = scope.resolve_dir("worker", temp.path()).path;
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("MEMORY.md");
+    let read = || super::handle_request::agent_memory_prompt(scope, "worker", temp.path());
+    let prefix = "x".repeat(25 * 1024 - 1);
+    std::fs::write(&path, format!("{prefix}éextra")).unwrap();
+    assert!(read().unwrap().ends_with(&format!("{prefix}\n</agent-memory>")));
+    std::fs::write(&path, "entry\n".repeat(201)).unwrap();
+    assert_eq!(read().unwrap().matches("entry\n").count(), 200);
+}
+#[cfg(unix)]
+#[test]
+fn agent_memory_rejects_redirected_files_and_directories() {
+    use std::os::unix::fs::symlink;
+    use xai_grok_agent::config::MemoryScope;
+    let temp = tempfile::tempdir().unwrap();
+    let scope = MemoryScope::Local;
+    let other = scope.resolve_dir("other", temp.path()).path;
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(other.join("MEMORY.md"), "other agent").unwrap();
+    let dir = scope.resolve_dir("worker", temp.path()).path;
+    std::fs::create_dir_all(&dir).unwrap();
+    symlink(other.join("MEMORY.md"), dir.join("MEMORY.md")).unwrap();
+    symlink(&other, scope.resolve_dir("alias", temp.path()).path).unwrap();
+    for name in ["worker", "alias", "worker/../other"] {
+        assert!(super::handle_request::agent_memory_prompt(scope, name, temp.path()).is_none());
+    }
+}
+#[test]
 fn v2_disables_legacy_agent_memory_scope() {
     let scope = Some(xai_grok_agent::config::MemoryScope::Project);
     assert_eq!(
@@ -581,7 +614,17 @@ async fn subagent_inherits_session_cli_overrides() {
             Some(["web_search".into(), "write".into()].as_slice())
         );
     assert_eq!(def.disallowed_tools, vec!["write"]);
-    assert_eq!(def.permission_mode, PermissionMode::AcceptEdits);
+    // T13: parent AcceptEdits override MUST NOT erase the child's Plan ceiling.
+    assert_eq!(def.permission_mode, PermissionMode::Plan);
+    assert_eq!(
+        def.permission_capabilities_ceiling,
+        Some(xai_grok_workspace::permission::types::PermissionCapabilities::plan_only())
+    );
+
+    // An unconstrained general-purpose subagent still inherits the parent session's AcceptEdits override.
+    let gp = resolve_agent_definition("general-purpose", &ctx)
+        .expect("general-purpose resolves");
+    assert_eq!(gp.permission_mode, PermissionMode::AcceptEdits);
 }
 #[test]
 fn subagent_bypass_permission_mode_gated_by_policy_pin() {

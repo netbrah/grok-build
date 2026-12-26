@@ -4,10 +4,10 @@ use crate::implementations::grok_build::task::backend::{ChannelBackend, Subagent
 use crate::implementations::grok_build::task::types::{
     ActiveAgentMessageDelivery, ActiveAgentMessageOperation, ActiveAgentMessageOutcome,
     ActiveAgentMessageRequest, ActiveAgentMessageSource, ActiveMessageTarget, AgentMailboxIdentity,
-    AgentMailboxMessage, AgentMailboxMessageKind, AgentMessageDeliveryStatus, AgentMessageSender,
-    HandedOffForegroundSubagent, NativeAgentMessage, NativeAgentOperation, NativeAgentRecord,
-    NativeAgentSpawn, SubagentCancelRequest, SubagentClearUsageNotAppliedRequest,
-    SubagentCompletionsRequest, SubagentListActiveRequest, SubagentLoopUnitActiveRequest,
+    AgentMailboxMessage, AgentMailboxMessageKind, AgentMessageSender, HandedOffForegroundSubagent,
+    NativeAgentMessage, NativeAgentOperation, NativeAgentRecord, NativeAgentSpawn,
+    SubagentCancelRequest, SubagentClearUsageNotAppliedRequest, SubagentCompletionsRequest,
+    SubagentInheritedCeiling, SubagentListActiveRequest, SubagentLoopUnitActiveRequest,
     SubagentMarkUsageNotAppliedRequest, SubagentOutstandingReply, SubagentOutstandingRequest,
     SubagentOwner, SubagentRegistryCounts, SubagentRequest, SubagentSnapshotStatus,
     SubagentWaitPromptDrainedRequest,
@@ -114,9 +114,10 @@ pub(in crate::implementations::grok_build::task::coordinator) struct RunnerBehav
     pub(in crate::implementations::grok_build::task::coordinator) wait_after_cancel: bool,
     pub(in crate::implementations::grok_build::task::coordinator) hold_terminal_publication: bool,
     pub(in crate::implementations::grok_build::task::coordinator) hold_failed_wake_teardown: bool,
-    /// Type returned for a resume source that is not in the completed map.
-    pub(in crate::implementations::grok_build::task::coordinator) durable_resume_type:
-        Option<&'static str>,
+    pub(in crate::implementations::grok_build::task::coordinator) durable_resume_metadata:
+        Option<fn(&str) -> DurableResumeMetadata>,
+    pub(in crate::implementations::grok_build::task::coordinator) resolve_ceiling:
+        Option<fn(&SubagentRequest) -> SubagentInheritedCeiling>,
 }
 
 struct TestRunner {
@@ -158,6 +159,7 @@ impl ChildRunner for TestRunner {
             reject_wake_after_deferred_start,
             wait_after_cancel,
             hold_failed_wake_teardown,
+            resolve_ceiling,
             ..
         } = self.behavior;
         let mut start = self.start.subscribe();
@@ -287,11 +289,12 @@ impl ChildRunner for TestRunner {
             let rejects_deferred_start = reject_wake_after_deferred_start
                 && wake_agent_id.is_some()
                 && request.prompt == "first wake";
-            let promoted = if rejects_deferred_start {
-                reporter.started_deferred(child).await
-            } else {
-                reporter.started(child).await
-            };
+            let ceiling = resolve_ceiling
+                .map(|resolve| resolve(&request))
+                .unwrap_or_default();
+            let promoted = reporter
+                .started_with_ceiling(child, ceiling, rejects_deferred_start)
+                .await;
             if !promoted {
                 return ChildRunOutput {
                     result: cancelled_result(&request),
@@ -359,8 +362,14 @@ impl ChildRunner for TestRunner {
         Box::pin(std::future::ready(SubagentDescribeOutcome::Unavailable))
     }
 
-    fn durable_resume_type(&self, _resume_id: &str, _parent_session_id: &str) -> Option<String> {
-        self.behavior.durable_resume_type.map(str::to_owned)
+    fn durable_resume_metadata(
+        &self,
+        resume_id: &str,
+        _parent_session_id: &str,
+    ) -> Option<DurableResumeMetadata> {
+        self.behavior
+            .durable_resume_metadata
+            .map(|load| load(resume_id))
     }
 
     fn supports_wake(&self) -> bool {
@@ -2142,7 +2151,11 @@ async fn queued_resume_inherits_the_source_type_before_admission() {
 async fn queued_resume_inherits_a_durable_source_type_before_admission() {
     let mut harness = harness_with_options(
         RunnerBehavior {
-            durable_resume_type: Some("explore"),
+            durable_resume_metadata: Some(|_| DurableResumeMetadata {
+                subagent_type: "explore".into(),
+                spawn_depth: None,
+                ceiling: Default::default(),
+            }),
             ..Default::default()
         },
         limited(1, LimitBehavior::Queue),
@@ -2993,10 +3006,9 @@ async fn nested_spawner_can_query_and_cancel_queued_grandchild() {
     let (config, mut notices) = limited_with_sink(1, LimitBehavior::Queue);
     let mut harness = harness_with_config(false, config);
     let child_backend = spawn_child(&mut harness, false).await;
-    let grandchild = tokio::spawn({
-        let backend = child_backend.clone();
-        async move { backend.spawn(request("grandchild", true), None).await }
-    });
+    let (registered, grandchild) =
+        spawn_noting_registration(child_backend.clone(), request("grandchild", true));
+    registered.await.expect("background registration");
     // Admission is keyed to the root: its one slot is held by the spawner.
     let notice = notices.recv().await.expect("queued notice");
     assert_eq!(
@@ -3107,6 +3119,47 @@ async fn nested_spawner_resume_of_grandchild_is_reparented_and_reachable() {
         .await
         .expect("spawner reaches g2");
     assert_eq!(inspection.resumed_from.as_deref(), Some("grandchild"));
+    harness.actor.abort();
+}
+
+#[tokio::test]
+async fn ordinary_task_resume_preserves_recorded_depth_and_falls_back_to_spawner() {
+    let mut harness = harness_with_options(
+        RunnerBehavior {
+            durable_resume_metadata: Some(|id| DurableResumeMetadata {
+                subagent_type: "disk-type".into(),
+                spawn_depth: (id == "disk").then_some(2),
+                ceiling: Default::default(),
+            }),
+            ..Default::default()
+        },
+        CoordinatorConfig::default(),
+    );
+    let child = spawn_child(&mut harness, false).await;
+    let grandchild = spawn_nested(&mut harness, &child, request("memory", true)).await;
+    assert_eq!(harness.started.recv().await.as_deref(), Some("memory"));
+    harness.finish_one.send("memory".into()).unwrap();
+    assert!(grandchild.await.unwrap().unwrap().success);
+
+    let root = parent_backend(&harness);
+    for (backend, source, expected_type) in [
+        (&root, "memory", "explore"),
+        (&root, "disk", "disk-type"),
+        (&child, "legacy", "disk-type"),
+    ] {
+        let id = format!("resume-{source}");
+        let mut resume = request(&id, true);
+        resume.subagent_type = "general-purpose".into();
+        resume.resume_from = Some(source.into());
+        let (registered, run) = spawn_noting_registration(backend.clone(), resume);
+        registered.await.unwrap();
+        let resumed = harness.requests.recv().await.unwrap();
+        assert_eq!(resumed.subagent_type, expected_type);
+        assert_eq!(resumed.runtime_overrides.spawn_depth, Some(2), "{source}");
+        assert_eq!(harness.started.recv().await.as_ref(), Some(&id));
+        harness.finish_one.send(id).unwrap();
+        assert!(run.await.unwrap().unwrap().success);
+    }
     harness.actor.abort();
 }
 
@@ -4602,232 +4655,4 @@ fn mailbox_message(
         created_at_ms: 1,
         native: None,
     }
-}
-
-fn followup_message(
-    id: &str,
-    identity: &AgentMailboxIdentity,
-    target: &str,
-    body: &str,
-) -> AgentMailboxMessage {
-    AgentMailboxMessage {
-        kind: AgentMailboxMessageKind::FollowupTask,
-        ..mailbox_message(id, identity, target, body)
-    }
-}
-
-// Provenance: open-grok@240c99c9 task/coordinator_tests.rs:2127 (fifo-deliver).
-// ADAPTATION: `spawn(request, None)` two-arg WT channel.
-#[tokio::test]
-async fn team_mailbox_lists_pending_child_and_delivers_fifo() {
-    let mut harness = harness(true, std::time::Duration::from_secs(60));
-    let backend = harness.backend.clone();
-    let spawn = tokio::spawn(async move { backend.spawn(request("mail-child", true), None).await });
-    let _ = harness.requests.recv().await.expect("spawn request");
-
-    let root = mailbox_identity("parent", "parent");
-    let roster = harness.backend.list_agents(root.clone()).await;
-    assert_eq!(roster.team_scope_id, "parent");
-    assert!(roster.agents.iter().any(|agent| {
-        agent.agent_id == "mail-child" && !agent.is_root && agent.status == "pending"
-    }));
-
-    for (id, body) in [("m1", "first"), ("m2", "second")] {
-        let output = harness
-            .backend
-            .send_agent_message(
-                root.clone(),
-                "mail-child",
-                mailbox_message(id, &root, "mail-child", body),
-            )
-            .await
-            .expect("message accepted");
-        assert_eq!(output.status, AgentMessageDeliveryStatus::Queued);
-    }
-
-    let child = mailbox_identity("parent", "mail-child");
-    let inbox = harness.backend.wait_agent_messages(child, 0).await;
-    assert!(!inbox.timed_out);
-    assert_eq!(
-        inbox
-            .messages
-            .iter()
-            .map(|message| message.body.as_str())
-            .collect::<Vec<_>>(),
-        vec!["first", "second"]
-    );
-
-    spawn.abort();
-    harness.actor.abort();
-}
-
-// Provenance: open-grok@240c99c9 task/coordinator_tests.rs:2172 (steer-live).
-// ADAPTATION: `spawn(request, None)` two-arg WT channel.
-#[tokio::test]
-async fn team_mailbox_steers_active_child_live() {
-    let mut harness = harness(false, std::time::Duration::from_secs(60));
-    let backend = harness.backend.clone();
-    let spawn =
-        tokio::spawn(async move { backend.spawn(request("steer-child", true), None).await });
-    let _ = harness.requests.recv().await.expect("spawn request");
-    assert_eq!(
-        harness.started.recv().await.expect("child started"),
-        "steer-child"
-    );
-
-    let root = mailbox_identity("parent", "parent");
-    let output = harness
-        .backend
-        .send_agent_message(
-            root.clone(),
-            "steer-child",
-            mailbox_message("m1", &root, "steer-child", "stop work"),
-        )
-        .await
-        .expect("message accepted");
-    assert_eq!(output.status, AgentMessageDeliveryStatus::Delivered);
-
-    let delivered = harness.followups.recv().await.expect("live delivery");
-    assert_eq!(delivered.body, "stop work");
-    assert_eq!(delivered.kind, AgentMailboxMessageKind::Message);
-
-    // Nothing lingers in the mailbox after a live delivery.
-    let child = mailbox_identity("parent", "steer-child");
-    let inbox = harness.backend.wait_agent_messages(child, 0).await;
-    assert!(inbox.messages.is_empty());
-
-    spawn.abort();
-    harness.actor.abort();
-}
-
-// Provenance: open-grok@240c99c9 task/coordinator_tests.rs:2211 (queued flush).
-// ADAPTATION: `spawn(request, None)` two-arg WT channel.
-#[tokio::test]
-async fn queued_mail_flushes_when_pending_child_starts() {
-    let mut harness = harness(true, std::time::Duration::from_secs(60));
-    let backend = harness.backend.clone();
-    let spawn =
-        tokio::spawn(async move { backend.spawn(request("flush-child", true), None).await });
-    let _ = harness.requests.recv().await.expect("spawn request");
-
-    let root = mailbox_identity("parent", "parent");
-    for message in [
-        mailbox_message("m1", &root, "flush-child", "first"),
-        followup_message("f1", &root, "flush-child", "later task"),
-        mailbox_message("m2", &root, "flush-child", "second"),
-    ] {
-        let output = harness
-            .backend
-            .send_agent_message(root.clone(), "flush-child", message)
-            .await
-            .expect("message accepted");
-        assert_eq!(output.status, AgentMessageDeliveryStatus::Queued);
-    }
-
-    let _ = harness.start.send(());
-    assert_eq!(
-        harness.started.recv().await.expect("child started"),
-        "flush-child"
-    );
-
-    let first = harness.followups.recv().await.expect("first flushed");
-    let second = harness.followups.recv().await.expect("second flushed");
-    assert_eq!(
-        [first.body.as_str(), second.body.as_str()],
-        ["first", "second"]
-    );
-
-    // The follow-up task did not flush; it waits in the mailbox.
-    let child = mailbox_identity("parent", "flush-child");
-    let inbox = harness.backend.wait_agent_messages(child, 0).await;
-    assert_eq!(
-        inbox
-            .messages
-            .iter()
-            .map(|message| message.body.as_str())
-            .collect::<Vec<_>>(),
-        vec!["later task"]
-    );
-
-    spawn.abort();
-    harness.actor.abort();
-}
-
-// Provenance: open-grok@240c99c9 task/coordinator_tests.rs:2263 (followup queue).
-// ADAPTATION: `spawn(request, None)` two-arg WT channel.
-#[tokio::test]
-async fn followup_task_queues_mail_for_active_child() {
-    let mut harness = harness(false, std::time::Duration::from_secs(60));
-    let backend = harness.backend.clone();
-    let spawn = tokio::spawn(async move { backend.spawn(request("busy-child", true), None).await });
-    let _ = harness.requests.recv().await.expect("spawn request");
-    assert_eq!(
-        harness.started.recv().await.expect("child started"),
-        "busy-child"
-    );
-
-    let root = mailbox_identity("parent", "parent");
-    let output = harness
-        .backend
-        .send_agent_message(
-            root.clone(),
-            "busy-child",
-            followup_message("f1", &root, "busy-child", "next task"),
-        )
-        .await
-        .expect("message accepted");
-    assert_eq!(output.status, AgentMessageDeliveryStatus::Queued);
-
-    // No live delivery happened; the child drains it via wait_agent.
-    assert!(harness.followups.try_recv().is_err());
-    let child = mailbox_identity("parent", "busy-child");
-    let inbox = harness.backend.wait_agent_messages(child, 0).await;
-    assert_eq!(
-        inbox
-            .messages
-            .iter()
-            .map(|message| message.body.as_str())
-            .collect::<Vec<_>>(),
-        vec!["next task"]
-    );
-
-    spawn.abort();
-    harness.actor.abort();
-}
-
-// Provenance: open-grok@240c99c9 task/coordinator_tests.rs:2303 (foreign/self).
-// ADAPTATION: `spawn(request, None)` two-arg WT channel.
-#[tokio::test]
-async fn team_mailbox_rejects_foreign_scope_and_self_send() {
-    let mut harness = harness(true, std::time::Duration::from_secs(60));
-    let backend = harness.backend.clone();
-    let spawn = tokio::spawn(async move { backend.spawn(request("mail-child", true), None).await });
-    let _ = harness.requests.recv().await.expect("spawn request");
-
-    let foreign = mailbox_identity("foreign-parent", "foreign-parent");
-    let error = harness
-        .backend
-        .send_agent_message(
-            foreign.clone(),
-            "mail-child",
-            mailbox_message("foreign", &foreign, "mail-child", "no"),
-        )
-        .await
-        .expect_err("foreign team must not address child");
-    assert!(error.contains("not found"));
-
-    let root = mailbox_identity("parent", "parent");
-    let error = harness
-        .backend
-        .send_agent_message(
-            root.clone(),
-            "root",
-            mailbox_message("self", &root, "root", "loop"),
-        )
-        .await
-        .expect_err("self send must fail");
-    assert!(error.contains("itself"));
-
-    spawn.abort();
-    harness.actor.abort();
 }

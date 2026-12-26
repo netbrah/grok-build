@@ -246,6 +246,55 @@ pub struct NativeAgentsEnabled(pub bool);
 
 register_resource!("grok_build", "NativeAgentsEnabled", NativeAgentsEnabled);
 
+/// Intersect two optional capability modes so a nested spawn can never widen past its spawner's
+/// capability ceiling.
+pub fn intersect_capability_modes(
+    requested: Option<SubagentCapabilityMode>,
+    ceiling: Option<SubagentCapabilityMode>,
+) -> Option<SubagentCapabilityMode> {
+    use SubagentCapabilityMode as Mode;
+    match (requested, ceiling) {
+        (None, None) => None,
+        (Some(mode), None) | (None, Some(mode)) => Some(mode),
+        (Some(Mode::All), Some(mode)) | (Some(mode), Some(Mode::All)) => Some(mode),
+        (Some(Mode::ReadOnly), Some(_)) | (Some(_), Some(Mode::ReadOnly)) => Some(Mode::ReadOnly),
+        (Some(Mode::ReadWrite), Some(Mode::ReadWrite)) => Some(Mode::ReadWrite),
+        (Some(Mode::Execute), Some(Mode::Execute)) => Some(Mode::Execute),
+        (Some(Mode::ReadWrite), Some(Mode::Execute))
+        | (Some(Mode::Execute), Some(Mode::ReadWrite)) => Some(Mode::ReadOnly),
+    }
+}
+
+/// Inherited capability and permission ceiling seeded into a child session's `ToolBridge` resources
+/// so nested spawns (`depth >= 2`) cannot escape their immediate spawner's ceiling after
+/// `reparent_nested_spawn` re-keys `parent_session_id` to the root session.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SubagentInheritedCeiling {
+    pub capability_mode: Option<SubagentCapabilityMode>,
+    pub permission_ceiling: Option<xai_grok_permission_rules::types::PermissionCapabilities>,
+}
+
+impl SubagentInheritedCeiling {
+    pub(super) fn intersect(self, other: Self) -> Self {
+        Self {
+            capability_mode: intersect_capability_modes(
+                self.capability_mode,
+                other.capability_mode,
+            ),
+            permission_ceiling: match (self.permission_ceiling, other.permission_ceiling) {
+                (Some(a), Some(b)) => Some(a.intersect(b)),
+                (a, b) => a.or(b),
+            },
+        }
+    }
+}
+
+register_resource!(
+    "grok_build",
+    "SubagentInheritedCeiling",
+    SubagentInheritedCeiling
+);
+
 /// `Message` is the steering channel: it is pushed into the recipient session
 /// live (a running turn consumes it at an interjection boundary; an idle
 /// recipient starts an agent-message turn). `FollowupTask` is the passive
@@ -365,6 +414,9 @@ pub struct NativeAgentRecord {
     pub cwd: Option<String>,
     #[serde(default)]
     pub mailbox: Vec<AgentMailboxMessage>,
+    /// All follow-ups held for one restart share the intersection of their senders' authority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued_followup_ceiling: Option<SubagentInheritedCeiling>,
 }
 
 #[derive(Debug)]
@@ -426,23 +478,6 @@ pub enum AgentMessageDeliveryStatus {
     Rejected,
 }
 
-#[derive(
-    Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
-)]
-pub struct AgentMessageSendOutput {
-    pub message_id: String,
-    pub target_agent_id: String,
-    pub status: AgentMessageDeliveryStatus,
-}
-
-#[derive(
-    Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
-)]
-pub struct WaitAgentMessagesOutput {
-    pub messages: Vec<AgentMailboxMessage>,
-    pub timed_out: bool,
-}
-
 #[derive(Debug, Clone, Default)]
 pub struct SubagentRuntimeOverrides {
     /// Native (named) v2 spawn parameters; `None` for every v1 spawn.
@@ -457,6 +492,9 @@ pub struct SubagentRuntimeOverrides {
     pub persona: Option<String>,
     /// Capability mode controlling tool access.
     pub capability_mode: Option<SubagentCapabilityMode>,
+    /// Inherited permission capability ceiling propagated from the immediate spawner across
+    /// nested spawns (`depth >= 2`) so grandchildren cannot widen back to root authority.
+    pub permission_ceiling: Option<xai_grok_permission_rules::types::PermissionCapabilities>,
     /// Isolation mode for child execution environment.
     /// `None` means "use role/persona default" (which itself defaults to `None`/shared workspace).
     pub isolation: Option<SubagentIsolationMode>,
@@ -469,6 +507,21 @@ pub struct SubagentRuntimeOverrides {
     pub output_token_budget: Option<u64>,
     pub output_schema: Option<serde_json::Value>,
     pub loop_task_id: Option<String>,
+}
+
+impl SubagentRuntimeOverrides {
+    pub(super) fn ceiling(&self) -> SubagentInheritedCeiling {
+        SubagentInheritedCeiling {
+            capability_mode: self.capability_mode,
+            permission_ceiling: self.permission_ceiling,
+        }
+    }
+
+    pub(super) fn restrict_to(&mut self, ceiling: SubagentInheritedCeiling) {
+        let effective = self.ceiling().intersect(ceiling);
+        self.capability_mode = effective.capability_mode;
+        self.permission_ceiling = effective.permission_ceiling;
+    }
 }
 
 /// Re-export of [`xai_tool_types::is_not_sentinel`] for existing call sites.
@@ -697,6 +750,9 @@ pub struct SubagentResult {
     /// Q2 credential-guard fall-through notice on an explicit `spawn_agent(model=…)`).
     /// Never includes credential material.
     pub warnings: Vec<String>,
+    /// Canonical hierarchical task path assigned by the coordinator for native (v2)
+    /// named spawns (e.g. `/root/lead` or `/root/lead/sub`). `None` for non-native spawns.
+    pub native_task_name: Option<String>,
 }
 
 impl Default for SubagentResult {
@@ -719,6 +775,7 @@ impl Default for SubagentResult {
             subagent_type: String::new(),
             backgrounded: false,
             warnings: Vec::new(),
+            native_task_name: None,
         }
     }
 }
@@ -802,25 +859,6 @@ pub struct AgentListRequest {
     pub identity: AgentMailboxIdentity,
     #[educe(Debug(ignore))]
     pub respond_to: oneshot::Sender<ListAgentsOutput>,
-}
-
-#[derive(Educe)]
-#[educe(Debug)]
-pub struct AgentMessageRequest {
-    pub identity: AgentMailboxIdentity,
-    pub target: String,
-    pub message: AgentMailboxMessage,
-    #[educe(Debug(ignore))]
-    pub respond_to: oneshot::Sender<Result<AgentMessageSendOutput, String>>,
-}
-
-#[derive(Educe)]
-#[educe(Debug)]
-pub struct AgentMailboxWaitRequest {
-    pub identity: AgentMailboxIdentity,
-    pub timeout_ms: u64,
-    #[educe(Debug(ignore))]
-    pub respond_to: oneshot::Sender<WaitAgentMessagesOutput>,
 }
 
 #[derive(Educe)]
@@ -1237,11 +1275,6 @@ pub enum SubagentEvent {
     Query(SubagentQueryRequest),
     /// Roster query for the team's named agents (model-facing `list_agents`).
     ListAgents(AgentListRequest),
-    /// Steer/queue one peer message (model-facing `send_message`).
-    SendAgentMessage(AgentMessageRequest),
-    /// Poll the caller's own mailbox, optionally blocking (model-facing
-    /// `wait_agent` passive drain).
-    WaitAgentMessages(AgentMailboxWaitRequest),
     Cancel(SubagentCancelRequest),
     ListActive(SubagentListActiveRequest),
     ListRunning(SubagentListRunningRequest),

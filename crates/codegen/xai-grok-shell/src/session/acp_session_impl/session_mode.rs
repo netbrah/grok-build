@@ -97,6 +97,18 @@ impl SessionActor {
             let tracker = self.plan_mode.lock();
             tracker.state() != crate::session::plan_mode::PlanModeState::Inactive
         };
+        if was_plan
+            && self
+                .startup_hints
+                .permission_ceiling
+                .is_some_and(|caps| !caps.allow_mutations)
+        {
+            tracing::debug!(
+                session_id = %self.session_info.id.0,
+                "refusing plan mode exit: child permission ceiling forbids mutations"
+            );
+            return;
+        }
         if was_plan {
             let turn_in_flight = self.state.lock().await.running_task.is_some();
             self.plan_mode.lock().user_exit(turn_in_flight);
@@ -178,6 +190,15 @@ impl SessionActor {
     /// The same line is what lands in `updates.jsonl`, so a later replay could not recover the mode either.
     pub(super) fn reconcile_plan_mode_with_prompt(&self, prompt_mode: PromptMode) {
         use crate::session::plan_mode::PlanModeState;
+        if self
+            .startup_hints
+            .permission_ceiling
+            .is_some_and(|caps| !caps.allow_mutations)
+        {
+            *self.current_prompt_mode.lock() = PromptMode::Plan;
+            self.plan_mode.lock().arm_active();
+            return;
+        }
         *self.current_prompt_mode.lock() = prompt_mode;
         match prompt_mode {
             PromptMode::Plan => {

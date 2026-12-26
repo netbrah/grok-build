@@ -774,6 +774,18 @@ impl AgentBuilder {
                 definition.name
             )));
         }
+        use xai_grok_tools::implementations::grok_build::{native_agents, task::is_task_tool_id};
+        let known_kinds = tool_bridge_builder.known_tool_kinds();
+        tool_config.tools.retain_mut(|tool| {
+            if tool.kind == Some(ToolKind::TeamCoordination)
+                || native_agents::V2_TEAM_COORDINATION_TOOL_NAMES
+                    .contains(&short_tool_name(&tool.id))
+            {
+                return false;
+            }
+            tool.kind = known_kinds.get(&tool.id).copied().or(tool.kind);
+            tool.kind != Some(ToolKind::TeamCoordination)
+        });
         let is_parent_grok_build = matches!(
             definition.builtin_name,
             Some(
@@ -839,10 +851,10 @@ impl AgentBuilder {
                 .tools
                 .iter()
                 .any(|tc| tc.id.ends_with(":write") || tc.id.ends_with(":Write"));
-            let known_kinds = tool_bridge_builder.known_tool_kinds();
-            let has_edit_tool = tool_config.tools.iter().any(|tc| {
-                tc.kind.or_else(|| known_kinds.get(&tc.id).copied()) == Some(ToolKind::Edit)
-            });
+            let has_edit_tool = tool_config
+                .tools
+                .iter()
+                .any(|tc| tc.kind == Some(ToolKind::Edit));
             if self.write_file_enabled && !has_write_tool && has_edit_tool {
                 tool_config
                     .tools
@@ -859,10 +871,9 @@ impl AgentBuilder {
             tool.kind == Some(ToolKind::ActiveAgentMessage) || tool.id == active_agent_message.id
         };
         use xai_grok_tools::implementations::grok_build::task::types::SubagentCapabilityModeExt;
-        let within_capability_ceiling = self.prompt_audience == PromptAudience::Primary
-            || definition
-                .capability_mode
-                .is_none_or(|mode| mode.allows_tool_kind(ToolKind::ActiveAgentMessage));
+        let within_capability_ceiling = definition
+            .capability_mode
+            .is_none_or(|mode| mode.allows_tool_kind(ToolKind::ActiveAgentMessage));
         let can_inject_active_agent_message = self.active_agent_messages_enabled
             && within_capability_ceiling
             && definition.inject_default_tools;
@@ -972,24 +983,14 @@ impl AgentBuilder {
         if task_stripped && !task_lifecycle_satisfier(&tool_config) {
             strip_task_lifecycle(&mut tool_config);
         }
-        if self.native_agents_enabled {
-            use xai_grok_tools::implementations::grok_build::native_agents;
-            let can_spawn = self.subagents_enabled
-                && tool_config.tools.iter().any(|tool| {
-                    xai_grok_tools::implementations::grok_build::task::is_task_tool_id(
-                        short_tool_name(&tool.id),
-                    )
-                });
-            // Parity strip: the four v1-era names are removed so the v2
-            // tools own those names; spawn_agent/interrupt_agent are NOT
-            // stripped (open-grok@240c99c9 builder.rs:1194-1199).
-            tool_config.tools.retain(|tool| {
-                !matches!(
-                    short_tool_name(&tool.id),
-                    "send_message" | "followup_task" | "list_agents" | "wait_agent"
-                )
-            });
-            if can_spawn {
+        let native_agents_allowed = self.native_agents_enabled
+            && definition.inject_default_tools
+            && definition.permission_mode != crate::config::PermissionMode::Plan
+            && definition
+                .capability_mode
+                .is_none_or(|mode| mode.allows_tool_kind(ToolKind::TeamCoordination));
+        if native_agents_allowed {
+            if self.subagents_enabled {
                 tool_config
                     .tools
                     .push((&native_agents::SpawnAgentTool).into());
@@ -1149,7 +1150,7 @@ impl AgentBuilder {
         if allowed_types == Some(&[]) {
             tool_config.tools.retain(|tc| {
                 let short = short_tool_name(&tc.id);
-                short != "task" && !TASK_LIFECYCLE_TOOLS.contains(&short)
+                !is_task_tool_id(short) && !TASK_LIFECYCLE_TOOLS.contains(&short)
             });
             for tc in &mut tool_config.tools {
                 if short_tool_name(&tc.id) == "run_terminal_cmd" {
@@ -1161,12 +1162,26 @@ impl AgentBuilder {
         } else if hide_task {
             tool_config
                 .tools
-                .retain(|tc| !short_tool_name(&tc.id).eq_ignore_ascii_case("task"));
+                .retain(|tc| !is_task_tool_id(short_tool_name(&tc.id)));
         }
+        if self.prompt_audience == crate::prompt::context::PromptAudience::Subagent {
+            tool_config.tools.retain(|tool| {
+                !xai_grok_tools::implementations::grok_build::is_workflow_tool(tool.kind, &tool.id)
+            });
+        }
+        if let Some(mode) = definition.capability_mode {
+            mode.filter_tool_config(&mut tool_config);
+        }
+        // Native spawn delegates to Task and must follow its final visibility.
         let task_present = tool_config
             .tools
             .iter()
-            .any(|tc| short_tool_name(&tc.id).eq_ignore_ascii_case("task"));
+            .any(|tc| tc.kind == Some(ToolKind::Task) && is_task_tool_id(short_tool_name(&tc.id)));
+        if !task_present {
+            tool_config
+                .tools
+                .retain(|tc| short_tool_name(&tc.id) != "spawn_agent");
+        }
         if !task_present && !task_lifecycle_satisfier(&tool_config) {
             let keep_await_shell = cursor_shell_can_background(&tool_config);
             tool_config.tools.retain(|tc| {
@@ -1185,11 +1200,11 @@ impl AgentBuilder {
                     )
             });
         }
-        if self.prompt_audience == crate::prompt::context::PromptAudience::Subagent {
-            tool_config.tools.retain(|tool| {
-                !xai_grok_tools::implementations::grok_build::is_workflow_tool(tool.kind, &tool.id)
-            });
-        }
+        let native_agents_final = native_agents_allowed
+            && tool_config
+                .tools
+                .iter()
+                .any(|tool| tool.kind == Some(ToolKind::TeamCoordination));
         let use_backend_search = self.backend_search;
         let web_search_enabled = self.web_search_config.is_enabled();
         let (tool_registry_timer, tool_registry_span) = build_await_step!("tool_registry");
@@ -1232,12 +1247,12 @@ impl AgentBuilder {
             tool_bridge.update_resource(access).await;
         }
         // TOOLS-DARK stage (spec G18): the v2 tools gate on this resource
-        // at call time; it is seeded from the builder flag (false in MA-2
-        // production) and test harnesses may override it directly.
+        // at call time; only arm when `native_agents_allowed` passed all builder gates AND at least
+        // one team-coordination tool survived final filtering.
         tool_bridge
             .update_resource(
                 xai_grok_tools::implementations::grok_build::task::types::NativeAgentsEnabled(
-                    self.native_agents_enabled,
+                    native_agents_final,
                 ),
             )
             .await;
@@ -1649,7 +1664,7 @@ mod tests {
                 "{ceiling:?}"
             );
         }
-        assert_eq!(messaging_tool_count(Some(true), false, read_only).await, 1);
+        assert_eq!(messaging_tool_count(Some(true), false, read_only).await, 0);
     }
     #[tokio::test]
     async fn active_agent_messages_are_present_in_enabled_child_toolsets() {
@@ -3394,12 +3409,18 @@ mod tests {
     async fn v2_dark_general_purpose_has_no_native_tools() {
         use xai_grok_tools::computer::local::LocalTerminalBackend;
         use xai_grok_tools::notification::ToolNotificationHandle;
+        let mut def = crate::config::AgentDefinition::general_purpose();
+        def.tool_config
+            .tools
+            .push(xai_grok_tools::registry::types::ToolConfig::from_id(
+                "GrokBuild:wait_agent",
+            ));
         let agent = AgentBuilder::new(
             std::env::temp_dir(),
             Arc::new(LocalTerminalBackend::new()),
             ToolNotificationHandle::noop(),
         )
-        .from_definition(crate::config::AgentDefinition::general_purpose())
+        .from_definition(def)
         .with_subagents_enabled(true)
         .build()
         .await
@@ -3410,6 +3431,117 @@ mod tests {
                 !names.iter().any(|n| n == name),
                 "gate-OFF general-purpose must not carry v2 tool `{name}`; final: {names:?}"
             );
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn v2_quarantine_blocks_leak_into_explore_plan_curated_and_readonly_agents() {
+        use xai_grok_tools::computer::local::LocalTerminalBackend;
+        use xai_grok_tools::notification::ToolNotificationHandle;
+        use xai_tool_types::SubagentCapabilityMode;
+
+        let mut curated = crate::config::AgentDefinition::default_grok_build();
+        curated.name = "curated-agent".to_owned();
+        curated.inject_default_tools = false;
+
+        let mut readonly_gp = crate::config::AgentDefinition::general_purpose();
+        readonly_gp.capability_mode = Some(SubagentCapabilityMode::ReadOnly);
+
+        let mut execute_gp = crate::config::AgentDefinition::general_purpose();
+        execute_gp.capability_mode = Some(SubagentCapabilityMode::Execute);
+
+        for (label, def) in [
+            ("explore", crate::config::AgentDefinition::explore()),
+            ("plan", crate::config::AgentDefinition::plan()),
+            ("curated", curated),
+            ("readonly_gp", readonly_gp),
+            ("execute_gp", execute_gp),
+        ] {
+            let agent = AgentBuilder::new(
+                std::env::temp_dir(),
+                Arc::new(LocalTerminalBackend::new()),
+                ToolNotificationHandle::noop(),
+            )
+            .from_definition(def)
+            .with_prompt_audience(PromptAudience::Subagent)
+            .with_subagents_enabled(true)
+            .with_native_agents_enabled(true)
+            .build()
+            .await
+            .unwrap();
+            let names = finalized_tool_names(&agent);
+            for v2 in V2_AGENT_TOOL_NAMES {
+                assert!(
+                    !names.iter().any(|n| n == v2),
+                    "{label} must never leak v2 tool `{v2}`; final: {names:?}"
+                );
+            }
+            let enabled = agent
+                .tool_bridge()
+                .read_resource::<xai_grok_tools::implementations::grok_build::task::types::NativeAgentsEnabled>()
+                .await
+                .map(|flag| flag.0)
+                .unwrap_or(false);
+            assert!(
+                !enabled,
+                "{label} must have NativeAgentsEnabled(false), not true"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn disallowed_task_strips_spawn_agent_and_readonly_primary_blocks_v2_tools() {
+        use xai_grok_tools::computer::local::LocalTerminalBackend;
+        use xai_grok_tools::notification::ToolNotificationHandle;
+        use xai_tool_types::SubagentCapabilityMode;
+
+        for audience in [PromptAudience::Primary, PromptAudience::Subagent] {
+            let mut def = crate::config::AgentDefinition::default_grok_build();
+            def.capability_mode = Some(SubagentCapabilityMode::ReadOnly);
+            for tool in &mut def.tool_config.tools {
+                tool.kind = None;
+            }
+            let agent = AgentBuilder::new(
+                std::env::temp_dir(),
+                Arc::new(LocalTerminalBackend::new()),
+                ToolNotificationHandle::noop(),
+            )
+            .from_definition(def)
+            .with_prompt_audience(audience)
+            .with_subagents_enabled(true)
+            .with_native_agents_enabled(true)
+            .with_active_agent_messages_enabled(true)
+            .build()
+            .await
+            .unwrap();
+            let names = finalized_tool_names(&agent);
+            assert!(names.iter().any(|name| name == "read_file"), "{names:?}");
+            for forbidden in V2_AGENT_TOOL_NAMES.into_iter().chain([
+                "write",
+                "write_file",
+                "search_replace",
+                "edit_file",
+                "run_terminal_cmd",
+                "send_subagent_message",
+            ]) {
+                assert!(
+                    !names.iter().any(|n| n == forbidden),
+                    "ReadOnly exposed {forbidden}: {names:?}"
+                );
+            }
+        }
+
+        for denied in ["Task", "GrokBuild:task"] {
+            let mut def = crate::config::AgentDefinition::default_grok_build();
+            def.disallowed_tools = vec![denied.to_owned()];
+            let names = finalized_tool_names(&build_v2_gated_child(def).await);
+            assert!(
+                !names
+                    .iter()
+                    .any(|n| matches!(n.as_str(), "spawn_subagent" | "task" | "spawn_agent")),
+                "disallowed_tools=[{denied}] must strip both task and spawn_agent: {names:?}"
+            );
+            assert!(names.iter().any(|n| n == "wait_agent"));
         }
     }
 }

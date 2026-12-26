@@ -21,6 +21,30 @@ fn named_request(id: &str, name: &str) -> SubagentRequest {
     request
 }
 
+fn native_context(
+    backend: &ChannelBackend,
+    session_id: &str,
+    depth: u32,
+) -> xai_tool_runtime::ToolCallContext {
+    use crate::implementations::grok_build::task::backend::SubagentBackendResource;
+    use crate::implementations::grok_build::task::types::{
+        CurrentPromptIdResource, MaxSubagentDepth, NativeAgentsEnabled, SessionIdResource,
+        SubagentDepthCounter,
+    };
+    use crate::types::resources::Resources;
+    use crate::types::tool_metadata::test_ctx;
+
+    let mut resources = Resources::new();
+    resources.insert(SubagentBackendResource(Arc::new(backend.clone())));
+    resources.insert(NativeAgentsEnabled(true));
+    resources.insert(mailbox_identity("parent", session_id));
+    resources.insert(SessionIdResource(session_id.to_owned()));
+    resources.insert(CurrentPromptIdResource("prompt-1".to_owned()));
+    resources.insert(SubagentDepthCounter(depth));
+    resources.insert(MaxSubagentDepth(2));
+    test_ctx(resources.into_shared())
+}
+
 fn native_message(
     identity: &AgentMailboxIdentity,
     target: &str,
@@ -40,6 +64,26 @@ fn native_message(
         trigger_prompt_id: Some("new-prompt".into()),
     });
     message
+}
+
+fn park_waiter(
+    harness: &Harness,
+    team: &str,
+    agent: &str,
+) -> oneshot::Receiver<Result<serde_json::Value, String>> {
+    use crate::implementations::grok_build::task::types::NativeAgentRequest;
+
+    let (respond_to, rx) = oneshot::channel();
+    harness
+        .backend
+        .sender()
+        .send(SubagentEvent::NativeAgent(NativeAgentRequest {
+            identity: mailbox_identity(team, agent),
+            operation: NativeAgentOperation::Wait { timeout_ms: 60_000 },
+            respond_to,
+        }))
+        .expect("actor channel open");
+    rx
 }
 
 // Provenance: open-grok@240c99c9 task/native_tests.rs:34 (spawn/names-unique).
@@ -306,7 +350,22 @@ async fn native_interrupt_preserves_agent_and_enforces_team_and_self_boundaries(
 // record/reuse path carries no `reasoning_effort`/`service_tier`).
 #[tokio::test]
 async fn native_registry_reloads_names_and_resumes_through_the_original_owner() {
-    let mut harness = harness(false, std::time::Duration::from_secs(60));
+    use xai_grok_permission_rules::types::PermissionCapabilities;
+
+    let mut harness = harness_with_options(
+        RunnerBehavior {
+            durable_resume_metadata: Some(|_| DurableResumeMetadata {
+                subagent_type: "explore".into(),
+                spawn_depth: None,
+                ceiling: SubagentInheritedCeiling {
+                    capability_mode: None,
+                    permission_ceiling: Some(PermissionCapabilities::dont_ask()),
+                },
+            }),
+            ..Default::default()
+        },
+        CoordinatorConfig::default(),
+    );
     let source_id = uuid::Uuid::now_v7().to_string();
     harness.registry.lock().unwrap().insert(
         "parent".into(),
@@ -317,6 +376,7 @@ async fn native_registry_reloads_names_and_resumes_through_the_original_owner() 
             model: Some("saved-model".into()),
             cwd: None,
             mailbox: Vec::new(),
+            queued_followup_ceiling: None,
         }],
     );
     let root = mailbox_identity("parent", "parent");
@@ -350,6 +410,11 @@ async fn native_registry_reloads_names_and_resumes_through_the_original_owner() 
     let resumed = harness.requests.recv().await.unwrap();
     assert_eq!(resumed.parent_session_id, "parent");
     assert_eq!(resumed.resume_from.as_deref(), Some(source_id.as_str()));
+    assert_eq!(
+        resumed.runtime_overrides.permission_ceiling,
+        Some(PermissionCapabilities::dont_ask())
+    );
+    assert_eq!(resumed.runtime_overrides.spawn_depth, Some(1));
     assert_eq!(
         resumed.runtime_overrides.model.as_deref(),
         Some("saved-model")
@@ -443,5 +508,622 @@ async fn native_followup_reuse_never_accumulates_depth() {
     let agents = roster["agents"].as_array().unwrap();
     assert_eq!(agents.len(), 1, "reuses must not accumulate registry entries");
     assert_eq!(agents[0]["agent_id"], resumed2.id);
+    harness.actor.abort();
+}
+
+#[tokio::test]
+async fn nested_native_spawn_propagates_depth_and_routes_completion_to_spawner() {
+    let mut harness = harness(false, std::time::Duration::from_secs(60));
+    harness
+        .backend
+        .spawn(named_request("lead-worker", "lead"), None)
+        .await
+        .unwrap();
+    let depth1 = harness.requests.recv().await.unwrap();
+    assert_eq!(depth1.runtime_overrides.spawn_depth, Some(1));
+    harness.started.recv().await.unwrap();
+
+    // Depth-1 native child spawns depth-2 native grandchild.
+    let mut grandchild = named_request("sub-worker", "sub");
+    grandchild.parent_session_id = "lead-worker".into();
+    harness.backend.spawn(grandchild, None).await.unwrap();
+    let depth2 = harness.requests.recv().await.unwrap();
+    assert_eq!(depth2.parent_session_id, "parent", "reparented to root team");
+    assert_eq!(depth2.runtime_overrides.spawn_depth, Some(2));
+    assert_eq!(
+        depth2.runtime_overrides.native_agent.as_ref().unwrap().task_name,
+        "/root/lead/sub"
+    );
+    harness.started.recv().await.unwrap();
+
+    // Complete only the grandchild and verify completion activity routes to `lead-worker`, not `/root`.
+    let _ = harness.finish_one.send("sub-worker".into());
+    harness
+        .backend
+        .query("sub-worker", true, Some(1_000))
+        .await
+        .unwrap();
+
+    let root = mailbox_identity("parent", "parent");
+    let root_poll = harness
+        .backend
+        .native_agent(root, NativeAgentOperation::Wait { timeout_ms: 0 })
+        .await
+        .unwrap();
+    assert_eq!(root_poll["updates"].as_array().unwrap().len(), 0);
+    assert_eq!(root_poll["timed_out"], true);
+
+    let lead = mailbox_identity("parent", "lead-worker");
+    let lead_poll = harness
+        .backend
+        .native_agent(lead.clone(), NativeAgentOperation::Wait { timeout_ms: 0 })
+        .await
+        .unwrap();
+    assert_eq!(lead_poll["timed_out"], false);
+    assert_eq!(lead_poll["updates"], serde_json::json!(["/root/lead/sub"]));
+
+    // Depth-1 `followup_task` resuming the depth-2 grandchild must preserve `spawn_depth == Some(2)`
+    // AND route the resumed completion back to `lead-worker`, never `/root`.
+    let followup_msg = native_message(&lead, "/root/lead/sub", "follow up", true);
+    let followup_out = harness
+        .backend
+        .native_agent(
+            lead.clone(),
+            NativeAgentOperation::Message {
+                target: "/root/lead/sub".into(),
+                message: followup_msg,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(followup_out["status"], "queued");
+    let resumed_depth2 = harness.requests.recv().await.unwrap();
+    assert_eq!(resumed_depth2.parent_session_id, "parent");
+    assert_eq!(
+        resumed_depth2.runtime_overrides.spawn_depth,
+        Some(2),
+        "resumed depth-2 grandchild must preserve depth 2"
+    );
+    harness.started.recv().await.unwrap();
+    let resumed_id = resumed_depth2.id.clone();
+    let _ = harness.finish_one.send(resumed_id.clone());
+    harness
+        .backend
+        .query(&resumed_id, true, Some(1_000))
+        .await
+        .unwrap();
+
+    let root_after = harness
+        .backend
+        .native_agent(
+            mailbox_identity("parent", "parent"),
+            NativeAgentOperation::Wait { timeout_ms: 0 },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        root_after["timed_out"], true,
+        "resumed depth-2 completion must not wake /root"
+    );
+    let lead_after = harness
+        .backend
+        .native_agent(lead, NativeAgentOperation::Wait { timeout_ms: 0 })
+        .await
+        .unwrap();
+    assert_eq!(lead_after["timed_out"], false);
+    assert_eq!(lead_after["updates"], serde_json::json!(["/root/lead/sub"]));
+    harness.actor.abort();
+}
+
+#[tokio::test]
+async fn reparented_nested_spawn_intersects_spawner_permission_and_capability_ceilings() {
+    use xai_grok_permission_rules::types::PermissionCapabilities;
+    use xai_tool_types::SubagentCapabilityMode;
+
+    let mut harness = harness(false, std::time::Duration::from_secs(60));
+    let mut lead = named_request("lead-worker", "lead");
+    lead.runtime_overrides.capability_mode = Some(SubagentCapabilityMode::ReadWrite);
+    lead.runtime_overrides.permission_ceiling = Some(PermissionCapabilities::dont_ask());
+    harness.backend.spawn(lead, None).await.unwrap();
+    let _ = harness.requests.recv().await.unwrap();
+    harness.started.recv().await.unwrap();
+
+    // Depth-1 child tries to spawn a grandchild requesting Execute + BypassPermissions.
+    let mut grandchild = named_request("sub-worker", "sub");
+    grandchild.parent_session_id = "lead-worker".into();
+    grandchild.runtime_overrides.capability_mode = Some(SubagentCapabilityMode::Execute);
+    grandchild.runtime_overrides.permission_ceiling = Some(PermissionCapabilities::bypass());
+    harness.backend.spawn(grandchild, None).await.unwrap();
+    let depth2 = harness.requests.recv().await.unwrap();
+    assert_eq!(
+        depth2.runtime_overrides.capability_mode,
+        Some(SubagentCapabilityMode::ReadOnly),
+        "ReadWrite ∩ Execute must clamp grandchild capability_mode to ReadOnly"
+    );
+    assert_eq!(
+        depth2.runtime_overrides.permission_ceiling,
+        Some(PermissionCapabilities::dont_ask()),
+        "DontAsk ∩ Bypass must keep grandchild clamped at DontAsk"
+    );
+    harness.actor.abort();
+}
+
+#[tokio::test]
+async fn native_followup_intersects_resolved_caller_and_idle_target_permissions() {
+    use xai_grok_permission_rules::types::PermissionCapabilities;
+
+    let mut harness = harness_with_options(
+        RunnerBehavior {
+            resolve_ceiling: Some(|request| {
+                let definition = match request.subagent_type.as_str() {
+                    "explicit-default" => PermissionCapabilities::default_ask(),
+                    _ => PermissionCapabilities::unrestricted(),
+                };
+                SubagentInheritedCeiling {
+                    capability_mode: None,
+                    permission_ceiling: Some(
+                        PermissionCapabilities::bypass().intersect(definition),
+                    ),
+                }
+            }),
+            ..Default::default()
+        },
+        CoordinatorConfig::default(),
+    );
+    for (id, definition) in [("target", "unrestricted"), ("caller", "explicit-default")] {
+        let mut agent = named_request(id, id);
+        agent.subagent_type = definition.into();
+        harness.backend.spawn(agent, None).await.unwrap();
+        let request = harness.requests.recv().await.unwrap();
+        assert_eq!(request.runtime_overrides.permission_ceiling, None);
+        harness.started.recv().await.unwrap();
+    }
+    harness.finish_one.send("target".into()).unwrap();
+    harness.completions.recv().await.unwrap();
+
+    // The second restart is by the bypass root. The target must retain the
+    // restriction acquired on the first restart.
+    for caller in ["caller", "parent"] {
+        let identity = mailbox_identity("parent", caller);
+        let message = native_message(&identity, "/root/target", "continue", true);
+        harness
+            .backend
+            .native_agent(
+                identity,
+                NativeAgentOperation::Message {
+                    target: "/root/target".into(),
+                    message,
+                },
+            )
+            .await
+            .unwrap();
+        let resumed = harness.requests.recv().await.unwrap();
+        assert_eq!(
+            resumed.runtime_overrides.permission_ceiling,
+            Some(PermissionCapabilities::default_ask())
+        );
+        assert_eq!(resumed.runtime_overrides.spawn_depth, Some(1));
+        harness.started.recv().await.unwrap();
+        harness.finish_one.send(resumed.id).unwrap();
+        harness.completions.recv().await.unwrap();
+    }
+
+    // A closing turn refuses live delivery. Both queued follow-ups execute
+    // together even though the last one was sent by the root.
+    harness.followups.close();
+    let mut queued = named_request("queued", "queued");
+    queued.subagent_type = "unrestricted".into();
+    harness.backend.spawn(queued, None).await.unwrap();
+    harness.requests.recv().await.unwrap();
+    harness.started.recv().await.unwrap();
+    for caller in ["caller", "parent"] {
+        let identity = mailbox_identity("parent", caller);
+        let message = native_message(&identity, "/root/queued", "continue", true);
+        let ack = harness
+            .backend
+            .native_agent(
+                identity,
+                NativeAgentOperation::Message {
+                    target: "/root/queued".into(),
+                    message,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(ack["status"], "queued");
+    }
+    harness.finish_one.send("caller".into()).unwrap();
+    harness.completions.recv().await.unwrap();
+    harness.finish_one.send("queued".into()).unwrap();
+    let resumed = tokio::time::timeout(std::time::Duration::from_secs(2), harness.requests.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(resumed.resume_from.as_deref(), Some("queued"));
+    assert_eq!(
+        resumed.runtime_overrides.permission_ceiling,
+        Some(PermissionCapabilities::default_ask())
+    );
+    harness.actor.abort();
+}
+
+#[tokio::test]
+async fn non_native_v1_child_is_rejected_by_native_agent_operations() {
+    let mut harness = harness(false, std::time::Duration::from_secs(60));
+    let backend = harness.backend.clone();
+    let spawn = tokio::spawn(async move { backend.spawn(request("v1-child", true), None).await });
+    harness.requests.recv().await.unwrap();
+    harness.started.recv().await.unwrap();
+
+    let v1_identity = mailbox_identity("parent", "v1-child");
+    let err = harness
+        .backend
+        .native_agent(v1_identity, NativeAgentOperation::List { path_prefix: None })
+        .await
+        .expect_err("v1 non-native subagent must be rejected by coordinator native_agent gate");
+    assert!(err.contains("not active"), "got: {err}");
+    spawn.abort();
+    harness.actor.abort();
+}
+
+#[tokio::test]
+async fn depth2_spawn_agent_returns_canonical_hierarchical_task_name() {
+    use crate::implementations::grok_build::native_agents::{SpawnAgentInput, SpawnAgentTool};
+    use crate::types::output::ToolOutput;
+
+    let mut harness = harness(false, std::time::Duration::from_secs(60));
+
+    // Depth-1 spawn from root should resolve to `/root/lead`.
+    let lead_out = xai_tool_runtime::Tool::run(
+        &SpawnAgentTool,
+        native_context(&harness.backend, "parent", 0),
+        SpawnAgentInput {
+            task_name: "lead".to_owned(),
+            message: "lead work".to_owned(),
+            agent_type: None,
+            model: None,
+            fork_turns: Some("none".to_owned()),
+        },
+    )
+    .await
+    .expect("depth-1 spawn_agent must succeed");
+    let ToolOutput::Dynamic(lead_val) = lead_out else {
+        panic!("expected dynamic JSON output from spawn_agent");
+    };
+    assert_eq!(lead_val.value["task_name"], "/root/lead");
+    let lead_id = lead_val.value["agent_id"]
+        .as_str()
+        .expect("agent_id string")
+        .to_owned();
+    let depth1_req = harness.requests.recv().await.unwrap();
+    assert_eq!(depth1_req.id, lead_id);
+    harness.started.recv().await.unwrap();
+
+    // Depth-2 spawn from `lead` must return `/root/lead/sub_worker`, never `/root/sub_worker`.
+    let sub_out = xai_tool_runtime::Tool::run(
+        &SpawnAgentTool,
+        native_context(&harness.backend, &lead_id, 1),
+        SpawnAgentInput {
+            task_name: "sub_worker".to_owned(),
+            message: "grandchild work".to_owned(),
+            agent_type: None,
+            model: None,
+            fork_turns: Some("none".to_owned()),
+        },
+    )
+    .await
+    .expect("depth-2 spawn_agent must succeed");
+    let ToolOutput::Dynamic(sub_val) = sub_out else {
+        panic!("expected dynamic JSON output from depth-2 spawn_agent");
+    };
+    assert_eq!(
+        sub_val.value["task_name"], "/root/lead/sub_worker",
+        "depth-2 spawn_agent must return the coordinator's resolved canonical task path"
+    );
+    let depth2_req = harness.requests.recv().await.unwrap();
+    assert_eq!(
+        depth2_req
+            .runtime_overrides
+            .native_agent
+            .as_ref()
+            .unwrap()
+            .task_name,
+        "/root/lead/sub_worker"
+    );
+    harness.started.recv().await.unwrap();
+    harness.actor.abort();
+}
+
+#[tokio::test]
+async fn nested_native_starts_reject_before_reserving_names_at_capacity() {
+    use crate::implementations::grok_build::native_agents::{
+        FollowupTaskInput, FollowupTaskTool, SpawnAgentInput, SpawnAgentTool,
+    };
+    use xai_tool_runtime::Tool;
+
+    let (config, mut notices) = limited_with_sink(1, LimitBehavior::Queue);
+    let mut harness = harness_with_config(false, config);
+    harness
+        .backend
+        .spawn(named_request("idle-id", "idle"), None)
+        .await
+        .unwrap();
+    harness.started.recv().await.unwrap();
+    harness.finish_one.send("idle-id".into()).unwrap();
+    harness.completions.recv().await.unwrap();
+    harness
+        .backend
+        .spawn(named_request("lead", "lead"), None)
+        .await
+        .unwrap();
+    harness.started.recv().await.unwrap();
+    let before = harness.backend.registry_counts().await;
+
+    let spawn = SpawnAgentTool.run(
+        native_context(&harness.backend, "lead", 1),
+        SpawnAgentInput {
+            task_name: "nested".into(),
+            message: "new task".into(),
+            agent_type: None,
+            model: None,
+            fork_turns: Some("none".into()),
+        },
+    );
+    let followup = FollowupTaskTool.run(
+        native_context(&harness.backend, "lead", 1),
+        FollowupTaskInput {
+            target: "/root/idle".into(),
+            message: "continue".into(),
+        },
+    );
+    let (spawn, followup) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        tokio::join!(spawn, followup)
+    })
+    .await
+    .expect("neither tool may wait for the caller's slot");
+    for result in [spawn, followup] {
+        assert!(result.is_err());
+        let notice = notices.try_recv().unwrap();
+        assert_eq!(
+            notice.decision,
+            SubagentLimitDecision::RejectedAtConcurrentLimit { limit: 1 }
+        );
+        assert_eq!(notice.queue_depth, 0);
+    }
+    assert_eq!(harness.backend.registry_counts().await, before);
+    let roster = harness
+        .backend
+        .native_agent(
+            mailbox_identity("parent", "parent"),
+            NativeAgentOperation::List { path_prefix: None },
+        )
+        .await
+        .unwrap();
+    let agents = roster["agents"].as_array().unwrap();
+    assert!(
+        !agents
+            .iter()
+            .any(|agent| agent["task_name"] == "/root/lead/nested")
+    );
+    assert!(
+        agents
+            .iter()
+            .any(|agent| agent["task_name"] == "/root/idle" && agent["agent_id"] == "idle-id")
+    );
+    harness.actor.abort();
+}
+
+#[tokio::test]
+async fn interrupt_agent_cancels_pending_spawn() {
+    let mut harness = harness(true, std::time::Duration::from_secs(60));
+    let backend = harness.backend.clone();
+    let spawn_handle =
+        tokio::spawn(async move { backend.spawn(named_request("pending-worker", "worker"), None).await });
+
+    // Wait until the runner receives the request; with `wait_before_start = true` it stays in `pending`.
+    let req = harness.requests.recv().await.unwrap();
+    assert_eq!(req.id, "pending-worker");
+    assert!(
+        harness.started.try_recv().is_err(),
+        "child must still be pending before interrupt_agent"
+    );
+
+    let root = mailbox_identity("parent", "parent");
+    let reply = harness
+        .backend
+        .native_agent(
+            root.clone(),
+            NativeAgentOperation::Interrupt {
+                target: "/root/worker".to_owned(),
+            },
+        )
+        .await
+        .expect("interrupt_agent on pending spawn must succeed");
+    assert_eq!(reply["previous_status"], "pending");
+
+    // Without ever sending `harness.start`, the pending spawn must cancel cleanly.
+    let spawn_result = tokio::time::timeout(std::time::Duration::from_secs(5), spawn_handle)
+        .await
+        .expect("pending spawn must resolve once interrupted")
+        .expect("spawn task join")
+        .expect("backend spawn result");
+    assert!(
+        spawn_result.cancelled && !spawn_result.success,
+        "interrupted pending spawn must finish cancelled, got {spawn_result:?}"
+    );
+    assert!(
+        harness.started.try_recv().is_err(),
+        "interrupted pending spawn must never promote to active"
+    );
+    harness.actor.abort();
+}
+
+#[tokio::test]
+async fn cancelled_and_rejected_registered_spawns_notify_only_their_spawner() {
+    for behavior in [LimitBehavior::Queue, LimitBehavior::Fail] {
+        let mut harness = harness_with_config(false, limited(1, behavior));
+        harness
+            .backend
+            .spawn(named_request("lead", "lead"), None)
+            .await
+            .unwrap();
+        harness.started.recv().await.unwrap();
+        let mut root = park_waiter(&harness, "parent", "parent");
+        let mut lead = park_waiter(&harness, "parent", "lead");
+
+        let backend = session_backend(&harness, "lead");
+        let (registered, result) =
+            spawn_noting_registration(backend.clone(), named_request("nested", "nested"));
+        if behavior == LimitBehavior::Queue {
+            registered.await.unwrap();
+            assert!(matches!(
+                backend.cancel("nested").await,
+                SubagentCancelOutcome::Cancelled
+            ));
+        } else {
+            assert!(registered.await.is_err());
+        }
+        let result = result.await.unwrap().unwrap();
+        assert!(!result.success);
+        assert_eq!(result.cancelled, behavior == LimitBehavior::Queue);
+        harness.completions.recv().await.unwrap();
+        assert_eq!(
+            lead.try_recv().unwrap().unwrap()["updates"],
+            serde_json::json!(["/root/lead/nested"])
+        );
+        assert!(matches!(
+            root.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        harness.actor.abort();
+    }
+}
+
+#[tokio::test]
+async fn cancel_parent_session_wakes_and_clears_native_waiters_for_session() {
+    let mut harness = harness_with_config(false, limited(1, LimitBehavior::Queue));
+    // Start a native child under "parent" so we test both root and child waiters in that session.
+    harness
+        .backend
+        .spawn(named_request("lead-worker", "lead"), None)
+        .await
+        .unwrap();
+    harness.requests.recv().await.unwrap();
+    harness.started.recv().await.unwrap();
+
+    let (registered, queued) =
+        spawn_noting_registration(parent_backend(&harness), named_request("queued", "queued"));
+    registered.await.unwrap();
+    let parent_root_rx = park_waiter(&harness, "parent", "parent");
+    let parent_child_rx = park_waiter(&harness, "parent", "lead-worker");
+    let mut other_rx = park_waiter(&harness, "other-session", "other-session");
+
+    assert!(matches!(
+        parent_backend(&harness).cancel_parent_session().await,
+        SubagentCancelOutcome::Cancelled
+    ));
+    assert!(queued.await.unwrap().unwrap().cancelled);
+
+    for (label, rx) in [
+        ("parent root waiter", parent_root_rx),
+        ("parent child waiter", parent_child_rx),
+    ] {
+        let out = tokio::time::timeout(std::time::Duration::from_secs(5), rx)
+            .await
+            .unwrap_or_else(|_| panic!("{label} must wake immediately on cancel_parent_session"))
+            .expect("oneshot must not be dropped")
+            .unwrap_or_else(|err| {
+                panic!("{label} must receive clean interrupted response, got {err}")
+            });
+        assert_eq!(out["interrupted"], true, "{label}: {out}");
+        assert_eq!(out["timed_out"], false, "{label}: {out}");
+        assert_eq!(out["updates"], serde_json::json!([]), "{label}: {out}");
+    }
+
+    // Round-trip a List command on the same FIFO channel so any side effects of cancel_parent_session
+    // have fully settled before checking the unrelated session's waiter.
+    let other_root = mailbox_identity("other-session", "other-session");
+    harness
+        .backend
+        .native_agent(
+            other_root.clone(),
+            NativeAgentOperation::List { path_prefix: None },
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(other_rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)),
+        "cancel_parent_session must spare other sessions' native_waiters"
+    );
+    harness.actor.abort();
+}
+
+#[tokio::test]
+async fn teardown_session_wakes_and_clears_native_waiters_without_dropping_channel() {
+    let mut harness = harness_with_options(
+        RunnerBehavior {
+            wait_after_cancel: true,
+            ..Default::default()
+        },
+        limited(1, LimitBehavior::Queue),
+    );
+    harness
+        .backend
+        .spawn(named_request("active", "active"), None)
+        .await
+        .unwrap();
+    harness.started.recv().await.unwrap();
+    let (registered, queued) =
+        spawn_noting_registration(parent_backend(&harness), named_request("queued", "queued"));
+    registered.await.unwrap();
+    let parent_rx = park_waiter(&harness, "parent", "parent");
+    let mut other_rx = park_waiter(&harness, "other-session", "other-session");
+
+    let (done_tx, done_rx) = oneshot::channel();
+    harness
+        .backend
+        .sender()
+        .send(SubagentEvent::TeardownSession {
+            parent_session_id: "parent".to_owned(),
+            respond_to: Some(done_tx),
+        })
+        .expect("actor channel open");
+    assert!(queued.await.unwrap().unwrap().cancelled);
+
+    let out = tokio::time::timeout(std::time::Duration::from_secs(5), parent_rx)
+        .await
+        .expect("parent waiter must wake immediately on TeardownSession")
+        .expect("TeardownSession must notify native_waiters instead of dropping oneshot channel")
+        .expect("TeardownSession waiter response must be Ok");
+    assert_eq!(out["interrupted"], true, "got {out}");
+    assert_eq!(out["timed_out"], false, "got {out}");
+    assert_eq!(out["updates"], serde_json::json!([]), "got {out}");
+
+    // Reload the same team before the old runner exits. Neither the queued
+    // cancellation nor the late completion may create activity for it.
+    let root = mailbox_identity("parent", "parent");
+    let poll = || {
+        harness
+            .backend
+            .native_agent(root.clone(), NativeAgentOperation::Wait { timeout_ms: 0 })
+    };
+    assert_eq!(poll().await.unwrap()["timed_out"], true);
+    harness.finish.send(()).unwrap();
+    done_rx.await.expect("teardown drain ack");
+    assert_eq!(poll().await.unwrap()["timed_out"], true);
+
+    let other_root = mailbox_identity("other-session", "other-session");
+    harness
+        .backend
+        .native_agent(
+            other_root.clone(),
+            NativeAgentOperation::List { path_prefix: None },
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(other_rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)),
+        "TeardownSession must spare other sessions' native_waiters"
+    );
     harness.actor.abort();
 }

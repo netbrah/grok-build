@@ -104,6 +104,8 @@ impl xai_grok_tools::implementations::grok_build::task::coordinator::ChildRunner
 
 fn prior_wake_meta(id: &str, model_id: &str) -> SubagentMeta {
     SubagentMeta {
+        spawn_depth: None,
+        ceiling: Default::default(),
         subagent_id: id.to_owned(),
         attempt_id: Some("at1.prior".to_owned()),
         parent_session_id: "setup-parent".to_owned(),

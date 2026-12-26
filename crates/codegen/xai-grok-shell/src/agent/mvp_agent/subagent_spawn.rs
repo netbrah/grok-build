@@ -137,6 +137,21 @@ impl MvpAgent {
             .map(|h| std::path::PathBuf::from(&h.info.cwd))
             .unwrap_or_default();
         let yolo_mode = ps.map(|h| h.yolo_mode).unwrap_or(self.default_yolo_mode);
+        let parent_plan_mode_active = ps.is_some_and(|h| h.plan_mode.lock().is_active());
+        let parent_permission_capabilities = ps.map(|h| {
+            let mut caps = h.permission_handle.live_capabilities(parent_plan_mode_active);
+            // If the parent's `SessionHandle` recorded `yolo_mode = false` (or a managed pin
+            // disabled bypass), do not allow bypass past live handle state.
+            if !h.yolo_mode {
+                caps = caps.without_bypass();
+            }
+            if let Some(ref cli_mode) = self.cfg.borrow().cli_agent_overrides.permission_mode {
+                caps = caps.intersect(cli_mode.capabilities());
+            }
+            caps
+        });
+        let parent_pending_interactions = ps.map(|h| h.pending_interactions.clone());
+        let interaction_routing_session_id = ps.map(|h| h.info.id.clone());
         let parent_depth = ps.map(|h| h.tool_context.subagent_depth).unwrap_or(0);
         let hunk_tracker_handle = ps
             .map(|h| h.tool_context.hunk_tracker_handle.clone())
@@ -426,6 +441,9 @@ impl MvpAgent {
             parent_notification_handle: parent_notification_handle.clone(),
             parent_scheduler_handle: parent_scheduler_handle.clone(),
             subagent_sampling_semaphore: self.subagent_sampling_semaphore.clone(),
+            parent_permission_capabilities,
+            parent_pending_interactions,
+            interaction_routing_session_id,
         };
         ctx.parent_compaction =
             crate::agent::subagent::SubagentSpawnContext::snapshot_parent_compaction_pins(

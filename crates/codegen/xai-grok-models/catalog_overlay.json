@@ -371,7 +371,7 @@
    "name": "Claude Sonnet 5.5",
    "system_prompt_label": "Claude Sonnet 5.5",
    "cache_ttl": "1h",
-   "multi_agent_v2": true,
+   "multi_agent_v2": false,
    "supports_backend_search": false,
    "strict_responses_input": false,
    "extra_headers": {

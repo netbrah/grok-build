@@ -66,12 +66,12 @@ fn a_zero_limit_is_clamped_to_one_not_disabled() {
     });
     assert_eq!(admission.max_concurrent(), 1);
     assert_eq!(
-        admission.admit(&request("a"), /*running*/ 0),
+        admission.admit(&request("a"), /*running*/ 0, false),
         AdmissionDecision::Start,
         "a zero limit must still admit one child, or queued spawns starve"
     );
     assert_eq!(
-        admission.admit(&request("a"), /*running*/ 1),
+        admission.admit(&request("a"), /*running*/ 1, false),
         AdmissionDecision::Enqueue
     );
 }
@@ -84,16 +84,16 @@ fn fail_mode_rejects_at_the_concurrent_limit() {
     });
 
     assert_eq!(
-        admission.admit(&request("a"), /*running*/ 0),
+        admission.admit(&request("a"), /*running*/ 0, false),
         AdmissionDecision::Start
     );
     assert_eq!(
-        admission.admit(&request("a"), /*running*/ 1),
+        admission.admit(&request("a"), /*running*/ 1, false),
         AdmissionDecision::Reject(AdmissionError::ConcurrentLimitReached { limit: 1 })
     );
     // The rejection is stateless: spawning succeeds once the count drops.
     assert_eq!(
-        admission.admit(&request("a"), /*running*/ 0),
+        admission.admit(&request("a"), /*running*/ 0, false),
         AdmissionDecision::Start
     );
 }
@@ -105,18 +105,18 @@ fn loop_fires_hold_concurrency_slots() {
         behavior: LimitBehavior::Fail,
     });
     assert_eq!(
-        admission.admit(&request("a"), /*running*/ 0),
+        admission.admit(&request("a"), /*running*/ 0, false),
         AdmissionDecision::Start
     );
 
     let mut loop_fire = request("a");
     loop_fire.runtime_overrides.loop_task_id = Some("task-1".to_owned());
     assert_eq!(
-        admission.admit(&loop_fire, /*running*/ 0),
+        admission.admit(&loop_fire, /*running*/ 0, false),
         AdmissionDecision::Start
     );
     assert_eq!(
-        admission.admit(&loop_fire, /*running*/ 1),
+        admission.admit(&loop_fire, /*running*/ 1, false),
         AdmissionDecision::Reject(AdmissionError::ConcurrentLimitReached { limit: 1 })
     );
 }

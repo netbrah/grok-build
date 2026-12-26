@@ -33,19 +33,18 @@ use super::active_message::ActiveMessageIngress;
 use super::admission::Admission;
 use super::coordinator_state::PendingDisposition;
 use super::coordinator_state::{
-    ActiveChild, AgentMailboxWaiter, BlockingWaiter, BufferedCompletion, ChildRecord,
-    CompletedChild, DisplacedCompletedChild, ForegroundChild, InternalEvent, ListRequest,
-    PendingChild, ProgressFuture, ProgressTarget, ReplyFuture, TaggedFuture, active_summary,
+    ActiveChild, BlockingWaiter, BufferedCompletion, ChildRecord, CompletedChild,
+    DisplacedCompletedChild, ForegroundChild, InternalEvent, ListRequest, PendingChild,
+    ProgressFuture, ProgressTarget, ReplyFuture, TaggedFuture, active_summary,
     background_at_deadline, background_if_caller_gone, completed_snapshot, hand_off_to_background,
     sleep_until, workflow_outstanding,
 };
 use super::types::{
     ActiveAgentMessageOutcome, AgentAddress, AgentMailboxIdentity, AgentMailboxMessage,
-    AgentMessageDeliveryStatus, AgentMessageSendOutput, AgentRosterEntry,
-    HandedOffForegroundSubagent, ListAgentsOutput, SpawnedSubagentRef, SubagentCancelOutcome,
-    SubagentCancelTarget, SubagentDescribeOutcome, SubagentEvent, SubagentOutstandingReply,
-    SubagentRegistryCounts, SubagentRequest, SubagentResult, SubagentResumeLookup,
-    SubagentResumeSource, SubagentValidateTypeOutcome, WaitAgentMessagesOutput,
+    AgentMessageDeliveryStatus, AgentRosterEntry, HandedOffForegroundSubagent, ListAgentsOutput,
+    SpawnedSubagentRef, SubagentCancelOutcome, SubagentCancelTarget, SubagentDescribeOutcome,
+    SubagentEvent, SubagentOutstandingReply, SubagentRegistryCounts, SubagentRequest,
+    SubagentResult, SubagentResumeLookup, SubagentResumeSource, SubagentValidateTypeOutcome,
 };
 pub use active_message::ActiveChildGeneration;
 use active_message::{ActiveMessageFuture, ActiveMessageLifecycle, SpawnReadyMessages};
@@ -57,9 +56,10 @@ pub use super::coordinator_state::{
     ACTIVE_MESSAGE_ADMISSION_TIMEOUT, ACTIVE_MESSAGE_FINALIZATION_TIMEOUT,
     ACTIVE_MESSAGE_SPAWN_READY_TIMEOUT, ActiveMessageAdmission, ChildCompletion, ChildControl,
     ChildReporter, ChildRunOutput, ChildRunRequest, ChildRunner, CompletionDisposition,
-    CoordinatorConfig, LimitedSpawnOrigin, LocalBoxFuture, MAX_ACTIVE_MESSAGE_ADMISSIONS,
-    MAX_ACTIVE_MESSAGE_ADMISSIONS_PER_CHILD, MAX_COMPLETED_ENTRIES, SendBoxFuture, StartedChild,
-    SubagentLimitDecision, SubagentLimitNotice, SubagentLimitSink, SubagentProgress, WakeOrigin,
+    CoordinatorConfig, DurableResumeMetadata, LimitedSpawnOrigin, LocalBoxFuture,
+    MAX_ACTIVE_MESSAGE_ADMISSIONS, MAX_ACTIVE_MESSAGE_ADMISSIONS_PER_CHILD, MAX_COMPLETED_ENTRIES,
+    SendBoxFuture, StartedChild, SubagentLimitDecision, SubagentLimitNotice, SubagentLimitSink,
+    SubagentProgress, WakeOrigin,
 };
 use queue::{QUEUED_REAP_INTERVAL, QueuedCaller, SpawnQueue, StartOrigin};
 use wake::PendingWake;
@@ -96,7 +96,6 @@ pub struct SubagentCoordinator<R: ChildRunner> {
     waiters: HashMap<String, Vec<BlockingWaiter>>,
     drain_waiters: HashMap<PromptScope, Vec<oneshot::Sender<SubagentOutstandingReply>>>,
     mailboxes: HashMap<MailboxKey, VecDeque<AgentMailboxMessage>>,
-    mailbox_waiters: HashMap<MailboxKey, AgentMailboxWaiter>,
     native_names: HashMap<MailboxKey, String>,
     native_records: HashMap<MailboxKey, super::types::NativeAgentRecord>,
     native_loaded: HashSet<String>,
@@ -314,7 +313,6 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
             waiters: HashMap::new(),
             drain_waiters: HashMap::new(),
             mailboxes: HashMap::new(),
-            mailbox_waiters: HashMap::new(),
             native_names: HashMap::new(),
             native_records: HashMap::new(),
             native_loaded: HashSet::new(),
@@ -436,14 +434,6 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
             SubagentEvent::ListAgents(request) => {
                 let _ = request.respond_to.send(self.list_agents(&request.identity));
             }
-            SubagentEvent::SendAgentMessage(request) => {
-                let result =
-                    self.send_agent_message(&request.identity, &request.target, request.message);
-                let _ = request.respond_to.send(result);
-            }
-            SubagentEvent::WaitAgentMessages(request) => {
-                self.wait_agent_messages(request.identity, request.timeout_ms, request.respond_to);
-            }
             SubagentEvent::Query(query) => {
                 self.handle_query(
                     query.subagent_id,
@@ -539,19 +529,7 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
                 self.native_loaded.remove(&parent_session_id);
                 self.native_activity
                     .retain(|key, _| key.team_scope_id != parent_session_id);
-                self.native_waiters
-                    .retain(|key, _| key.team_scope_id != parent_session_id);
-                let closed_waiters: Vec<_> = self
-                    .mailbox_waiters
-                    .extract_if(|key, _| key.team_scope_id == parent_session_id)
-                    .map(|(_, waiter)| waiter)
-                    .collect();
-                for waiter in closed_waiters {
-                    let _ = waiter.respond_to.send(WaitAgentMessagesOutput {
-                        messages: Vec::new(),
-                        timed_out: true,
-                    });
-                }
+                self.interrupt_native_waiters_for_session(&parent_session_id);
                 self.teardown_session_children(&parent_session_id);
                 // Only the delete path (responder present) holds spawn admission closed until children drain, so a next-turn
                 // OpenSpawnAdmission cannot reopen Task spawns mid-delete. Close / idle unload (no responder) keep the pre-existing
@@ -871,77 +849,6 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
         }
     }
 
-    /// Deliver (or queue) a non-native agent message. A blocked `wait_agent`
-    /// waiter is answered first; steering mail goes live to the recipient
-    /// session (queue only when it cannot receive yet); follow-up tasks are
-    /// passive and always queue.
-    fn send_agent_message(
-        &mut self,
-        identity: &AgentMailboxIdentity,
-        target: &str,
-        mut message: AgentMailboxMessage,
-    ) -> Result<AgentMessageSendOutput, String> {
-        if message.team_scope_id != identity.team_scope_id
-            || message.from_agent_id != identity.agent_id
-        {
-            return Err("Agent message identity did not match the calling session".to_string());
-        }
-        let target = self.resolve_message_target(identity, target)?;
-        message.to_agent_id = target.clone();
-
-        if target != identity.team_scope_id
-            && self
-                .completed
-                .get(&target)
-                .is_some_and(|child| child.request.parent_session_id == identity.team_scope_id)
-        {
-            return Err(format!(
-                "Agent '{target}' has finished. Continue it with task(resume_from=\"{target}\") \
-                 before sending more work."
-            ));
-        }
-
-        let key = MailboxKey {
-            team_scope_id: identity.team_scope_id.clone(),
-            agent_id: target.clone(),
-        };
-        let status = if let Some(waiter) = self.mailbox_waiters.remove(&key) {
-            let _ = waiter.respond_to.send(WaitAgentMessagesOutput {
-                messages: vec![message.clone()],
-                timed_out: false,
-            });
-            AgentMessageDeliveryStatus::Delivered
-        } else if message.kind.steers_recipient() {
-            let delivered = if target == identity.team_scope_id {
-                self.runner.deliver_root_followup(&target, &message)
-            } else {
-                self.active
-                    .get(&target)
-                    .is_some_and(|child| child.control.deliver_followup(&message))
-            };
-            if delivered {
-                AgentMessageDeliveryStatus::Delivered
-            } else if target == identity.team_scope_id || self.pending.contains_key(&target) {
-                self.enqueue_agent_message(key, message.clone())?;
-                AgentMessageDeliveryStatus::Queued
-            } else {
-                return Err(format!(
-                    "Agent '{target}' is not currently able to receive messages"
-                ));
-            }
-        } else {
-            self.enqueue_agent_message(key, message.clone())?;
-            AgentMessageDeliveryStatus::Queued
-        };
-
-        self.runner.on_agent_message(&message, status);
-        Ok(AgentMessageSendOutput {
-            message_id: message.message_id,
-            target_agent_id: target,
-            status,
-        })
-    }
-
     /// Steering mail accepted while the recipient was still pending is
     /// delivered to the live session as soon as its control exists,
     /// preserving FIFO order among steering messages. Follow-up tasks (and
@@ -1003,65 +910,12 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
         Ok(())
     }
 
-    /// Drain the caller's own mailbox of non-native mail (up to the cap) or
-    /// register a deadline-bound waiter when the inbox is empty.
-    fn wait_agent_messages(
-        &mut self,
-        identity: AgentMailboxIdentity,
-        timeout_ms: u64,
-        respond_to: oneshot::Sender<WaitAgentMessagesOutput>,
-    ) {
-        const MAX_DRAIN_MESSAGES: usize = 20;
-        let key = MailboxKey::from(&identity);
-        if let Some(mailbox) = self.mailboxes.get_mut(&key)
-            && mailbox.iter().any(|message| message.native.is_none())
-        {
-            let mut messages = Vec::new();
-            while messages.len() < MAX_DRAIN_MESSAGES {
-                let Some(index) = mailbox.iter().position(|message| message.native.is_none())
-                else {
-                    break;
-                };
-                if let Some(message) = mailbox.remove(index) {
-                    messages.push(message);
-                }
-            }
-            if mailbox.is_empty() {
-                self.mailboxes.remove(&key);
-            }
-            let _ = respond_to.send(WaitAgentMessagesOutput {
-                messages,
-                timed_out: false,
-            });
-            return;
-        }
-        if timeout_ms == 0 {
-            let _ = respond_to.send(WaitAgentMessagesOutput {
-                messages: Vec::new(),
-                timed_out: true,
-            });
-            return;
-        }
-        if let Some(previous) = self.mailbox_waiters.insert(
-            key,
-            AgentMailboxWaiter {
-                deadline: tokio::time::Instant::now()
-                    + std::time::Duration::from_millis(timeout_ms),
-                respond_to,
-            },
-        ) {
-            let _ = previous.respond_to.send(WaitAgentMessagesOutput {
-                messages: Vec::new(),
-                timed_out: false,
-            });
-        }
-    }
-
     fn handle_internal(&mut self, event: InternalEvent<R::Control>) {
         match event {
             InternalEvent::Started {
                 subagent_id,
                 child,
+                ceiling,
                 defer_admission,
                 respond_to,
             } => {
@@ -1086,6 +940,7 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
                     self.reject_spawn_ready_ids(&[subagent_id]);
                     return;
                 }
+                pending.request.runtime_overrides.restrict_to(ceiling);
                 let mailbox_key = MailboxKey {
                     team_scope_id: pending.request.parent_session_id.clone(),
                     agent_id: subagent_id.clone(),
@@ -1093,7 +948,7 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
                 // Native (v2) handle-only spawns get an early ack the moment
                 // the child is live; the terminal result still flows on the
                 // normal completion path.
-                if pending.request.runtime_overrides.native_agent.is_some()
+                if let Some(native) = &pending.request.runtime_overrides.native_agent
                     && pending.handle_only
                     && let Some(reply) = pending.spawn_reply.take()
                 {
@@ -1102,6 +957,7 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
                         backgrounded: true,
                         subagent_id: subagent_id.clone(),
                         child_session_id: child_session_id.clone(),
+                        native_task_name: Some(native.task_name.clone()),
                         ..Default::default()
                     });
                 }
@@ -1176,9 +1032,14 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
                     return;
                 };
                 if is_committed {
+                    let mailbox_key = MailboxKey {
+                        team_scope_id: child.request.parent_session_id.clone(),
+                        agent_id: subagent_id.clone(),
+                    };
                     self.activate_wake_incarnation(&subagent_id);
                     self.active.insert(subagent_id.clone(), child);
                     self.admit_spawn_ready_messages(&subagent_id);
+                    self.flush_mailbox_to_started_child(&mailbox_key);
                 } else {
                     child.request.surface_completion = false;
                     child.cancellation.cancel();
@@ -1529,7 +1390,7 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
         };
 
         let explicitly_killed = record.explicitly_killed();
-        let (was_cancelled, disposition) = match &record {
+        let (was_cancelled, pending_disposition) = match &record {
             ChildRecord::Pending(child) => (child.cancellation.is_cancelled(), child.disposition),
             ChildRecord::Active(child) => (child.cancellation.is_cancelled(), child.disposition),
         };
@@ -1541,7 +1402,7 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
             );
             // Host rejections also cancel the token, so only a recorded user or owner cancel counts.
             displaced.completed.wake_eligible &=
-                !explicitly_killed && disposition != PendingDisposition::Cancelled;
+                !explicitly_killed && pending_disposition == PendingDisposition::Live;
             let parent_session_id = displaced.completed.request.parent_session_id.clone();
             self.restore_displaced_completion(displaced);
             self.running_count_changed();
@@ -1613,6 +1474,9 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
         };
 
         output.result.subagent_type = request.subagent_type.clone();
+        if let Some(native) = &request.runtime_overrides.native_agent {
+            output.result.native_task_name = Some(native.task_name.clone());
+        }
         let persisted_output_ref = self.runner.persisted_output_ref(&output.completion_data);
         let completion_age = self.next_completion_age;
         self.next_completion_age = self
@@ -1675,9 +1539,12 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
             should_surface,
         };
         let finished_session = completed.child_session_id.clone();
+        let notify_spawner = completed.spawner_session_id.clone();
         self.completed.insert(id.to_owned(), completed);
         self.completed_order.push_back(id.to_owned());
-        self.notify_native_completion(&request);
+        if pending_disposition != PendingDisposition::TornDown {
+            self.notify_native_completion(&request, notify_spawner.as_deref());
+        }
         self.purge_completions_for_spawner(&finished_session);
         self.running_count_changed();
         let workflow_run_id = request.owner.workflow_run_id().map(str::to_owned);
@@ -1715,14 +1582,14 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
         }
         if let Some(child) = self.active.get_mut(id) {
             child.explicitly_killed |= explicit;
-            child.disposition = PendingDisposition::Cancelled;
+            child.disposition.cancel();
             child.cancellation.cancel();
             child.control.cancel();
             return SubagentCancelOutcome::Cancelled;
         }
         if let Some(child) = self.pending.get_mut(id) {
             child.explicitly_killed |= explicit;
-            child.disposition = PendingDisposition::Cancelled;
+            child.disposition.cancel();
             child.cancellation.cancel();
             self.reject_spawn_ready_ids(&[id.to_owned()]);
             return SubagentCancelOutcome::Cancelled;
@@ -1743,7 +1610,7 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
             if child.request.parent_prompt_id.as_deref() == Some(parent_prompt_id)
                 && belongs_to_session(&child.request, parent_session_id)
             {
-                child.disposition = PendingDisposition::Cancelled;
+                child.disposition.cancel();
                 child.cancellation.cancel();
                 child.control.cancel();
             }
@@ -1753,7 +1620,7 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
             if child.request.parent_prompt_id.as_deref() == Some(parent_prompt_id)
                 && belongs_to_session(&child.request, parent_session_id)
             {
-                child.disposition = PendingDisposition::Cancelled;
+                child.disposition.cancel();
                 child.cancellation.cancel();
                 doomed.push(child.request.id.clone());
             }
@@ -1825,7 +1692,7 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
                 // Parent is gone: do not rebuffer this completion for a later
                 // resume of the same session id.
                 child.request.surface_completion = false;
-                child.disposition = PendingDisposition::Cancelled;
+                child.disposition = PendingDisposition::TornDown;
                 child.cancellation.cancel();
                 child.control.cancel();
                 cancelled += 1;
@@ -1835,7 +1702,7 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
         for child in self.pending.values_mut() {
             if child.request.parent_session_id == parent_session_id {
                 child.request.surface_completion = false;
-                child.disposition = PendingDisposition::Cancelled;
+                child.disposition = PendingDisposition::TornDown;
                 child.cancellation.cancel();
                 doomed.push(child.request.id.clone());
                 cancelled += 1;
@@ -1924,11 +1791,12 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
         };
         self.spawn_blocked_sessions
             .insert(parent_session_id.to_owned());
+        self.interrupt_native_waiters_for_session(parent_session_id);
         for child in self.active.values_mut() {
             if child.request.parent_session_id == parent_session_id
                 && !child.request.owner.is_workflow()
             {
-                child.disposition = PendingDisposition::Cancelled;
+                child.disposition.cancel();
                 child.cancellation.cancel();
                 child.control.cancel();
             }
@@ -1938,7 +1806,7 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
             if child.request.parent_session_id == parent_session_id
                 && !child.request.owner.is_workflow()
             {
-                child.disposition = PendingDisposition::Cancelled;
+                child.disposition.cancel();
                 child.cancellation.cancel();
                 doomed.push(child.request.id.clone());
             }
@@ -2010,7 +1878,6 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
                     .flatten()
                     .map(|waiter| waiter.deadline),
             )
-            .chain(self.mailbox_waiters.values().map(|waiter| waiter.deadline))
             .chain(self.native_waiters.values().map(|waiter| waiter.deadline))
             .chain(self.teardown_drains.values().map(|drain| drain.deadline))
             .chain(self.spawn_ready.deadlines())
@@ -2105,20 +1972,6 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
                 } else {
                     let _ = waiter.respond_to.send(self.ready_snapshot(&id));
                 }
-            }
-        }
-        let expired_mailboxes: Vec<_> = self
-            .mailbox_waiters
-            .iter()
-            .filter(|(_, waiter)| waiter.deadline <= now)
-            .map(|(key, _)| key.clone())
-            .collect();
-        for key in expired_mailboxes {
-            if let Some(waiter) = self.mailbox_waiters.remove(&key) {
-                let _ = waiter.respond_to.send(WaitAgentMessagesOutput {
-                    messages: Vec::new(),
-                    timed_out: true,
-                });
             }
         }
     }

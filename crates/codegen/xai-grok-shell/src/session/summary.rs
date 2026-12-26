@@ -17,6 +17,8 @@ enum State {
     Idle,
     /// Summary generation has been attempted (spawned or already on disk). No further work needed.
     Done,
+    /// Permanently suppressed (e.g., subagent sessions never spawn `session_title` side-calls).
+    Disabled,
 }
 
 pub(crate) struct SummaryConfig {
@@ -41,12 +43,21 @@ impl SummaryGenerator {
         }
     }
 
+    /// Create a permanently disabled generator for subagent sessions so they never spawn
+    /// `session_title` LLM side-calls.
+    pub(crate) fn new_disabled(config: SummaryConfig) -> Self {
+        Self {
+            state: State::Disabled,
+            config,
+        }
+    }
+
     /// Generate a session summary from the first content chunk.
     /// Idle: checks disk for an existing summary, spawns a background task for LLM title generation so the persistence actor is not blocked.
     /// Empty content is skipped (stays Idle) so the next chunk can retry.
     pub(crate) fn update(&mut self, content: String) {
         match self.state {
-            State::Done => {}
+            State::Done | State::Disabled => {}
             State::Idle => {
                 // No text to generate a title from (e.g. image-only message).
                 // Stay Idle so the next ContentChunk with actual text retries.
@@ -87,17 +98,26 @@ impl SummaryGenerator {
 
     /// Mark as Done (e.g. when disk already has a summary during load).
     pub(crate) fn mark_done(&mut self) {
-        self.state = State::Done;
+        if !matches!(self.state, State::Disabled) {
+            self.state = State::Done;
+        }
     }
 
     /// Inverse of [`mark_done`]: `/rename --auto` calls this so the next content chunk regenerates a title through the normal if-absent path.
     pub(crate) fn reset(&mut self) {
-        self.state = State::Idle;
+        if !matches!(self.state, State::Disabled) {
+            self.state = State::Idle;
+        }
     }
 
     #[cfg(test)]
     pub(crate) fn is_idle(&self) -> bool {
         matches!(self.state, State::Idle)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_disabled(&self) -> bool {
+        matches!(self.state, State::Disabled)
     }
 }
 
@@ -258,5 +278,29 @@ mod tests {
         assert!(generator.is_idle());
         generator.reset();
         assert!(generator.is_idle());
+    }
+
+    #[test]
+    fn disabled_subagent_generator_never_activates_or_resets_to_idle() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let sampling_client =
+            OaiCompatClient::new(xai_grok_sampler::SamplerConfig::default()).unwrap();
+        let mut generator = SummaryGenerator::new_disabled(SummaryConfig {
+            sampling_client,
+            model: "test-model".to_owned(),
+            persistence_tx: tx.downgrade(),
+        });
+        assert!(generator.is_disabled());
+        assert!(!generator.is_idle());
+        generator.update("subagent prompt text".to_owned());
+        generator.reset();
+        generator.mark_done();
+        generator.reset();
+        assert!(generator.is_disabled());
+        assert!(!generator.is_idle());
+        assert!(
+            rx.try_recv().is_err(),
+            "disabled generator must never spawn or emit summary writes"
+        );
     }
 }

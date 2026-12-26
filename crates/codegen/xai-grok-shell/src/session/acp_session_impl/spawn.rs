@@ -509,6 +509,10 @@ pub(crate) async fn spawn_session_actor(
     let (permissions, permission_events_rx, deny_read_globs) = async {
         use xai_grok_workspace::permission::resolution as permission_resolution;
         if let Some(handle) = inherited_permission_handle {
+            let handle = match startup_hints.permission_ceiling {
+                Some(ceiling) => handle.with_ceiling(ceiling),
+                None => handle,
+            };
             let (_dummy_tx, dummy_rx) = mpsc::unbounded_channel::<PermissionEvent>();
             let deny_read_globs = handle.deny_read_globs();
             (handle, dummy_rx, deny_read_globs)
@@ -573,6 +577,7 @@ pub(crate) async fn spawn_session_actor(
                 .as_ref()
                 .map(permission_resolution::deny_read_globs_from_config)
                 .unwrap_or_default();
+            let permission_routing_session_id = startup_hints.interaction_session_id(&session_info.id);
             let hub_permission = if xai_grok_workspace::permission::hitl_permission_live_enabled() {
                 let server = match workspace_ops.workspace_handle() {
                     Some(handle) => handle.hub_server_blocking().await,
@@ -581,7 +586,7 @@ pub(crate) async fn spawn_session_actor(
                 let transport = server
                     .and_then(|server| xai_grok_workspace::permission::ToolServerPermissionTransport::from_session_id(
                         server,
-                        session_info.id.0.as_ref(),
+                        permission_routing_session_id.0.as_ref(),
                     ))
                     .map(|t| {
                         std::sync::Arc::new(t)
@@ -591,7 +596,7 @@ pub(crate) async fn spawn_session_actor(
                     });
                 if transport.is_none() {
                     tracing::debug!(
-                        session_id = %session_info.id.0,
+                        session_id = %permission_routing_session_id.0,
                         "hitl permission live enabled but no remote transport available; using local prompt"
                     );
                 }
@@ -600,7 +605,7 @@ pub(crate) async fn spawn_session_actor(
                 None
             };
             let (permissions, permission_events_rx) = xai_grok_workspace::permission::spawn_permission_manager_with_pin(
-                session_info.id.clone(),
+                permission_routing_session_id,
                 gateway.clone(),
                 tool_context.cwd.clone(),
                 client_type,
@@ -621,6 +626,10 @@ pub(crate) async fn spawn_session_actor(
                 permissions.set_auto_mode(true);
                 refresh_classifier_transcript(&permissions, &conversation);
             }
+            let permissions = match startup_hints.permission_ceiling {
+                Some(ceiling) => permissions.with_ceiling(ceiling),
+                None => permissions,
+            };
             (permissions, permission_events_rx, deny_read_globs)
         }
     }
@@ -835,11 +844,25 @@ pub(crate) async fn spawn_session_actor(
     let prompt_index_for_bridge = tool_context.prompt_index.clone();
     let plan_mode = {
         let session_dir = crate::session::persistence::session_dir(&session_info);
-        let tracker = if let Some(snapshot) = persisted_plan_mode {
+        let mut tracker = if let Some(snapshot) = persisted_plan_mode {
             crate::session::plan_mode::PlanModeTracker::from_snapshot(session_dir, snapshot)
         } else {
             crate::session::plan_mode::PlanModeTracker::new(session_dir)
         };
+        // T13: arm PlanModeTracker on children whose effective capability ceiling forbids
+        // mutations (e.g. `PermissionMode::Plan` or `ReadOnly`) even on inherited permission handles.
+        // Lock it on subagents so `exit_plan_mode` / mode switches can never disarm the ceiling.
+        if startup_hints
+            .permission_ceiling
+            .is_some_and(|caps| !caps.allow_mutations)
+            || (startup_hints.is_subagent
+                && agent_definition.permission_mode
+                    == xai_grok_agent::config::PermissionMode::Plan)
+        {
+            tracker.arm_active_locked();
+        } else if agent_definition.permission_mode == xai_grok_agent::config::PermissionMode::Plan {
+            tracker.arm_active();
+        }
         Arc::new(parking_lot::Mutex::new(tracker))
     };
     let goal_was_restored = persisted_goal_mode.is_some();
@@ -1388,6 +1411,8 @@ pub(crate) async fn spawn_session_actor(
         user_question_tx: user_question_tx.clone(),
         subagent_depth: tool_context.subagent_depth,
         subagents_max_depth,
+        native_agent_child: startup_hints.is_native_agent_child,
+        permission_ceiling: startup_hints.permission_ceiling,
         session_id_str: session_info.id.0.to_string(),
         team_scope_id: startup_hints
             .parent_session_id
@@ -2463,40 +2488,18 @@ pub(crate) async fn spawn_session_actor(
         );
     }
     {
-        use agent_client_protocol::Client as _;
-        use xai_grok_tools::implementations::grok_build::ask_user_question::{
-            AskUserQuestionExtRequest, AskUserQuestionExtResponse, UserQuestionError,
-            UserQuestionResponse,
-        };
         let gateway = session.notifications.gateway.clone();
-        let session_id = session.session_info.id.clone();
+        let pending_target = session.pending_interaction_target();
         let current_prompt_mode = session.current_prompt_mode.clone();
-        let pending_interactions = session.pending_interactions.clone();
         let session_for_hooks = session.clone();
         let mut user_question_rx = user_question_rx;
         tokio::task::spawn_local(async move {
-            while let Some(mut request) = user_question_rx.recv().await {
+            while let Some(request) = user_question_rx.recv().await {
                 use xai_grok_tools::implementations::grok_build::ask_user_question::AskUserQuestionMode;
                 let mode = match *current_prompt_mode.lock() {
                     PromptMode::Plan => AskUserQuestionMode::Plan,
                     _ => AskUserQuestionMode::Default,
                 };
-                let ext_req = AskUserQuestionExtRequest {
-                    session_id: session_id.0.to_string(),
-                    tool_call_id: request.tool_call_id.clone(),
-                    questions: request.questions.clone(),
-                    mode,
-                };
-                debug_assert!(
-                    !ext_req.session_id.is_empty(),
-                    "ask_user_question reverse-request must carry a non-empty sessionId (design §5.4)"
-                );
-                let ext_request = agent_client_protocol::ExtRequest::new(
-                    "x.ai/ask_user_question",
-                    serde_json::value::to_raw_value(&ext_req)
-                        .expect("AskUserQuestionExtRequest serialization should not fail")
-                        .into(),
-                );
                 session_for_hooks
                     .dispatch_notification_hook(
                         "elicitation_dialog",
@@ -2505,46 +2508,13 @@ pub(crate) async fn spawn_session_actor(
                         Some("info".into()),
                     )
                     .await;
-                let questions_for_response = request.questions.clone();
-                let tool_call_id = request.tool_call_id.clone();
-                let result = {
-                    let _pending_guard =
-                        crate::session::pending_interaction::PendingInteractionGuard::new(
-                            pending_interactions.clone(),
-                            gateway.clone(),
-                            session_id.clone(),
-                            tool_call_id.clone(),
-                            crate::session::pending_interaction::PendingKind::Question,
-                        );
-                    tokio::select! {
-                        biased;
-                        () = request.result_tx.closed() => {
-                            tracing::info!(
-                                %tool_call_id,
-                                "ask_user_question tool receiver closed (timeout or cancel); abandoning ACP wait"
-                            );
-                            Ok(UserQuestionResponse::Cancelled)
-                        }
-                        acp_result = gateway.ext_method(ext_request) => {
-                            match acp_result {
-                                Ok(raw) => {
-                                    match serde_json::from_str::<AskUserQuestionExtResponse>(
-                                        raw.0.get(),
-                                    ) {
-                                        Ok(typed) => {
-                                            Ok(typed.into_response(questions_for_response))
-                                        }
-                                        Err(e) => Err(UserQuestionError::MalformedResponse(
-                                            e.to_string(),
-                                        )),
-                                    }
-                                }
-                                Err(e) => Err(UserQuestionError::TransportError(e.to_string())),
-                            }
-                        }
-                    }
-                };
-                let _ = request.result_tx.send(result);
+                dispatch_user_question_request(
+                    request,
+                    mode,
+                    &pending_target,
+                    gateway.clone(),
+                )
+                .await;
             }
         });
     }
@@ -3565,5 +3535,193 @@ mod boot_search_admission_tests {
                  route is exactly the body this field did not exist for: {channel}"
             );
         }
+    }
+}
+
+async fn dispatch_user_question_request(
+    mut request: xai_grok_tools::implementations::grok_build::ask_user_question::UserQuestionRequest,
+    mode: xai_grok_tools::implementations::grok_build::ask_user_question::AskUserQuestionMode,
+    pending_target: &crate::session::pending_interaction::PendingInteractionTarget,
+    gateway: GatewaySender,
+) {
+    use agent_client_protocol::Client as _;
+    use xai_grok_tools::implementations::grok_build::ask_user_question::{
+        AskUserQuestionExtRequest, AskUserQuestionExtResponse, UserQuestionError,
+        UserQuestionResponse,
+    };
+
+    let reservation = pending_target.prepare(
+        &request.tool_call_id,
+        crate::session::pending_interaction::PendingKind::Question,
+    );
+    let tool_call_id = reservation.key().to_owned();
+    let ext_req = AskUserQuestionExtRequest {
+        session_id: reservation.session_id().0.to_string(),
+        tool_call_id: tool_call_id.clone(),
+        questions: request.questions.clone(),
+        mode,
+    };
+    debug_assert!(
+        !ext_req.session_id.is_empty(),
+        "ask_user_question reverse-request must carry a non-empty sessionId (design §5.4)"
+    );
+    let ext_request = agent_client_protocol::ExtRequest::new(
+        "x.ai/ask_user_question",
+        serde_json::value::to_raw_value(&ext_req)
+            .expect("AskUserQuestionExtRequest serialization should not fail")
+            .into(),
+    );
+    let questions_for_response = request.questions.clone();
+    let result = {
+        let _pending_guard = reservation.arm(gateway.clone());
+        tokio::select! {
+            biased;
+            () = request.result_tx.closed() => {
+                tracing::info!(
+                    %tool_call_id,
+                    "ask_user_question tool receiver closed (timeout or cancel); abandoning ACP wait"
+                );
+                Ok(UserQuestionResponse::Cancelled)
+            }
+            acp_result = gateway.ext_method(ext_request) => {
+                match acp_result {
+                    Ok(raw) => {
+                        match serde_json::from_str::<AskUserQuestionExtResponse>(
+                            raw.0.get(),
+                        ) {
+                            Ok(typed) => Ok(typed.into_response(questions_for_response)),
+                            Err(e) => Err(UserQuestionError::MalformedResponse(
+                                e.to_string(),
+                            )),
+                        }
+                    }
+                    Err(e) => Err(UserQuestionError::TransportError(e.to_string())),
+                }
+            }
+        }
+    };
+    let _ = request.result_tx.send(result);
+}
+
+#[cfg(test)]
+mod user_question_correlation_tests {
+    use super::*;
+    use crate::session::pending_interaction::{PendingInteractionTarget, PendingKind};
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+    use xai_grok_tools::implementations::grok_build::ask_user_question::{
+        AskUserQuestionExtRequest, AskUserQuestionMode, UserQuestionRequest,
+    };
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn child_user_question_correlates_to_parent_session_and_cleans_up_on_cancel() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let parent_pending = Arc::new(Mutex::new(HashMap::new()));
+                let parent_sid = acp::SessionId::new("parent-root");
+                let target = PendingInteractionTarget::for_child(
+                    parent_pending.clone(),
+                    parent_sid.clone(),
+                    "child-ask-1".to_owned(),
+                );
+                let (gw_tx, mut gw_rx) = tokio::sync::mpsc::unbounded_channel();
+                let (resp_tx, resp_rx) = tokio::sync::oneshot::channel();
+                let request = UserQuestionRequest {
+                    tool_call_id: "call-1".to_owned(),
+                    questions: vec![],
+                    result_tx: resp_tx,
+                };
+
+                let task = tokio::task::spawn_local({
+                    let target = target.clone();
+                    async move {
+                        dispatch_user_question_request(
+                            request,
+                            AskUserQuestionMode::Plan,
+                            &target,
+                            GatewaySender::new(gw_tx),
+                        )
+                        .await;
+                    }
+                });
+
+                let mut seen_pending_notif = None;
+                let mut seen_ext_req = None;
+                let mut held_ext_tx = None;
+                while seen_pending_notif.is_none() || seen_ext_req.is_none() {
+                    let msg = tokio::time::timeout(
+                        std::time::Duration::from_secs(5),
+                        gw_rx.recv(),
+                    )
+                    .await
+                    .expect("expected gateway message")
+                    .expect("gateway open");
+                    match msg {
+                        xai_acp_lib::AcpClientMessage::ExtNotification(notif) => {
+                            let parsed: crate::extensions::notification::SessionNotification =
+                                serde_json::from_str(notif.params.get()).unwrap();
+                            seen_pending_notif = Some(parsed);
+                        }
+                        xai_acp_lib::AcpClientMessage::ExtMethod(args) => {
+                            assert_eq!(args.request.method.as_ref(), "x.ai/ask_user_question");
+                            let parsed: AskUserQuestionExtRequest =
+                                serde_json::from_str(args.request.params.get()).unwrap();
+                            seen_ext_req = Some(parsed);
+                            held_ext_tx = Some(args.response_tx);
+                        }
+                        _ => {}
+                    }
+                }
+
+                let ext_req = seen_ext_req.unwrap();
+                assert_eq!(ext_req.session_id, "parent-root");
+                assert_eq!(ext_req.tool_call_id, "subagent:child-ask-1:question:call-1#1");
+                assert_eq!(ext_req.mode, AskUserQuestionMode::Plan);
+
+                let notif = seen_pending_notif.unwrap();
+                assert_eq!(notif.session_id, parent_sid);
+                assert!(matches!(
+                    notif.update,
+                    crate::extensions::notification::SessionUpdate::PendingInteraction {
+                        ref tool_call_id,
+                        kind: PendingKind::Question,
+                    } if tool_call_id == &ext_req.tool_call_id
+                ));
+                assert_eq!(
+                    parent_pending
+                        .lock()
+                        .unwrap()
+                        .get(&ext_req.tool_call_id)
+                        .copied(),
+                    Some(PendingKind::Question)
+                );
+
+                // Cancelling the tool (dropping resp_rx) abandons the ACP wait and resolves parent pending.
+                drop(resp_rx);
+                task.await.expect("dispatch task finished cleanly");
+
+                let resolved_msg = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    gw_rx.recv(),
+                )
+                .await
+                .expect("expected InteractionResolved broadcast")
+                .expect("gateway open");
+                let xai_acp_lib::AcpClientMessage::ExtNotification(notif) = resolved_msg else {
+                    panic!("expected ExtNotification, got {resolved_msg:?}");
+                };
+                let parsed: crate::extensions::notification::SessionNotification =
+                    serde_json::from_str(notif.params.get()).unwrap();
+                assert_eq!(parsed.session_id, parent_sid);
+                assert!(matches!(
+                    parsed.update,
+                    crate::extensions::notification::SessionUpdate::InteractionResolved {
+                        ref tool_call_id,
+                    } if tool_call_id == &ext_req.tool_call_id
+                ));
+                assert!(parent_pending.lock().unwrap().is_empty());
+                drop(held_ext_tx);
+            })
+            .await;
     }
 }

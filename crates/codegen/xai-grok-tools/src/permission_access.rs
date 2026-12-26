@@ -43,6 +43,30 @@ impl From<&crate::types::ToolInput> for AccessKind {
             ToolInput::SendSubagentMessage(message) => AccessKind::AgentMessage {
                 subagent_id: message.subagent_id.clone(),
             },
+            ToolInput::SpawnAgent(input) => AccessKind::TeamCoordination {
+                tool_name: "spawn_agent".to_owned(),
+                target: Some(input.task_name.clone()),
+            },
+            ToolInput::SendMessage(input) => AccessKind::TeamCoordination {
+                tool_name: "send_message".to_owned(),
+                target: Some(input.target.clone()),
+            },
+            ToolInput::FollowupTask(input) => AccessKind::TeamCoordination {
+                tool_name: "followup_task".to_owned(),
+                target: Some(input.target.clone()),
+            },
+            ToolInput::ListAgents(input) => AccessKind::TeamCoordination {
+                tool_name: "list_agents".to_owned(),
+                target: input.path_prefix.clone(),
+            },
+            ToolInput::WaitAgent(_) => AccessKind::TeamCoordination {
+                tool_name: "wait_agent".to_owned(),
+                target: None,
+            },
+            ToolInput::InterruptAgent(input) => AccessKind::TeamCoordination {
+                tool_name: "interrupt_agent".to_owned(),
+                target: Some(input.target.clone()),
+            },
             ToolInput::SendFeedback(_) => AccessKind::Tool("send_feedback".to_owned()),
             ToolInput::WebSearch(ws) => AccessKind::WebSearch(ws.query.clone()),
             ToolInput::SearchReplace(search_replace) => {
@@ -85,10 +109,32 @@ fn dynamic_has_field(value: &serde_json::Value, keys: &[&str]) -> bool {
         .is_some_and(|object| keys.iter().any(|key| object.contains_key(*key)))
 }
 fn access_kind_from_dynamic(value: &serde_json::Value) -> AccessKind {
-    if let Some(name) = dynamic_string_field(value, &["name", "tool", "tool_name", "variant"])
-        && (name == "send_feedback" || name == "SendFeedback")
-    {
-        return AccessKind::Tool("send_feedback".to_owned());
+    if let Some(name) = dynamic_string_field(value, &["name", "tool", "tool_name", "variant"]) {
+        if name == "send_feedback" || name == "SendFeedback" {
+            return AccessKind::Tool("send_feedback".to_owned());
+        }
+        let team_tool = match name.as_str() {
+            "spawn_agent" | "SpawnAgent" => Some("spawn_agent"),
+            "send_message" | "SendMessage" => Some("send_message"),
+            "followup_task" | "FollowupTask" => Some("followup_task"),
+            "list_agents" | "ListAgents" => Some("list_agents"),
+            "wait_agent" | "WaitAgent" => Some("wait_agent"),
+            "interrupt_agent" | "InterruptAgent" => Some("interrupt_agent"),
+            _ => None,
+        };
+        if let Some(tool_name) = team_tool {
+            let target = dynamic_string_field(value, &["task_name", "target", "path_prefix"]);
+            return AccessKind::TeamCoordination {
+                tool_name: tool_name.to_owned(),
+                target,
+            };
+        }
+    }
+    if dynamic_has_field(value, &["task_name"]) && dynamic_has_field(value, &["message"]) {
+        return AccessKind::TeamCoordination {
+            tool_name: "spawn_agent".to_owned(),
+            target: dynamic_string_field(value, &["task_name"]),
+        };
     }
     if let Some(path) = dynamic_string_field(value, &["filePath", "file_path", "path"]) {
         let is_mutation = dynamic_has_field(
@@ -400,5 +446,99 @@ mod tests {
         ]));
         assert!(allow_read.evaluate(&task).is_none());
         assert!(allow_read.evaluate(&edit).is_none());
+    }
+
+    #[test]
+    fn all_six_native_coordination_tools_map_to_team_coordination_never_read() {
+        use crate::implementations::grok_build::native_agents::{
+            FollowupTaskInput, InterruptInput, ListInput, MessageInput, SpawnAgentInput, WaitInput,
+        };
+        use crate::types::ToolInput;
+
+        let cases: [(&str, ToolInput, Option<&str>); 6] = [
+            (
+                "spawn_agent",
+                ToolInput::from(SpawnAgentInput {
+                    task_name: "worker".into(),
+                    message: "do work".into(),
+                    agent_type: None,
+                    model: None,
+                    fork_turns: None,
+                }),
+                Some("worker"),
+            ),
+            (
+                "send_message",
+                ToolInput::from(MessageInput {
+                    target: "/root/worker".into(),
+                    message: "ping".into(),
+                }),
+                Some("/root/worker"),
+            ),
+            (
+                "followup_task",
+                ToolInput::from(FollowupTaskInput {
+                    target: "/root/worker".into(),
+                    message: "next".into(),
+                }),
+                Some("/root/worker"),
+            ),
+            (
+                "list_agents",
+                ToolInput::from(ListInput {
+                    path_prefix: Some("/root".into()),
+                }),
+                Some("/root"),
+            ),
+            (
+                "wait_agent",
+                ToolInput::from(WaitInput {
+                    timeout_ms: Some(1_000),
+                }),
+                None,
+            ),
+            (
+                "interrupt_agent",
+                ToolInput::from(InterruptInput {
+                    target: "/root/worker".into(),
+                }),
+                Some("/root/worker"),
+            ),
+        ];
+
+        for (expected_tool, input, expected_target) in cases {
+            assert!(
+                !matches!(input, ToolInput::Dynamic(_)),
+                "{expected_tool} must use a typed ToolInput variant, never Dynamic"
+            );
+            let access = AccessKind::from(&input);
+            match access {
+                AccessKind::TeamCoordination { tool_name, target } => {
+                    assert_eq!(tool_name, expected_tool);
+                    assert_eq!(target.as_deref(), expected_target);
+                }
+                other => panic!("{expected_tool} mapped to {other:?} instead of TeamCoordination"),
+            }
+        }
+
+        // Dynamic fallback must also classify named coordination payloads as TeamCoordination, never Read(None).
+        for tool_name in [
+            "spawn_agent",
+            "send_message",
+            "followup_task",
+            "list_agents",
+            "wait_agent",
+            "interrupt_agent",
+        ] {
+            let dyn_input = ToolInput::Dynamic(serde_json::json!({
+                "tool_name": tool_name,
+                "target": "/root/worker",
+            }));
+            let access = AccessKind::from(&dyn_input);
+            assert!(
+                matches!(access, AccessKind::TeamCoordination { tool_name: ref tn, .. } if tn == tool_name),
+                "dynamic {tool_name} must classify as TeamCoordination, got {access:?}"
+            );
+        }
     }
 }

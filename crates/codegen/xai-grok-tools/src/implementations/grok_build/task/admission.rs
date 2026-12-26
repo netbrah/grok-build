@@ -76,8 +76,7 @@ pub(super) enum AdmissionError {
 }
 
 impl AdmissionError {
-    /// Model-facing failure text; reachable only when an operator opts
-    /// into `GROK_SUBAGENT_LIMIT_BEHAVIOR=fail`.
+    /// Model-facing failure for fail mode and nested starts that cannot queue.
     pub(super) fn message(&self) -> String {
         match self {
             Self::ConcurrentLimitReached { limit } => format!(
@@ -103,23 +102,25 @@ impl Admission {
         Self { limits }
     }
 
-    /// `running` is the session's live non-workflow child count.
-    pub(super) fn admit(&self, request: &SubagentRequest, running: usize) -> AdmissionDecision {
+    /// A caller synchronously waiting in this pool cannot release its own slot.
+    pub(super) fn admit(
+        &self,
+        request: &SubagentRequest,
+        running: usize,
+        waits_in_slot: bool,
+    ) -> AdmissionDecision {
         if request.owner.is_workflow() {
             // Workflow agents follow the run's own pool.
             return AdmissionDecision::Start;
         }
         if self.has_capacity(running) {
             AdmissionDecision::Start
+        } else if self.limits.behavior == LimitBehavior::Queue && !waits_in_slot {
+            AdmissionDecision::Enqueue
         } else {
-            match self.limits.behavior {
-                LimitBehavior::Queue => AdmissionDecision::Enqueue,
-                LimitBehavior::Fail => {
-                    AdmissionDecision::Reject(AdmissionError::ConcurrentLimitReached {
-                        limit: self.limits.max_concurrent,
-                    })
-                }
-            }
+            AdmissionDecision::Reject(AdmissionError::ConcurrentLimitReached {
+                limit: self.limits.max_concurrent,
+            })
         }
     }
 

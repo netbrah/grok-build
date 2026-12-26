@@ -666,6 +666,10 @@ pub struct StartupHints {
     /// When true, this session is a subagent child and its prompts should not be appended to the per-CWD prompt_history.jsonl file.
     #[serde(default)]
     pub is_subagent: bool,
+    /// True only when this subagent was spawned as a native v2 named agent (`runtime_overrides.native_agent.is_some()`).
+    /// Prevents v1 `spawn_subagent` children from inheriting native v2 team coordination tools.
+    #[serde(skip)]
+    pub is_native_agent_child: bool,
     /// Parent session id when this session is a subagent child.
     /// Emitted as `parent_agent_id` on the turn span for trace attribution.
     #[serde(default)]
@@ -674,6 +678,26 @@ pub struct StartupHints {
     /// It matches the `SubagentStart`/`SubagentStop` events the parent emits, which also key off the task type, not the resolved agent name.
     #[serde(default)]
     pub subagent_type: Option<String>,
+    /// Short human-readable task description for a subagent child, threaded into permission prompts
+    /// and telemetry so clients can attribute child prompts cleanly.
+    #[serde(default)]
+    pub subagent_description: Option<String>,
+    /// Effective capability ceiling intersected from parent live capabilities and child definition
+    /// before spawn. Applied to the child's inherited `PermissionHandle` and `PlanModeTracker`.
+    #[serde(skip)]
+    pub permission_ceiling: Option<xai_grok_workspace::permission::types::PermissionCapabilities>,
+    /// Parent session's pending-interaction map when this session is a subagent child, so every
+    /// reverse-request dialog (`Permission`, `Question`, `PlanApproval`, `McpElicitation`) registers
+    /// on the parent under a collision-free child-correlated key.
+    #[serde(skip)]
+    pub parent_pending_interactions: Option<crate::session::pending_interaction::PendingInteractions>,
+    /// Parent session id used to route child reverse-request dialogs (`AcpPrompter` and `ExtRequest`),
+    /// ensuring `PendingInteractionGuard` and dialog RPCs always share ONE session id.
+    #[serde(skip)]
+    pub interaction_routing_session_id: Option<agent_client_protocol::SessionId>,
+    /// Per-session monotonic call-instance counter for parent-keyed child interaction correlation.
+    #[serde(skip)]
+    pub interaction_call_seq: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// Set on a fork spawn so `install_system_prompt` does NOT overwrite the inherited System at `conversation[0]`.
     /// The verbatim parent copy already holds the parent's System, and overwriting it would bust the cache prefix.
     #[serde(default)]
@@ -706,6 +730,24 @@ pub struct StartupHints {
 }
 
 impl StartupHints {
+    pub(super) fn interaction_session_id(
+        &self,
+        session_id: &agent_client_protocol::SessionId,
+    ) -> agent_client_protocol::SessionId {
+        if !self.is_subagent {
+            return session_id.clone();
+        }
+        self.interaction_routing_session_id
+            .clone()
+            .or_else(|| {
+                self.parent_session_id
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(agent_client_protocol::SessionId::new)
+            })
+            .unwrap_or_else(|| session_id.clone())
+    }
+
     /// Shared by the spawn path and the resident re-attach path so both resolve identically.
     pub(crate) fn resolve_mcp_strategy(&self) -> xai_grok_telemetry::enums::McpInitStrategy {
         use xai_grok_telemetry::enums::McpInitStrategy;

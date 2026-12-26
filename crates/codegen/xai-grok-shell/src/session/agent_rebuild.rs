@@ -152,6 +152,11 @@ pub(crate) struct AgentRebuildSpec {
     pub user_question_tx: UnboundedSender<UserQuestionRequest>,
     pub subagent_depth: u32,
     pub subagents_max_depth: u32,
+    /// True only when this child session was spawned as a native v2 named agent.
+    pub native_agent_child: bool,
+    /// Effective permission capability ceiling for this session (propagated to nested spawns via
+    /// `SubagentInheritedCeiling` so depth-2+ grandchildren cannot widen back to root authority).
+    pub permission_ceiling: Option<xai_grok_workspace::permission::types::PermissionCapabilities>,
     /// MA-3 (spec Q1.3): the session's resolved `multi_agent_v2` feature
     /// tier (registry row; pin > env > config > default ladder), resolved
     /// once at spawn like the sibling feature booleans. The per-model row
@@ -184,21 +189,24 @@ pub(crate) struct AgentRebuildSpec {
         Option<xai_grok_tools::implementations::grok_build::scheduler::types::SchedulerHandle>,
 }
 
-/// MA-3 gate formula (spec Q1.3; OG parity `agent_rebuild.rs:442-448`, the
-/// `|| subagent_depth > 0` disjunct ported, the provider/backend conjunct
-/// re-sourced per Q1.1/Q1.2, disclosed D-1). Evaluated per session against
-/// the session's OWN resolved model row: a child whose row lacks the flag is
-/// flat (D-4), and a mid-session model switch re-evaluates it (Q1.3).
-/// Default-OFF everywhere: feature ships dark, rows ship `None`.
+/// Native v2 team-coordination enablement gate.
+///
+/// Root sessions (`subagent_depth == 0`) require `subagents_enabled`; child sessions
+/// (`subagent_depth > 0`) require `native_agent_child` so v1 `spawn_subagent` children never
+/// silently arm native v2 coordination tools.
 pub(crate) fn native_agents_enabled_for(
     subagents_enabled: bool,
     subagent_depth: u32,
+    native_agent_child: bool,
     multi_agent_v2_feature: bool,
     model_row: Option<bool>,
 ) -> bool {
-    (subagents_enabled || subagent_depth > 0)
-        && multi_agent_v2_feature
-        && model_row.unwrap_or(false)
+    let allowed_for_session = if subagent_depth > 0 {
+        native_agent_child
+    } else {
+        subagents_enabled
+    };
+    allowed_for_session && multi_agent_v2_feature && model_row.unwrap_or(false)
 }
 impl AgentRebuildSpec {
     /// This is the canonical construction path; see module docs for the invariant.
@@ -295,6 +303,8 @@ impl AgentRebuildSpec {
             user_question_tx,
             subagent_depth,
             subagents_max_depth,
+            native_agent_child,
+            permission_ceiling,
             session_id_str,
             team_scope_id,
             blocking_wait_depth,
@@ -358,6 +368,7 @@ impl AgentRebuildSpec {
         let native_agents_enabled = native_agents_enabled_for(
             *subagents_enabled,
             *subagent_depth,
+            *native_agent_child,
             *multi_agent_v2_feature,
             model_row,
         );
@@ -368,12 +379,14 @@ impl AgentRebuildSpec {
                 "enabled": native_agents_enabled,
                 "subagents_enabled": *subagents_enabled,
                 "subagent_depth": *subagent_depth,
+                "native_agent_child": *native_agent_child,
                 "multi_agent_v2_feature": *multi_agent_v2_feature,
                 "session_model": session_model_key,
                 "cursor_model": models_manager.current_model_id().0.as_ref(),
                 "model_row": model_row,
             })),
         );
+        let definition_capability_mode = definition.capability_mode;
         let presentation = latch_task_model_presentation(models_manager, task_model_policy).await;
         let mut builder = AgentBuilder::new(
             working_directory.clone(),
@@ -538,6 +551,17 @@ impl AgentRebuildSpec {
                         );
                     resources.insert(SubagentDepthCounter(*subagent_depth));
                     resources.insert(MaxSubagentDepth(*subagents_max_depth));
+                    if *subagent_depth > 0
+                        || permission_ceiling.is_some()
+                        || definition_capability_mode.is_some()
+                    {
+                        resources.insert(
+                            xai_grok_tools::implementations::grok_build::task::types::SubagentInheritedCeiling {
+                                capability_mode: definition_capability_mode,
+                                permission_ceiling: *permission_ceiling,
+                            },
+                        );
+                    }
                     resources.insert(SessionIdResource(session_id_str.clone()));
                     // v2 multi-agent mailbox identity: a session addresses its
                     // peers within the team scope (spec MA-2 / recon 1.4).
@@ -654,6 +678,8 @@ pub(crate) fn test_rebuild_spec_default() -> Arc<AgentRebuildSpec> {
         monitor_event_buffer: None,
         user_question_tx: uq_tx,
         subagent_depth: 0,
+        native_agent_child: false,
+        permission_ceiling: None,
         multi_agent_v2_feature: false,
         session_model_id: Arc::new(std::sync::RwLock::new(agent_client_protocol::ModelId::new(
             "test-session-model",
@@ -882,33 +908,49 @@ mod legacy_tests {
     fn native_agents_enabled_for_matrix() {
         for subagents in [false, true] {
             for depth in [0u32, 1] {
-                for row in [None, Some(false), Some(true)] {
-                    assert!(
-                        !native_agents_enabled_for(subagents, depth, false, row),
-                        "feature dark must keep the gate dark ({subagents}/{depth}/{row:?})"
-                    );
+                for native_child in [false, true] {
+                    for row in [None, Some(false), Some(true)] {
+                        assert!(
+                            !native_agents_enabled_for(
+                                subagents,
+                                depth,
+                                native_child,
+                                false,
+                                row,
+                            ),
+                            "feature dark must keep the gate dark ({subagents}/{depth}/{native_child}/{row:?})"
+                        );
+                    }
                 }
             }
         }
         assert!(
-            !native_agents_enabled_for(true, 0, true, None),
+            !native_agents_enabled_for(true, 0, false, true, None),
             "row absent: dark"
         );
         assert!(
-            !native_agents_enabled_for(true, 0, true, Some(false)),
+            !native_agents_enabled_for(true, 0, false, true, Some(false)),
             "row false: dark"
         );
         assert!(
-            !native_agents_enabled_for(false, 0, true, Some(true)),
-            "no subagents and not a subagent: dark (OG parity)"
+            !native_agents_enabled_for(false, 0, false, true, Some(true)),
+            "root without subagents: dark"
         );
         assert!(
-            native_agents_enabled_for(true, 0, true, Some(true)),
-            "all conjuncts: armed"
+            native_agents_enabled_for(true, 0, false, true, Some(true)),
+            "root with all conjuncts: armed"
         );
         assert!(
-            native_agents_enabled_for(false, 1, true, Some(true)),
-            "subagent depth re-arms the gate (Q1.3 disjunct)"
+            !native_agents_enabled_for(true, 1, false, true, Some(true)),
+            "v1 spawn_subagent child must stay dark even when feature and model row are on"
+        );
+        assert!(
+            !native_agents_enabled_for(false, 1, false, true, Some(true)),
+            "v1 spawn_subagent child at max depth must stay dark"
+        );
+        assert!(
+            native_agents_enabled_for(false, 1, true, true, Some(true)),
+            "native v2 child re-arms the gate even at max depth"
         );
     }
 

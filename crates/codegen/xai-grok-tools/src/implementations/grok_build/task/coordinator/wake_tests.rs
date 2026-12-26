@@ -717,6 +717,50 @@ async fn completed_wake_queues_at_concurrent_limit_until_slot_frees() {
 }
 
 #[tokio::test]
+async fn child_wake_never_waits_for_its_own_slot() {
+    use xai_grok_permission_rules::types::PermissionCapabilities;
+
+    for slots in [1, 2] {
+        let mut harness = harness_with_config(false, limited(slots, LimitBehavior::Queue));
+        let backend = parent_backend(&harness);
+        complete_child(&mut harness, &backend, CHILD_ID).await;
+        harness.requests.recv().await.unwrap();
+        let mut caller = request(&uuid::Uuid::now_v7().to_string(), true);
+        caller.runtime_overrides.permission_ceiling = Some(PermissionCapabilities::default_ask());
+        let _caller = tokio::spawn(async move { backend.spawn(caller, None).await });
+        let sender = harness.wake_runs.recv().await.unwrap().6.unwrap();
+        harness.requests.recv().await.unwrap();
+        harness.started.recv().await.unwrap();
+        let message = ActiveAgentMessageRequest::try_from_parts(
+            ActiveMessageTarget::Agent {
+                agent_id: xai_message_delivery_core::AgentId::from_uuid_v7(CHILD_ID).unwrap(),
+            },
+            "continue",
+            ActiveAgentMessageOperation::Queue,
+        )
+        .unwrap();
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(2), sender.send(message))
+            .await
+            .expect("a wake must not wait for the sender to finish");
+        if slots == 1 {
+            assert_eq!(outcome, ActiveAgentMessageOutcome::NotActiveOrFinalizing);
+            assert_eq!(harness.backend.registry_counts().await.queued, 0);
+        } else {
+            assert!(matches!(
+                outcome,
+                ActiveAgentMessageOutcome::Accepted { .. }
+            ));
+            let woken = harness.requests.recv().await.unwrap();
+            assert_eq!(
+                woken.runtime_overrides.permission_ceiling,
+                Some(PermissionCapabilities::default_ask())
+            );
+        }
+        harness.actor.abort();
+    }
+}
+
+#[tokio::test]
 async fn completed_wake_rejects_at_concurrent_limit_without_losing_terminal_record() {
     let mut harness = harness_with_config(false, limited(1, LimitBehavior::Fail));
     let backend = parent_backend(&harness);

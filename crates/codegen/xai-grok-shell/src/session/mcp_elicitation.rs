@@ -1,6 +1,5 @@
 use std::cell::Cell;
 use std::rc::Rc;
-use std::sync::Arc;
 
 use agent_client_protocol as acp;
 use agent_client_protocol::Client as _;
@@ -11,9 +10,7 @@ use xai_grok_mcp::elicitation::{
 use xai_grok_mcp::wire::MCP_ELICIT;
 use xai_grok_tools::mcp_elicitation::{McpElicitExtRequest, McpElicitExtResponse};
 
-use crate::session::pending_interaction::{
-    PendingInteractionGuard, PendingInteractions, PendingKind,
-};
+use crate::session::pending_interaction::{PendingInteractionTarget, PendingKind};
 
 pub(crate) struct ElicitationCoordinatorGuard {
     inbox: ElicitationInbox,
@@ -33,21 +30,13 @@ impl Drop for ElicitationCoordinatorGuard {
 pub(crate) fn spawn_elicitation_coordinator(
     job_rx: ElicitationInbox,
     gateway: GatewaySender,
-    session_id: acp::SessionId,
-    pending_interactions: PendingInteractions,
+    pending_target: PendingInteractionTarget,
     non_interactive: Rc<Cell<bool>>,
 ) -> ElicitationCoordinatorGuard {
     let inbox = job_rx.clone();
     let task = tokio::task::spawn_local(async move {
         while let Some(job) = job_rx.recv().await {
-            handle_one_job(
-                job,
-                &gateway,
-                &session_id,
-                &pending_interactions,
-                non_interactive.get(),
-            )
-            .await;
+            handle_one_job(job, &gateway, &pending_target, non_interactive.get()).await;
         }
     });
     ElicitationCoordinatorGuard {
@@ -59,8 +48,7 @@ pub(crate) fn spawn_elicitation_coordinator(
 async fn handle_one_job(
     job: ElicitationJob,
     gateway: &GatewaySender,
-    session_id: &acp::SessionId,
-    pending_interactions: &PendingInteractions,
+    pending_target: &PendingInteractionTarget,
     non_interactive: bool,
 ) {
     // `fields` was validated by `bridge_elicit` before the job was queued.
@@ -70,6 +58,9 @@ async fn handle_one_job(
         mut response_tx,
     } = job;
 
+    if response_tx.is_closed() {
+        return;
+    }
     if non_interactive {
         tracing::info!(
             server = %server_name,
@@ -79,11 +70,12 @@ async fn handle_one_job(
         return;
     }
 
-    let tool_call_id = format!("mcp-elicit-{}", uuid::Uuid::new_v4());
+    let raw_id = format!("mcp-elicit-{}", uuid::Uuid::new_v4());
+    let reservation = pending_target.prepare(&raw_id, PendingKind::McpElicitation);
 
     let ext_req = McpElicitExtRequest {
-        session_id: session_id.0.to_string(),
-        tool_call_id: tool_call_id.clone(),
+        session_id: reservation.session_id().0.to_string(),
+        tool_call_id: reservation.key().to_owned(),
         server_name: server_name.clone(),
         message: fields.message,
         mode: fields.mode,
@@ -107,13 +99,7 @@ async fn handle_one_job(
         }
     };
 
-    let _pending_guard = PendingInteractionGuard::new(
-        Arc::clone(pending_interactions),
-        gateway.clone(),
-        session_id.clone(),
-        tool_call_id,
-        PendingKind::McpElicitation,
-    );
+    let _pending_guard = reservation.arm(gateway.clone());
 
     // Race the user's answer against the MCP side abandoning the job:
     // when the server cancels `elicitation/create` (or the client is torn down), the bridge drops its receiver and `response_tx.closed()` fires
@@ -207,5 +193,105 @@ mod tests {
     #[test]
     fn cancel_helper() {
         assert_eq!(cancel_result().action, ElicitationAction::Cancel);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn abandoning_a_child_mcp_elicitation_keeps_the_sibling_pending_on_the_parent() {
+        use crate::extensions::notification::{SessionNotification, SessionUpdate};
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
+        use xai_acp_lib::AcpClientMessage;
+        use xai_grok_mcp::elicitation::WireElicitFields;
+
+        let test = tokio::task::LocalSet::new();
+        test.run_until(tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            async {
+                let parent_pending = Arc::new(Mutex::new(HashMap::new()));
+                let parent_sid = acp::SessionId::new("parent-root");
+                let (gw_tx, mut gw_rx) = tokio::sync::mpsc::unbounded_channel();
+                let mut requests = Vec::new();
+                for child in ["first", "second"] {
+                    let target = PendingInteractionTarget::for_child(
+                        parent_pending.clone(),
+                        parent_sid.clone(),
+                        child.to_owned(),
+                    );
+                    let inbox = ElicitationInbox::new();
+                    let coordinator = spawn_elicitation_coordinator(
+                        inbox.clone(),
+                        GatewaySender::new(gw_tx.clone()),
+                        target,
+                        Rc::new(Cell::new(false)),
+                    );
+                    let (response_tx, response_rx) = tokio::sync::oneshot::channel();
+                    inbox
+                        .push(ElicitationJob {
+                            server_name: "demo".to_owned(),
+                            fields: WireElicitFields {
+                                message: "Provide input".to_owned(),
+                                mode: McpElicitModeFields::Form {
+                                    requested_schema: None,
+                                },
+                            },
+                            response_tx,
+                        })
+                        .unwrap();
+
+                    let AcpClientMessage::ExtNotification(notif) = gw_rx.recv().await.unwrap()
+                    else {
+                        panic!("expected a pending interaction");
+                    };
+                    let pending: SessionNotification =
+                        serde_json::from_str(notif.params.get()).unwrap();
+                    assert_eq!(pending.session_id, parent_sid);
+                    let AcpClientMessage::ExtMethod(args) = gw_rx.recv().await.unwrap() else {
+                        panic!("expected an elicitation");
+                    };
+                    assert_eq!(args.request.method.as_ref(), MCP_ELICIT);
+                    let request: McpElicitExtRequest =
+                        serde_json::from_str(args.request.params.get()).unwrap();
+                    assert_eq!(request.session_id, "parent-root");
+                    let key = request.tool_call_id;
+                    assert!(
+                        key.starts_with(&format!("subagent:{child}:mcp_elicitation:mcp-elicit-"))
+                    );
+                    assert!(matches!(pending.update, SessionUpdate::PendingInteraction {
+                    tool_call_id, kind: PendingKind::McpElicitation,
+                } if tool_call_id == key));
+                    requests.push((coordinator, key, response_rx, args.response_tx));
+                }
+                assert_eq!(parent_pending.lock().unwrap().len(), 2);
+                let (_second, second_key, second_rx, second_reply) = requests.pop().unwrap();
+                let (_first, first_key, first_rx, _first_reply) = requests.pop().unwrap();
+                drop(first_rx);
+                let AcpClientMessage::ExtNotification(notif) = gw_rx.recv().await.unwrap() else {
+                    panic!("expected a resolved interaction");
+                };
+                let resolved: SessionNotification =
+                    serde_json::from_str(notif.params.get()).unwrap();
+                assert_eq!(resolved.session_id, parent_sid);
+                assert!(
+                    matches!(resolved.update, SessionUpdate::InteractionResolved {
+                tool_call_id,
+            } if tool_call_id == first_key)
+                );
+                assert_eq!(
+                    *parent_pending.lock().unwrap(),
+                    HashMap::from([(second_key, PendingKind::McpElicitation)]),
+                );
+                let answer = serde_json::value::to_raw_value(&McpElicitExtResponse::Accept {
+                    content: None,
+                })
+                .unwrap();
+                second_reply
+                    .send(Ok(acp::ExtResponse::new(Arc::from(answer))))
+                    .unwrap();
+                assert_eq!(second_rx.await.unwrap().action, ElicitationAction::Accept);
+                assert!(parent_pending.lock().unwrap().is_empty());
+            },
+        ))
+        .await
+        .expect("both child coordinators must finish their prompts");
     }
 }

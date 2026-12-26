@@ -385,6 +385,7 @@ pub enum ProtectedEditReason {
     GrokSandbox,
     ClaudeSettings,
     CursorHooks,
+    CommandConfig,
     /// Fail-closed / unclassified sensitive path; no user copy yet.
     Sensitive,
 }
@@ -401,6 +402,7 @@ impl ProtectedEditReason {
             Self::GrokSandbox => "grok_sandbox",
             Self::ClaudeSettings => "claude_settings",
             Self::CursorHooks => "cursor_hooks",
+            Self::CommandConfig => "command_config",
             Self::Sensitive => "sensitive",
         }
     }
@@ -433,6 +435,9 @@ impl ProtectedEditReason {
             ),
             Self::CursorHooks => Some(
                 "Note: This edit contains changes to Cursor hooks, which can run automatically in later sessions without a separate execution approval.",
+            ),
+            Self::CommandConfig => Some(
+                "Note: This edit contains changes to a command or toolchain configuration file, which can execute commands automatically on later tool invocations without a separate execution approval.",
             ),
             Self::Sensitive => None,
         }
@@ -530,6 +535,9 @@ fn protected_edit_reason(path: &Path) -> Option<ProtectedEditReason> {
     if let Some(reason) = protected_grok_config_file(path, &string_components) {
         return Some(reason);
     }
+    if protected_command_config_path(path, &string_components) {
+        return Some(ProtectedEditReason::CommandConfig);
+    }
     if path == Path::new("/etc") || path.starts_with(Path::new("/etc")) {
         return Some(ProtectedEditReason::Etc);
     }
@@ -614,6 +622,51 @@ fn protected_git_hooks_path(components: &[&str]) -> bool {
                     .get(git + 2..)
                     .is_some_and(|rest| rest.iter().skip(1).any(|component| *component == "hooks"))
         })
+}
+
+/// Command and toolchain configuration files whose contents can run arbitrary commands or redefine
+/// executable commands on subsequent invocations (e.g., git `core.fsmonitor`/`core.sshCommand`,
+/// cargo `build.rustc-wrapper`/`target.*.runner`, direnv `.envrc`, project `.mcp.json`, package
+/// manager rc files, and slash-command directories).
+fn protected_command_config_path(path: &Path, components: &[&str]) -> bool {
+    let file = components.last().copied().unwrap_or("");
+    if matches!(
+        file,
+        ".gitconfig" | ".envrc" | ".npmrc" | ".yarnrc" | ".yarnrc.yml" | ".mcp.json"
+    ) {
+        return true;
+    }
+    if components.ends_with(&[".git", "config"])
+        || components.ends_with(&[".config", "git", "config"])
+        || components.ends_with(&[".cargo", "config.toml"])
+        || components.ends_with(&[".cargo", "config"])
+        || components.ends_with(&[".pip", "pip.conf"])
+        || components.ends_with(&[".config", "pip", "pip.conf"])
+    {
+        return true;
+    }
+    // Git submodule configs: `.git/modules/<name...>/config`
+    if file == "config"
+        && components.iter().enumerate().any(|(git, component)| {
+            *component == ".git"
+                && components.get(git + 1) == Some(&"modules")
+                && git + 3 < components.len()
+        })
+    {
+        return true;
+    }
+    // Custom slash-command config trees: `{.grok,.claude,.cursor}/commands/...` or `$GROK_HOME/commands/...`.
+    if components.windows(2).any(|pair| {
+        matches!(
+            pair,
+            [".grok", "commands"] | [".claude", "commands"] | [".cursor", "commands"]
+        )
+    }) {
+        return true;
+    }
+    grok_home_matches(xai_grok_config::user_grok_home().as_deref(), |home| {
+        path.starts_with(home.join("commands"))
+    })
 }
 
 /// `resolved_path` is already physical; resolve `root` so platform aliases such as macOS `/etc -> /private/etc` compare in the same namespace.
@@ -1576,6 +1629,49 @@ mod tests {
             .join("permission_grok-pager.toml");
         assert_eq!(edit_target_protection(&workspace_grant), None);
         assert!(ProtectedEditReason::Sensitive.description().is_none());
+    }
+
+    #[test]
+    fn command_config_files_escalate_as_protected_edits() {
+        let _home = isolated_home();
+        for path in [
+            "/work/repo/.git/config",
+            "/work/repo/.git/modules/sub/config",
+            "/home/user/.gitconfig",
+            "/home/user/.config/git/config",
+            "/work/repo/.cargo/config.toml",
+            "/home/user/.cargo/config",
+            "/work/repo/.envrc",
+            "/work/repo/.npmrc",
+            "/work/repo/.yarnrc",
+            "/work/repo/.yarnrc.yml",
+            "/home/user/.pip/pip.conf",
+            "/home/user/.config/pip/pip.conf",
+            "/work/repo/.mcp.json",
+            "/work/repo/.grok/commands/deploy.md",
+            "/work/repo/.claude/commands/review.md",
+            "/work/repo/.cursor/commands/build.md",
+        ] {
+            assert_eq!(
+                edit_target_protection(Path::new(path)),
+                Some(ProtectedEditReason::CommandConfig),
+                "{path} must escalate as command_config"
+            );
+        }
+        assert_eq!(ProtectedEditReason::CommandConfig.kind(), "command_config");
+        assert!(ProtectedEditReason::CommandConfig.description().is_some());
+        // Normal source and Cargo.toml files remain unprotected.
+        for path in [
+            "/work/repo/Cargo.toml",
+            "/work/repo/src/config.toml",
+            "/work/repo/docs/commands/readme.md",
+        ] {
+            assert_eq!(
+                edit_target_protection(Path::new(path)),
+                None,
+                "{path} should not falsely trigger command_config"
+            );
+        }
     }
 
     #[test]

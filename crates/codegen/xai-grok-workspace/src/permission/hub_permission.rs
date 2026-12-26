@@ -9,7 +9,9 @@ use xai_tool_protocol::SessionId;
 use xai_tool_runtime::ToolApprovalPolicy;
 
 use crate::permission::prompter::{PromptOutcome, tool_name_for_access};
-use crate::permission::types::{AccessKind, HookAsk};
+use crate::permission::types::{
+    AccessKind, HookAsk, SUBAGENT_ATTRIBUTION_META_KEY, SubagentAttribution,
+};
 
 static PERMISSION_REPLY_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
     register_histogram_vec!(
@@ -129,6 +131,7 @@ fn scope_for_access(access: &AccessKind) -> &'static str {
         | AccessKind::Edit(_)
         | AccessKind::MCPTool { .. }
         | AccessKind::AgentMessage { .. }
+        | AccessKind::TeamCoordination { .. }
         | AccessKind::Tool(_) => "write",
         AccessKind::Read(_)
         | AccessKind::Grep { .. }
@@ -149,6 +152,14 @@ fn describe_access(access: &AccessKind) -> String {
         AccessKind::AgentMessage { subagent_id } => {
             format!("Send a message to subagent {subagent_id}")
         }
+        AccessKind::TeamCoordination {
+            tool_name,
+            target: Some(target),
+        } => format!("Run team coordination {tool_name} ({target})"),
+        AccessKind::TeamCoordination {
+            tool_name,
+            target: None,
+        } => format!("Run team coordination {tool_name}"),
         AccessKind::Tool(name) => format!("Run {name}"),
     }
 }
@@ -159,6 +170,7 @@ pub(crate) fn build_permission_payload(
     access: &AccessKind,
     tool_call_id: &str,
     hook_ask: Option<&HookAsk>,
+    subagent: Option<&SubagentAttribution>,
     policy: ToolApprovalPolicy,
 ) -> Value {
     let description = match hook_ask {
@@ -173,12 +185,30 @@ pub(crate) fn build_permission_payload(
         "tool_approval_policy": policy,
     });
     if let Some(map) = payload.as_object_mut() {
+        if let Some(child) = subagent {
+            map.insert(
+                "_meta".to_owned(),
+                serde_json::json!({(SUBAGENT_ATTRIBUTION_META_KEY): child}),
+            );
+        }
         match access {
             AccessKind::Bash(command) => {
                 map.insert("bash_command".to_owned(), Value::from(command.clone()));
             }
             AccessKind::AgentMessage { subagent_id } => {
                 map.insert("subagent_id".to_owned(), Value::from(subagent_id.clone()));
+            }
+            AccessKind::TeamCoordination { tool_name, target } => {
+                map.insert(
+                    "team_coordination_tool".to_owned(),
+                    Value::from(tool_name.clone()),
+                );
+                if let Some(target) = target {
+                    map.insert(
+                        "team_coordination_target".to_owned(),
+                        Value::from(target.clone()),
+                    );
+                }
             }
             AccessKind::Edit(path) => {
                 map.insert(
@@ -267,9 +297,10 @@ pub async fn request_permission_via_hub(
     access: &AccessKind,
     tool_call_id: &str,
     hook_ask: Option<&HookAsk>,
+    subagent: Option<&SubagentAttribution>,
     policy: ToolApprovalPolicy,
 ) -> PromptOutcome {
-    let payload = build_permission_payload(access, tool_call_id, hook_ask, policy);
+    let payload = build_permission_payload(access, tool_call_id, hook_ask, subagent, policy);
     match transport.request_permission(payload).await {
         Ok(reply) => match reply_to_outcome(&reply, access) {
             PromptOutcome::AllowAlways if matches!(access, AccessKind::Edit(_)) => {
@@ -278,7 +309,9 @@ pub async fn request_permission_via_hub(
             PromptOutcome::AllowAlways
                 if matches!(
                     access,
-                    AccessKind::AgentMessage { .. } | AccessKind::Tool(_)
+                    AccessKind::AgentMessage { .. }
+                        | AccessKind::TeamCoordination { .. }
+                        | AccessKind::Tool(_)
                 ) =>
             {
                 PromptOutcome::AllowOnce
@@ -315,6 +348,7 @@ mod tests {
             &AccessKind::Bash("rm -rf /tmp/x".into()),
             "tc-1",
             /*hook_ask=*/ None,
+            None,
             ToolApprovalPolicy::GrantsAllowed,
         );
         assert_eq!(
@@ -355,6 +389,7 @@ mod tests {
                 hook_name: "guard".to_owned(),
                 reason: Some("confirm this".to_owned()),
             }),
+            None,
             ToolApprovalPolicy::GrantsAllowed,
         );
         assert_eq!(
@@ -373,6 +408,7 @@ mod tests {
             },
             "tc-message",
             /*hook_ask=*/ None,
+            None,
             ToolApprovalPolicy::GrantsAllowed,
         );
         assert_eq!(
@@ -405,6 +441,7 @@ mod tests {
             &AccessKind::Edit("src/main.rs".into()),
             "tc-2",
             /*hook_ask=*/ None,
+            None,
             ToolApprovalPolicy::GrantsAllowed,
         );
         assert_eq!(
@@ -440,6 +477,7 @@ mod tests {
             },
             "tc-3",
             /*hook_ask=*/ None,
+            None,
             ToolApprovalPolicy::GrantsAllowed,
         );
         assert_eq!(
@@ -596,6 +634,7 @@ mod tests {
             &AccessKind::Bash("ls -la".into()),
             "tc-7",
             /*hook_ask=*/ None,
+            None,
             ToolApprovalPolicy::GrantsAllowed,
         )
         .await;
@@ -627,6 +666,7 @@ mod tests {
             &AccessKind::Edit("a.rs".into()),
             "tc-8",
             /*hook_ask=*/ None,
+            None,
             ToolApprovalPolicy::GrantsAllowed,
         )
         .await;
@@ -644,6 +684,7 @@ mod tests {
             &AccessKind::Edit("a.rs".into()),
             "tc-9",
             /*hook_ask=*/ None,
+            None,
             ToolApprovalPolicy::GrantsAllowed,
         )
         .await;
@@ -659,6 +700,7 @@ mod tests {
             },
             "tc-message",
             /*hook_ask=*/ None,
+            None,
             ToolApprovalPolicy::GrantsAllowed,
         )
         .await;
@@ -675,6 +717,7 @@ mod tests {
             },
             "tc-10",
             /*hook_ask=*/ None,
+            None,
             ToolApprovalPolicy::GrantsAllowed,
         )
         .await;

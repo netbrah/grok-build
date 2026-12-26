@@ -120,6 +120,7 @@ fn promote_deferred(
             definition_background: false,
             control: TestControl { admissions },
         },
+        ceiling: Default::default(),
         defer_admission: true,
         respond_to,
     });

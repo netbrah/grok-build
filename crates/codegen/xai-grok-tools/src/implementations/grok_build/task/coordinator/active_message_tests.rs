@@ -329,6 +329,7 @@ pub(in super::super) fn promote_pending(
             definition_background: false,
             control: TestControl { admissions },
         },
+        ceiling: Default::default(),
         defer_admission: false,
         respond_to,
     });

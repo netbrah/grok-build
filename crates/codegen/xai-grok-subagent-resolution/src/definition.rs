@@ -227,10 +227,13 @@ pub fn apply_child_tool_policy(
         mode.filter_tool_config(&mut definition.tool_config);
     }
     if !allow_nested_subagents {
-        definition
-            .tool_config
-            .tools
-            .retain(|tool| tool.kind != Some(ToolKind::Task));
+        definition.tool_config.tools.retain(|tool| {
+            tool.kind != Some(ToolKind::Task)
+                && !matches!(
+                    tool.id.rsplit_once(':').map(|(_, n)| n).unwrap_or(&tool.id),
+                    "spawn_agent"
+                )
+        });
         prune_orphaned_background_task_tools(&mut definition.tool_config);
     }
     definition.tool_config.tools.retain(|tool| {
@@ -508,5 +511,21 @@ mod tests {
         .await
         .unwrap();
         assert!(message.contains("Use the project contract."));
+    }
+
+    #[test]
+    fn child_tool_policy_strips_spawn_agent_when_nested_subagents_disallowed() {
+        let mut def = AgentDefinition::general_purpose();
+        def.tool_config.tools.push(ToolConfig::for_tool::<
+            xai_grok_tools::implementations::grok_build::SpawnAgentTool,
+        >());
+        apply_child_tool_policy(&mut def, None, false);
+        assert!(
+            def.tool_config
+                .tools
+                .iter()
+                .all(|t| !t.id.ends_with("spawn_agent") && t.kind != Some(ToolKind::Task)),
+            "disallowing nested subagents must strip both task and spawn_agent"
+        );
     }
 }

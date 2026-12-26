@@ -33,6 +33,17 @@ fn policy_wire() -> Value {
     })
 }
 
+fn with_delegation_tool(mut request: ConversationRequest) -> ConversationRequest {
+    request.tools = vec![xai_grok_sampling_types::ToolSpec {
+        name: "task".to_owned(),
+        description: Some("Delegate work to a subagent".to_owned()),
+        parameters: json!({"type": "object"}),
+        exposure: xai_grok_sampling_types::ToolExposure::default(),
+        namespace: None,
+    }];
+    request
+}
+
 fn native_call() -> Value {
     json!({
         "type": "tool_search_call",
@@ -184,7 +195,9 @@ async fn assert_anchored_mixed_builder(streaming: bool) {
     let mut anchor = None;
     let first = capture_conversation(
         streaming,
-        ConversationRequest::from_items(prefix_items()).with_conv_id(CONVERSATION_ID),
+        with_delegation_tool(
+            ConversationRequest::from_items(prefix_items()).with_conv_id(CONVERSATION_ID),
+        ),
         &mut anchor,
     )
     .await;
@@ -204,7 +217,9 @@ async fn assert_anchored_mixed_builder(streaming: bool) {
     items.extend(mixed_items());
     let second = capture_conversation(
         streaming,
-        ConversationRequest::from_items(items.clone()).with_conv_id(CONVERSATION_ID),
+        with_delegation_tool(
+            ConversationRequest::from_items(items.clone()).with_conv_id(CONVERSATION_ID),
+        ),
         &mut anchor,
     )
     .await;
@@ -241,11 +256,13 @@ async fn both_builders_preserve_legacy_and_first_tail_placement() {
             let mut items = prefix_items();
             items.extend(mixed_items());
             items.push(ConversationItem::user("final user"));
-            let request = ConversationRequest::from_items(items.clone()).with_conv_id(if legacy {
-                ""
-            } else {
-                CONVERSATION_ID
-            });
+            let request = with_delegation_tool(
+                ConversationRequest::from_items(items.clone()).with_conv_id(if legacy {
+                    ""
+                } else {
+                    CONVERSATION_ID
+                }),
+            );
             let mut anchor = None;
             let body = capture_conversation(streaming, request, &mut anchor).await;
             let mut expected = prefix_wire();
@@ -279,7 +296,9 @@ async fn both_builders_reanchor_reset_prefix_at_tail_without_moving_raw_values()
         let mut anchor = None;
         capture_conversation(
             streaming,
-            ConversationRequest::from_items(prefix_items()).with_conv_id(CONVERSATION_ID),
+            with_delegation_tool(
+                ConversationRequest::from_items(prefix_items()).with_conv_id(CONVERSATION_ID),
+            ),
             &mut anchor,
         )
         .await;
@@ -291,7 +310,9 @@ async fn both_builders_reanchor_reset_prefix_at_tail_without_moving_raw_values()
         items.extend(mixed_items());
         let body = capture_conversation(
             streaming,
-            ConversationRequest::from_items(items.clone()).with_conv_id(CONVERSATION_ID),
+            with_delegation_tool(
+                ConversationRequest::from_items(items.clone()).with_conv_id(CONVERSATION_ID),
+            ),
             &mut anchor,
         )
         .await;
@@ -318,7 +339,9 @@ async fn both_builders_restore_xai_native_carrier_without_changing_ordinary_item
         let mut anchor = None;
         let first = capture_conversation(
             streaming,
-            ConversationRequest::from_items(prefix_items()).with_conv_id(CONVERSATION_ID),
+            with_delegation_tool(
+                ConversationRequest::from_items(prefix_items()).with_conv_id(CONVERSATION_ID),
+            ),
             &mut anchor,
         )
         .await;
@@ -337,7 +360,9 @@ async fn both_builders_restore_xai_native_carrier_without_changing_ordinary_item
         items.extend([mixed_items()[1].clone(), mixed_items()[3].clone()]);
         let (mut client, body_rx, server) = spawn_capture_client(streaming).await;
         client.defaults.model_family = Some("xai".to_owned());
-        let request = ConversationRequest::from_items(items).with_conv_id(CONVERSATION_ID);
+        let request = with_delegation_tool(
+            ConversationRequest::from_items(items).with_conv_id(CONVERSATION_ID),
+        );
         if streaming {
             let (mut stream, ..) = client
                 .conversation_stream_responses(request, &mut anchor)
@@ -384,7 +409,9 @@ async fn both_builders_keep_native_content_raw_and_project_strict_reasoning_last
         let mut anchor = None;
         capture_conversation(
             streaming,
-            ConversationRequest::from_items(prefix_items()).with_conv_id(CONVERSATION_ID),
+            with_delegation_tool(
+                ConversationRequest::from_items(prefix_items()).with_conv_id(CONVERSATION_ID),
+            ),
             &mut anchor,
         )
         .await;
@@ -418,7 +445,9 @@ async fn both_builders_keep_native_content_raw_and_project_strict_reasoning_last
         client.defaults.model_family = Some("codex".to_owned());
         client.defaults.normalize_content_types = true;
         client.defaults.strict_responses_input = true;
-        let request = ConversationRequest::from_items(items).with_conv_id(CONVERSATION_ID);
+        let request = with_delegation_tool(
+            ConversationRequest::from_items(items).with_conv_id(CONVERSATION_ID),
+        );
         if streaming {
             let (mut stream, ..) = client
                 .conversation_stream_responses(request, &mut anchor)
@@ -459,7 +488,9 @@ async fn both_builders_without_native_replacements_keep_exact_request_bytes() {
     for streaming in [false, true] {
         let mut anchor = None;
         let items = prefix_items();
-        let request = ConversationRequest::from_items(items).with_conv_id(CONVERSATION_ID);
+        let request = with_delegation_tool(
+            ConversationRequest::from_items(items).with_conv_id(CONVERSATION_ID),
+        );
         let (mut expected_client, body_rx, server) = spawn_capture_client(streaming).await;
         expected_client.defaults.model_family = Some("codex".to_owned());
         let mut defaulted = request.clone();
@@ -589,7 +620,7 @@ fn rebasing_uses_actual_removals_and_insertion_on_both_sides() {
             None,
             &mut anchor,
         );
-        rebase.restore(&mut body).unwrap();
+        rebase.restore(&mut body, true).unwrap();
         let mut expected = retained.to_vec();
         expected.clone_from_slice(&raw_values);
         expected.insert(insert_at, policy_wire());
@@ -620,7 +651,7 @@ fn duplicate_replacements_preserve_original_order_and_last_write_semantics() {
         None,
         &mut DAnchorState::Legacy,
     );
-    rebase.restore(&mut body).unwrap();
+    rebase.restore(&mut body, true).unwrap();
     assert_eq!(
         body["input"],
         json!([
@@ -694,7 +725,7 @@ fn unexpected_provider_length_or_policy_shape_cannot_partially_overwrite() {
         let before = body.clone();
         let rebase = RawInputReplacementRebase::capture(&original, &replacements).unwrap();
         assert!(matches!(
-            rebase.restore(&mut body),
+            rebase.restore(&mut body, true),
             Err(SamplingError::InvalidConfiguration(_))
         ));
         assert_eq!(
@@ -714,7 +745,7 @@ fn no_replacements_keep_body_bytes_and_legacy_error_behavior() {
     ] {
         let before = serde_json::to_vec(&body).unwrap();
         let rebase = RawInputReplacementRebase::capture(&body, &[]).unwrap();
-        rebase.restore(&mut body).unwrap();
+        rebase.restore(&mut body, true).unwrap();
         assert_eq!(serde_json::to_vec(&body).unwrap(), before);
         patch_raw_input_replacements(&mut body, &[]).unwrap();
         assert_eq!(serde_json::to_vec(&body).unwrap(), before);
@@ -741,9 +772,66 @@ fn no_replacements_keep_body_bytes_and_legacy_error_behavior() {
         &mut DAnchorState::Legacy,
     );
     patch_raw_input_replacements(&mut expected, &[]).unwrap();
-    rebase.restore(&mut actual).unwrap();
+    rebase.restore(&mut actual, true).unwrap();
     assert_eq!(
         serde_json::to_vec(&actual).unwrap(),
         serde_json::to_vec(&expected).unwrap()
     );
+}
+
+#[test]
+fn rebase_restore_handles_suppressed_multi_agent_mode_when_delegation_is_dark() {
+    let mut body = json!({"input": [
+        stale_policy("<multi_agent_mode>proactive</multi_agent_mode>"),
+        {"type": "message", "role": "assistant", "content": "placeholder"},
+        {"type": "message", "role": "user", "content": "hello"}
+    ]});
+    let replacements = [replacement(1, native_call())];
+    let rebase = RawInputReplacementRebase::capture(&body, &replacements).unwrap();
+    let injected = crate::provider::patch_responses_request_with_policy(
+        &mut body,
+        Some("codex"),
+        None,
+        false,
+        None,
+        &mut DAnchorState::Legacy,
+        false,
+    );
+    assert!(!injected);
+    rebase.restore(&mut body, injected).unwrap();
+    assert_eq!(
+        body["input"],
+        json!([
+            native_call(),
+            {"type": "message", "role": "user", "content": "hello"}
+        ])
+    );
+}
+
+#[tokio::test]
+async fn both_builders_suppress_multi_agent_mode_when_delegation_is_dark() {
+    for streaming in [false, true] {
+        let mut anchor = None;
+        let mut items = prefix_items();
+        items.extend(mixed_items());
+        let body = capture_conversation(
+            streaming,
+            ConversationRequest::from_items(items.clone()).with_conv_id(CONVERSATION_ID),
+            &mut anchor,
+        )
+        .await;
+        let mut expected = prefix_wire();
+        expected.extend(mixed_wire());
+        assert_eq!(
+            body["input"],
+            json!(expected),
+            "dark delegation must omit <multi_agent_mode> while preserving raw input replay; streaming={streaming}"
+        );
+        assert_eq!(
+            anchor, None,
+            "dark delegation must not persist a multi_agent_mode anchor; streaming={streaming}"
+        );
+        assert_wire_drops_opaque_extension(&body);
+        assert_storage_keeps_opaque_extension(&items);
+    }
 }

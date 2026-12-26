@@ -413,6 +413,17 @@ pub(crate) struct SubagentSpawnContext {
     /// The process tree's shared subagent turn-sampling semaphore.
     /// See [`crate::config::SubagentsConfig::resolve_sampling_limit`].
     pub subagent_sampling_semaphore: Arc<tokio::sync::Semaphore>,
+    /// Live parent permission capabilities snapshotted at spawn (`plan_mode`, `yolo`, `auto`,
+    /// `allow_edits_for_session`, `prompt_policy`, and any parent ceiling) for strict parent ∩ child
+    /// authority intersection. `None` only in synthetic tests without a live parent `SessionHandle`.
+    pub parent_permission_capabilities:
+        Option<xai_grok_workspace::permission::types::PermissionCapabilities>,
+    /// Parent session's live pending-interaction map so every child reverse-request dialog
+    /// (`Permission`, `Question`, `PlanApproval`, `McpElicitation`) registers on the parent.
+    pub parent_pending_interactions: Option<crate::session::pending_interaction::PendingInteractions>,
+    /// Parent session id used to route child dialogs (`AcpPrompter` and `ExtRequest`), guaranteeing
+    /// `PendingInteractionGuard` and dialog RPCs share one parent session key.
+    pub interaction_routing_session_id: Option<acp::SessionId>,
 }
 const _: () = {
     const fn assert_send<T: Send>() {}
@@ -1976,11 +1987,11 @@ fn select_override_cwd<'a>(
         request_cwd
     }
 }
-fn durable_resume_source_for(
+fn durable_resume_meta_for(
     id: &str,
     parent_session_id: &str,
     parent_cwd: &Path,
-) -> Option<ResumeSourceData> {
+) -> Option<SubagentMeta> {
     let parent_info = SessionInfo {
         id: acp::SessionId::new(parent_session_id),
         cwd: parent_cwd.to_string_lossy().into_owned(),
@@ -1989,12 +2000,9 @@ fn durable_resume_source_for(
         .join("subagents")
         .join(id)
         .join("meta.json");
-    durable_resume_source_from_meta(&meta_path, parent_session_id)
+    durable_resume_meta(&meta_path, parent_session_id)
 }
-fn durable_resume_source_from_meta(
-    meta_path: &Path,
-    parent_session_id: &str,
-) -> Option<ResumeSourceData> {
+fn durable_resume_meta(meta_path: &Path, parent_session_id: &str) -> Option<SubagentMeta> {
     let data = std::fs::read_to_string(meta_path).ok()?;
     let meta: SubagentMeta = serde_json::from_str(&data).ok()?;
     if meta.parent_session_id != parent_session_id
@@ -2002,16 +2010,21 @@ fn durable_resume_source_from_meta(
     {
         return None;
     }
-    Some(ResumeSourceData {
-        subagent_id: meta.subagent_id,
-        child_session_id: meta.child_session_id,
-        child_cwd: meta.child_cwd.unwrap_or_default(),
-        worktree_path: meta.worktree_path.map(PathBuf::from),
-        snapshot_ref: meta.snapshot_ref,
-        subagent_type: meta.subagent_type,
-        persona: meta.persona,
-        model_id: meta.effective_model_id,
-    })
+    Some(meta)
+}
+impl From<SubagentMeta> for ResumeSourceData {
+    fn from(meta: SubagentMeta) -> Self {
+        Self {
+            subagent_id: meta.subagent_id,
+            child_session_id: meta.child_session_id,
+            child_cwd: meta.child_cwd.unwrap_or_default(),
+            worktree_path: meta.worktree_path.map(PathBuf::from),
+            snapshot_ref: meta.snapshot_ref,
+            subagent_type: meta.subagent_type,
+            persona: meta.persona,
+            model_id: meta.effective_model_id,
+        }
+    }
 }
 /// Resolve the MCP pool a child subagent should import from its parent. Inheritance applies to **every** agent source (built-in, user, project, and plugin).
 /// Plugin agents are not excluded: the parent already connected these servers for the session. Agent-owned `mcpServers` (spawned by the child itself) are handled separately and remain blocked for plugins.
@@ -2292,20 +2305,23 @@ fn parent_source_cwd(ctx: &SubagentSpawnContext) -> std::path::PathBuf {
         .map(|i| std::path::PathBuf::from(&i.cwd))
         .unwrap_or_else(|| std::path::PathBuf::from(&ctx.parent_cwd))
 }
-/// Effective permission mode for a spawned subagent. Plugin agents never honor a non-default mode. Under the pin, `bypassPermissions` downgrades to `Default` so a repo/profile/`--agents` def can't restore auto-approve.
-/// Caller logs it.
+/// Effective permission mode for a spawned subagent. Plugin agents never escalate above `Default`
+/// (while retaining tighter modes such as `Plan`/`DontAsk`). Under the managed policy pin,
+/// `bypassPermissions` downgrades to `Default` so a repo/profile/`--agents` def can't restore
+/// auto-approve. Caller logs it.
 fn resolve_subagent_permission_mode(
     requested: xai_grok_agent::config::PermissionMode,
     is_plugin: bool,
     policy_block: Option<&'static str>,
 ) -> xai_grok_agent::config::PermissionMode {
+    let mut caps = requested.capabilities();
     if is_plugin {
-        return PermissionMode::Default;
+        caps = caps.intersect(PermissionMode::Default.capabilities());
     }
-    if policy_block.is_some() && requested == PermissionMode::BypassPermissions {
-        return PermissionMode::Default;
+    if policy_block.is_some() && caps.allow_bypass {
+        caps = caps.intersect(PermissionMode::Default.capabilities());
     }
-    requested
+    PermissionMode::from_capabilities(caps)
 }
 /// Main repo root for a subagent's source: the durable repo a completion snapshot is transferred into and the repo a resume rehydrates from.
 /// Both arms MUST resolve this identically.
@@ -2640,6 +2656,10 @@ mod progress_publisher_tests {
 /// For the GCS-persisted artifact (`subagent.json`), see [`SubagentSessionMetadata`].
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct SubagentMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spawn_depth: Option<u32>,
+    #[serde(default)]
+    pub ceiling: SubagentInheritedCeiling,
     pub subagent_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempt_id: Option<String>,

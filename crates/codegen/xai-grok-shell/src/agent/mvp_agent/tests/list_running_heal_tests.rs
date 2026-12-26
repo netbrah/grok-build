@@ -12,6 +12,8 @@ use xai_grok_tools::implementations::grok_build::task::types::{
 
 fn running_meta(id: &str, parent: &str) -> SubagentMeta {
     SubagentMeta {
+        spawn_depth: None,
+        ceiling: Default::default(),
         subagent_id: id.into(),
         attempt_id: None,
         parent_session_id: parent.into(),

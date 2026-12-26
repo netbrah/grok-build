@@ -43,6 +43,9 @@ pub struct PlanModeTracker {
     /// Lives inside the session directory:
     /// `~/.grok/sessions/<cwd>/<session_id>/plan.md`
     plan_file_path: PathBuf,
+    /// When true (Plan/ReadOnly subagent ceiling), plan mode cannot be disarmed by `exit_plan_mode`,
+    /// `user_exit`, or `complete_deferred_exit`. Not persisted.
+    locked_active: bool,
 }
 /// A buffered mid-turn activation reminder plus the state needed to roll the activation back if it is withdrawn before delivery.
 struct PendingActivation {
@@ -76,8 +79,32 @@ impl PlanModeTracker {
             awaiting_plan_approval: false,
             pending_activation: None,
             plan_file_path: session_dir.join("plan.md"),
+            locked_active: false,
         }
     }
+    /// Create a new tracker already armed in `Active` plan mode (used for `PermissionMode::Plan`
+    /// or read-only children so plan-mode write guards engage from turn 1).
+    pub fn new_active(session_dir: PathBuf) -> Self {
+        let mut tracker = Self::new(session_dir);
+        tracker.arm_active();
+        tracker
+    }
+
+    /// Arm plan mode directly into `Active` (idempotent; clears any pending exit reminder).
+    pub(crate) fn arm_active(&mut self) {
+        self.state = PlanModeState::Active;
+        self.was_previously_active = true;
+        self.pending_exit_reminder = false;
+        self.pending_activation = None;
+    }
+
+    /// Arm plan mode directly into `Active` and lock it so neither `exit_plan_mode` nor client
+    /// mode switches can disarm a `Plan`/read-only subagent's mutation ceiling.
+    pub(crate) fn arm_active_locked(&mut self) {
+        self.arm_active();
+        self.locked_active = true;
+    }
+
     /// `session_dir` is used to recompute `plan_file_path`.
     /// Transient states depend on in-flight client/turn interactions that don't survive a restart, so they are collapsed:
     /// `Pending` becomes `Inactive`, and `ExitPending` becomes `Inactive` with the exit reminder set.
@@ -100,6 +127,7 @@ impl PlanModeTracker {
             awaiting_plan_approval: snapshot.awaiting_plan_approval,
             pending_activation: None,
             plan_file_path: session_dir.join("plan.md"),
+            locked_active: false,
         }
     }
     /// Mark that the client is waiting on plan approval (`exit_plan_mode` parked).
@@ -225,6 +253,10 @@ impl PlanModeTracker {
     /// Either push a tool result that states the exit, or explicitly call [`Self::queue_exit_reminder`] when the result text carries no such signal.
     /// A reminder queued here would only drain at the next turn start, arriving a turn late and stale.
     pub(crate) fn deactivate_approved(&mut self) -> bool {
+        if self.locked_active {
+            self.awaiting_plan_approval = false;
+            return false;
+        }
         if self.state != PlanModeState::Active {
             return false;
         }
@@ -237,6 +269,10 @@ impl PlanModeTracker {
     /// Client toggled plan mode OFF.
     /// `turn_in_flight`: whether a model turn is currently running.
     pub(crate) fn user_exit(&mut self, turn_in_flight: bool) {
+        if self.locked_active {
+            self.awaiting_plan_approval = false;
+            return;
+        }
         self.awaiting_plan_approval = false;
         if let Some(pending) = self.pending_activation.take()
             && self.state == PlanModeState::Active
@@ -262,7 +298,7 @@ impl PlanModeTracker {
     }
     /// Current turn completed while in ExitPending.
     pub(crate) fn complete_deferred_exit(&mut self) {
-        if self.state != PlanModeState::ExitPending {
+        if self.locked_active || self.state != PlanModeState::ExitPending {
             return;
         }
         self.state = PlanModeState::Inactive;
@@ -1100,5 +1136,28 @@ mod tests {
         assert!(!snapshot.awaiting_plan_approval);
         let restored = PlanModeTracker::from_snapshot(PathBuf::from("/tmp/test-session"), snapshot);
         assert!(!restored.is_awaiting_plan_approval());
+    }
+    #[test]
+    fn locked_plan_mode_tracker_cannot_be_disarmed_by_exit_tool_or_user_exit() {
+        let mut t = test_tracker();
+        t.arm_active_locked();
+        assert!(t.is_active());
+        t.set_awaiting_plan_approval(true);
+        assert!(
+            !t.deactivate_approved(),
+            "exit_plan_mode approval must not disarm a locked Plan-ceiling tracker"
+        );
+        assert!(t.is_active());
+        assert!(!t.is_awaiting_plan_approval());
+
+        t.user_exit(false);
+        assert!(t.is_active(), "idle user_exit must not disarm locked tracker");
+        t.user_exit(true);
+        assert!(
+            t.is_active(),
+            "in-flight user_exit must not transition locked tracker to ExitPending"
+        );
+        t.complete_deferred_exit();
+        assert!(t.is_active());
     }
 }

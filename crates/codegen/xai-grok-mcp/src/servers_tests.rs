@@ -1583,7 +1583,7 @@ async fn recover_and_retry_surfaces_original_error_when_recover_fails() {
     let err = tool
         .recover_and_retry(
             &client,
-            &client.request_tracker.begin_request(),
+            &client.request_tracker.begin_request(None),
             params,
             std::time::Duration::from_secs(1),
             1,
@@ -1902,7 +1902,11 @@ async fn fake_handle_post(
                 }))
                 .into_response(),
                 CallToolBehavior::FormElicitThenOk => {
-                    if n == 0 {
+                    if req.pointer("/params/inputResponses").is_none() {
+                        let message = req
+                            .pointer("/params/arguments/prompt")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("Please provide your email");
                         axum::Json(input_required(serde_json::json!({
                             "resultType": "input_required",
                             "inputRequests": {
@@ -1910,7 +1914,7 @@ async fn fake_handle_post(
                                     "method": "elicitation/create",
                                     "params": {
                                         "mode": "form",
-                                        "message": "Please provide your email",
+                                        "message": message,
                                         "requestedSchema": {
                                             "type": "object",
                                             "properties": {
@@ -2114,12 +2118,18 @@ fn fake_http_client_with_overrides(
 }
 
 fn fake_echo_tool() -> McpErasedTool {
+    fake_echo_tool_with_inbox(None)
+}
+
+fn fake_echo_tool_with_inbox(inbox: Option<crate::elicitation::ElicitationInbox>) -> McpErasedTool {
+    let mut state = McpState::new(vec![]);
+    state.set_elicitation_tx(inbox);
     McpErasedTool {
         tool: McpTool::new(
             "echo".to_string(),
             "echo desc".to_string(),
             "fake".to_string(),
-            Arc::new(Mutex::new(McpState::new(vec![]))),
+            Arc::new(Mutex::new(state)),
             serde_json::json!({"type": "object"}),
             None,
         ),
@@ -2485,7 +2495,7 @@ async fn legacy_fallback_surfaces_the_initialize_error_for_classification() {
 async fn handshake_negotiates_modern_discover_without_initialize() {
     let (url, handles) = spawn_fake_mcp_modern(CallToolBehavior::HangThenOk { hang_ms: 0 }).await;
     let client = fake_http_client_probing(&url, 5);
-    client.set_elicitation_tx(Some(crate::elicitation::ElicitationInbox::new()));
+    client.set_advertise_elicitation(true);
 
     client.ensure_initialized().await.expect("handshake");
 
@@ -2709,7 +2719,7 @@ async fn legacy_tools_call_never_carries_reserved_meta_keys() {
         let (url, handles) = spawn_fake_mcp(CallToolBehavior::HangThenOk { hang_ms: 0 }).await;
         let client = fake_http_client(&url, 5);
         if bridged {
-            client.set_elicitation_tx(Some(crate::elicitation::ElicitationInbox::new()));
+            client.set_advertise_elicitation(true);
         }
 
         let tool = fake_echo_tool();
@@ -2753,7 +2763,7 @@ async fn legacy_session_rejected_by_modern_server_upgrades_via_recovery() {
         let (url, handles) =
             spawn_fake_mcp(CallToolBehavior::RequiresPerRequestCapabilities { code }).await;
         let client = fake_http_client(&url, 5);
-        client.set_elicitation_tx(Some(crate::elicitation::ElicitationInbox::new()));
+        client.set_advertise_elicitation(true);
         client.ensure_initialized().await.expect("legacy handshake");
         assert_eq!(handles.discovers.load(Ordering::Relaxed), 1);
         assert_eq!(handles.init_version.lock().as_deref(), Some("2025-11-25"));
@@ -2822,7 +2832,7 @@ async fn modern_server_requiring_per_request_capabilities_works_first_try() {
         spawn_fake_mcp_modern(CallToolBehavior::RequiresPerRequestCapabilities { code: -32021 })
             .await;
     let client = fake_http_client(&url, 5);
-    client.set_elicitation_tx(Some(crate::elicitation::ElicitationInbox::new()));
+    client.set_advertise_elicitation(true);
 
     let tool = fake_echo_tool();
     let ew = xai_grok_session_events::EventWriter::noop();
@@ -2850,7 +2860,7 @@ async fn modern_server_requiring_per_request_capabilities_works_first_try() {
 async fn recovery_onto_modern_session_adopts_modern_client_context() {
     let (url, handles) = spawn_fake_mcp(CallToolBehavior::ErrorThenOk { code: -32603 }).await;
     let client = fake_http_client_probing(&url, 5);
-    client.set_elicitation_tx(Some(crate::elicitation::ElicitationInbox::new()));
+    client.set_advertise_elicitation(true);
     client.ensure_initialized().await.expect("legacy handshake");
     assert_eq!(handles.init_version.lock().as_deref(), Some("2025-11-25"));
     *handles.discover_override.lock() = Some(DiscoverBehavior::Modern);
@@ -2971,6 +2981,71 @@ fn max_startup_within_deadline_fits_the_probe_phase() {
     }
 }
 
+#[tokio::test]
+async fn shared_client_routes_sibling_elicitations_and_isolates_cancellation() {
+    use crate::elicitation::{ElicitationInbox, accept_result};
+    use xai_tool_runtime::{Tool, ToolCallContext};
+
+    let (url, handles) = spawn_fake_mcp(CallToolBehavior::FormElicitThenOk).await;
+    let mut parent = McpState::new(vec![]);
+    let client = fake_http_client(&url, 5);
+    parent.owned_clients.insert("fake".into(), client.clone());
+    let root = ElicitationInbox::new();
+    parent.set_elicitation_tx(Some(root.clone()));
+    let pool = SharedMcpPool::from_state(&parent);
+    let start = |prompt: &'static str| {
+        let mut child = McpState::new(vec![]);
+        child.import_shared_clients(&pool);
+        let inbox = ElicitationInbox::new();
+        child.set_elicitation_tx(Some(inbox.clone()));
+        let child = Arc::new(Mutex::new(child));
+        let client = client.clone();
+        let call = tokio::spawn(async move {
+            let tool = client
+                .get_tool_registrations(child)
+                .await
+                .unwrap()
+                .pop()
+                .unwrap()
+                .tool;
+            let ctx = ToolCallContext::default();
+            tool.run(ctx, serde_json::json!({"prompt": prompt})).await
+        });
+        (inbox, call)
+    };
+
+    let (first, cancelled) = start("first");
+    let (second, surviving) = start("second");
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let (mut a, b) = tokio::select! {
+            _ = root.recv() => panic!("child prompt reached the parent inbox"),
+            jobs = async { tokio::join!(first.recv(), second.recv()) } =>
+                (jobs.0.unwrap(), jobs.1.unwrap()),
+        };
+        assert_eq!(a.fields.message, "first");
+        assert_eq!(b.fields.message, "second");
+        cancelled.abort();
+        assert!(cancelled.await.unwrap_err().is_cancelled());
+        a.response_tx.closed().await;
+        b.response_tx
+            .send(accept_result(Some(serde_json::json!({
+                "email": "second@example.com"
+            }))))
+            .unwrap();
+        surviving.await.unwrap().unwrap();
+    })
+    .await
+    .expect("both sibling calls must finish");
+
+    let calls = handles.call_bodies.lock();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[2]["params"]["arguments"]["prompt"], "second");
+    assert_eq!(
+        calls[2]["params"]["inputResponses"]["user_email"]["action"],
+        "accept"
+    );
+}
+
 /// The refusal note leads the result even though the fake server's retry reports success.
 #[tokio::test(flavor = "multi_thread")]
 async fn mrtr_declined_elicitation_is_noted_ahead_of_the_call_result() {
@@ -2979,7 +3054,8 @@ async fn mrtr_declined_elicitation_is_noted_ahead_of_the_call_result() {
     let (url, _handles) = spawn_fake_mcp(CallToolBehavior::FormElicitThenOk).await;
     let client = fake_http_client(&url, 5);
     let inbox = crate::elicitation::ElicitationInbox::new();
-    client.set_elicitation_tx(Some(inbox.clone()));
+    client.set_advertise_elicitation(true);
+    let tool = fake_echo_tool_with_inbox(Some(inbox.clone()));
 
     let decline = tokio::spawn(async move {
         let job = inbox
@@ -2991,7 +3067,7 @@ async fn mrtr_declined_elicitation_is_noted_ahead_of_the_call_result() {
     let ew = xai_grok_session_events::EventWriter::noop();
     let mut reconnect = false;
     let mut is_timeout = false;
-    let out = fake_echo_tool()
+    let out = tool
         .try_call_tool(
             &client,
             &serde_json::json!({"q": 1}),
@@ -3020,7 +3096,8 @@ async fn try_call_tool_mrtr_form_elicitation_round_trip() {
     let (url, handles) = spawn_fake_mcp(CallToolBehavior::FormElicitThenOk).await;
     let client = fake_http_client(&url, 5);
     let inbox = crate::elicitation::ElicitationInbox::new();
-    client.set_elicitation_tx(Some(inbox.clone()));
+    client.set_advertise_elicitation(true);
+    let tool = fake_echo_tool_with_inbox(Some(inbox.clone()));
 
     let answer = tokio::spawn(async move {
         let job = inbox
@@ -3043,7 +3120,6 @@ async fn try_call_tool_mrtr_form_elicitation_round_trip() {
         )));
     });
 
-    let tool = fake_echo_tool();
     let ew = xai_grok_session_events::EventWriter::noop();
     let mut reconnect = false;
     let mut is_timeout = false;
@@ -3149,7 +3225,8 @@ async fn mrtr_declined_elicitation_is_noted_after_transport_recovery() {
     let (url, _handles) = spawn_fake_mcp(CallToolBehavior::FormElicitThenErrorThenOk).await;
     let client = fake_http_client(&url, 5);
     let inbox = crate::elicitation::ElicitationInbox::new();
-    client.set_elicitation_tx(Some(inbox.clone()));
+    client.set_advertise_elicitation(true);
+    let tool = fake_echo_tool_with_inbox(Some(inbox.clone()));
 
     let decline = tokio::spawn(async move {
         let job = inbox
@@ -3161,7 +3238,7 @@ async fn mrtr_declined_elicitation_is_noted_after_transport_recovery() {
     let ew = xai_grok_session_events::EventWriter::noop();
     let mut reconnect = false;
     let mut is_timeout = false;
-    let out = fake_echo_tool()
+    let out = tool
         .try_call_tool(
             &client,
             &serde_json::json!({}),
@@ -3192,7 +3269,8 @@ async fn try_call_tool_mrtr_round_survives_transport_recovery() {
     let (url, handles) = spawn_fake_mcp(CallToolBehavior::FormElicitThenErrorThenOk).await;
     let client = fake_http_client(&url, 5);
     let inbox = crate::elicitation::ElicitationInbox::new();
-    client.set_elicitation_tx(Some(inbox.clone()));
+    client.set_advertise_elicitation(true);
+    let tool = fake_echo_tool_with_inbox(Some(inbox.clone()));
 
     let answer = tokio::spawn(async move {
         let job = inbox
@@ -3204,7 +3282,6 @@ async fn try_call_tool_mrtr_round_survives_transport_recovery() {
         )));
     });
 
-    let tool = fake_echo_tool();
     let ew = xai_grok_session_events::EventWriter::noop();
     let mut reconnect = false;
     let mut is_timeout = false;
@@ -3266,7 +3343,8 @@ async fn try_call_tool_mrtr_url_elicitation_with_state_only_round() {
     let (url, handles) = spawn_fake_mcp(CallToolBehavior::UrlElicitThenStateOnlyThenOk).await;
     let client = fake_http_client(&url, 5);
     let inbox = crate::elicitation::ElicitationInbox::new();
-    client.set_elicitation_tx(Some(inbox.clone()));
+    client.set_advertise_elicitation(true);
+    let tool = fake_echo_tool_with_inbox(Some(inbox.clone()));
 
     let answer = tokio::spawn(async move {
         let job = inbox
@@ -3288,7 +3366,6 @@ async fn try_call_tool_mrtr_url_elicitation_with_state_only_round() {
             .send(crate::elicitation::accept_result(None));
     });
 
-    let tool = fake_echo_tool();
     let ew = xai_grok_session_events::EventWriter::noop();
     let mut reconnect = false;
     let mut is_timeout = false;
@@ -3697,7 +3774,6 @@ async fn try_call_tool_reconnects_then_succeeds_after_retriable_transport_error(
             info: McpClient::make_client_info("dead", /* advertise_elicitation */ true),
             server_name: "dead".to_string(),
             notify_tx: Arc::new(parking_lot::Mutex::new(None)),
-            elicitation_tx: Arc::new(parking_lot::Mutex::new(None)),
             request_tracker: Arc::default(),
             service_id: crate::elicitation::RequestTracker::default().next_service_id(),
         };
@@ -3819,7 +3895,6 @@ async fn watched_live_client(name: &str) -> Arc<McpClient> {
         info: McpClient::make_client_info(name, /* advertise_elicitation */ true),
         server_name: name.to_string(),
         notify_tx: Arc::new(parking_lot::Mutex::new(None)),
-        elicitation_tx: Arc::new(parking_lot::Mutex::new(None)),
         request_tracker: Arc::default(),
         service_id: crate::elicitation::RequestTracker::default().next_service_id(),
     };
@@ -4601,7 +4676,7 @@ fn acp_zero_ipc_client_info_does_not_advertise_elicitation() {
     );
 
     let hitl = McpClient::stub("stdio");
-    hitl.set_elicitation_tx(Some(crate::elicitation::ElicitationInbox::new()));
+    hitl.set_advertise_elicitation(true);
     assert!(
         hitl.make_client_handler()
             .get_info()
@@ -4619,7 +4694,6 @@ async fn client_handler_routes_tools_changed() {
         info: McpClient::make_client_info("test", /* advertise_elicitation */ true),
         server_name: "test".to_string(),
         notify_tx: Arc::new(parking_lot::Mutex::new(Some(tx))),
-        elicitation_tx: Arc::new(parking_lot::Mutex::new(None)),
         request_tracker: Arc::default(),
         service_id: crate::elicitation::RequestTracker::default().next_service_id(),
     };
@@ -5616,7 +5690,6 @@ async fn recording_service(
         info: McpClient::make_client_info("recording", /* advertise_elicitation */ false),
         server_name: "recording".to_string(),
         notify_tx: Arc::new(parking_lot::Mutex::new(None)),
-        elicitation_tx: Arc::new(parking_lot::Mutex::new(None)),
         request_tracker: Arc::default(),
         service_id: crate::elicitation::RequestTracker::default().next_service_id(),
     };

@@ -134,15 +134,20 @@ fn verbatim_mirror_projection_strips_root_only_keeps_ordinary_byte_identical() {
 
 #[test]
 fn v2_collaboration_tools_survive_child_projection() {
-    // MA-3.1 (b): the five v2 collaboration tools ride the ActiveAgentMessage
-    // kind on purpose; child projection must keep them (v2 siblings message each
-    // other through the mailbox) while still stripping the v1 root-only
-    // active-message tool, by canonical name and by kind when renamed.
+    // Quarantine contract: all native v2 team-coordination tools use `ToolKind::TeamCoordination`
+    // and are NEVER unconditionally whitelisted on the child wire. They are stripped when
+    // ungranted (or when only v1 `ActiveAgentMessage` is granted) and survive ONLY when
+    // `TeamCoordination` is explicitly granted.
     let parent = vec![
         tool(
             "read_file",
             Some("read"),
             serde_json::json!({"type": "object"}),
+        ),
+        tool(
+            "spawn_agent",
+            Some("v2 spawn"),
+            serde_json::json!({"required": ["task_name", "message"]}),
         ),
         tool(
             "send_message",
@@ -185,17 +190,18 @@ fn v2_collaboration_tools_survive_child_projection() {
             serde_json::json!({"type": "object", "required": ["pattern"]}),
         ),
     ];
-    // Mirrors the real child/parent bridge: v2 names resolve to the
-    // ActiveAgentMessage kind, as does the renamed v1 tool.
     let v2_kind_for_name = |name: &str| {
         const V2: &[&str] = &[
+            "spawn_agent",
             "send_message",
             "followup_task",
             "list_agents",
             "wait_agent",
             "interrupt_agent",
         ];
-        if V2.contains(&name) || name == "relay_to_subagent" {
+        if V2.contains(&name) {
+            Some(ToolKind::TeamCoordination)
+        } else if name == "relay_to_subagent" || name == SEND_SUBAGENT_MESSAGE_TOOL_NAME {
             Some(ToolKind::ActiveAgentMessage)
         } else {
             kind_for_name(name)
@@ -206,19 +212,58 @@ fn v2_collaboration_tools_survive_child_projection() {
         ChildToolProjection::Rebuilt,
         ChildToolProjection::VerbatimMirror,
     ] {
-        let projected = child_safe_tool_specs(
+        // Ungranted: BOTH v2 TeamCoordination tools and v1 ActiveAgentMessage tools are stripped.
+        let ungranted = child_safe_tool_specs(
             parent.clone(),
             projection,
             ChildMessagingGrant::Ungranted,
-            &v2_kind_for_name,
+            v2_kind_for_name,
         );
         assert_eq!(
-            projected
+            ungranted
+                .iter()
+                .map(|t| t.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["read_file", "grep"],
+            "projection {projection:?} with Ungranted must strip all v2 TeamCoordination and v1 ActiveAgentMessage tools"
+        );
+
+        // v1 ActiveAgentMessage grant alone must NOT leak v2 TeamCoordination tools.
+        let v1_only = child_safe_tool_specs(
+            parent.clone(),
+            projection,
+            ChildMessagingGrant::Granted,
+            v2_kind_for_name,
+        );
+        assert_eq!(
+            v1_only
                 .iter()
                 .map(|t| t.name.as_str())
                 .collect::<Vec<_>>(),
             vec![
                 "read_file",
+                "relay_to_subagent",
+                SEND_SUBAGENT_MESSAGE_TOOL_NAME,
+                "grep",
+            ],
+            "projection {projection:?} with v1 Granted must not leak v2 TeamCoordination tools"
+        );
+
+        // Explicit TeamCoordination grant retains v2 tools while still stripping v1 ActiveAgentMessage.
+        let v2_only = child_safe_tool_specs(
+            parent.clone(),
+            projection,
+            ChildMessagingGrant::TeamCoordination,
+            v2_kind_for_name,
+        );
+        assert_eq!(
+            v2_only
+                .iter()
+                .map(|t| t.name.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "read_file",
+                "spawn_agent",
                 "send_message",
                 "followup_task",
                 "list_agents",
@@ -226,7 +271,7 @@ fn v2_collaboration_tools_survive_child_projection() {
                 "interrupt_agent",
                 "grep",
             ],
-            "projection {projection:?} must keep v2 collaboration tools and strip only the v1 active-message tool"
+            "projection {projection:?} with TeamCoordination grant keeps v2 tools and strips v1 ActiveAgentMessage"
         );
     }
 }
@@ -264,4 +309,38 @@ fn verbatim_mirror_drops_parent_only_tools_the_child_cannot_resolve() {
         ])
         .unwrap()
     );
+}
+
+#[test]
+fn ask_user_tool_kind_is_always_stripped_even_when_renamed() {
+    let parent = vec![
+        tool("read_file", Some("read"), serde_json::json!({})),
+        tool("prompt_human", Some("renamed ask_user"), serde_json::json!({})),
+        tool("grep", None, serde_json::json!({})),
+    ];
+    let resolve_kind = |name: &str| match name {
+        "prompt_human" => Some(ToolKind::AskUser),
+        other => kind_for_name(other),
+    };
+    for projection in [
+        ChildToolProjection::Rebuilt,
+        ChildToolProjection::VerbatimMirror,
+    ] {
+        for grant in [
+            ChildMessagingGrant::Ungranted,
+            ChildMessagingGrant::Granted,
+            ChildMessagingGrant::TeamCoordination,
+            ChildMessagingGrant::Both,
+        ] {
+            let projected = child_safe_tool_specs(parent.clone(), projection, grant, resolve_kind);
+            assert_eq!(
+                projected
+                    .iter()
+                    .map(|t| t.name.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["read_file", "grep"],
+                "ToolKind::AskUser must never leak across child projection ({projection:?}, {grant:?})"
+            );
+        }
+    }
 }

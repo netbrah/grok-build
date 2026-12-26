@@ -3609,7 +3609,9 @@ pub(crate) async fn new_with_explicit_dir(
             remote_sync: None,
             created_fresh: false,
             relay_sync: None,
-            summary: crate::session::summary::SummaryGenerator::new(
+            // Subagent sessions live under explicit dirs and are hidden from the session list:
+            // suppress `session_title` LLM side-calls completely.
+            summary: crate::session::summary::SummaryGenerator::new_disabled(
                 crate::session::summary::SummaryConfig {
                     sampling_client,
                     model: session_summary_model,

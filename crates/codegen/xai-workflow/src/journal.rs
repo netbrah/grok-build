@@ -52,6 +52,11 @@ pub struct Journal {
 }
 
 impl Journal {
+    #[cfg(test)]
+    pub(crate) fn fill_to_capacity(&mut self) {
+        self.bytes = MAX_JOURNAL_BYTES;
+    }
+
     pub fn new(path: Option<PathBuf>) -> Self {
         Self {
             entries: Vec::new(),

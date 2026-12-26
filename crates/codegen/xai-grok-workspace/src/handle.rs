@@ -2992,6 +2992,7 @@ impl WorkspaceHandle {
         .id;
         baseline.tools.retain(|tool| {
             tool.kind != Some(xai_grok_tools::types::tool::ToolKind::ActiveAgentMessage)
+                && tool.kind != Some(xai_grok_tools::types::tool::ToolKind::TeamCoordination)
                 && tool.id != active_agent_message_id
         });
         let cwd = config
