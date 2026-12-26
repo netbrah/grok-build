@@ -314,6 +314,16 @@ impl xai_tool_runtime::ToolOutput for WorkflowToolOutput {}
 pub struct WorkflowTool;
 
 impl crate::types::tool_metadata::ToolMetadata for WorkflowTool {
+    crate::tool_contract! {
+        input_schema: Self,
+        llm_input_schema: Versioned,
+        side_effects: TaskControl,
+        replay_policy: Never,
+        turn_scope: LaterTurn,
+        concurrency: WriteExclusive,
+        surface_policy: Configured,
+    }
+
     fn kind(&self) -> ToolKind {
         ToolKind::Workflow
     }

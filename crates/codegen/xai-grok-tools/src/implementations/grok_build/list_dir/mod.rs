@@ -643,6 +643,16 @@ impl xai_tool_runtime::Tool for ListDirTool {
     }
 }
 impl crate::types::tool_metadata::ToolMetadata for ListDirTool {
+    crate::tool_contract! {
+        input_schema: Self,
+        llm_input_schema: Versioned,
+        side_effects: Read,
+        replay_policy: Never,
+        turn_scope: Owned,
+        concurrency: ReadShared,
+        surface_policy: Configured,
+    }
+
     fn kind(&self) -> ToolKind {
         ToolKind::List
     }

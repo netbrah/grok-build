@@ -8,10 +8,38 @@ use crate::remote::{ModelSource, active_model_source};
 use xai_grok_cloud_config::remote_settings::{CacheAuthMethod, ModelsCacheScope, scope_hash};
 use xai_grok_login::{AuthMode, GrokAuth, GrokComConfig};
 
-/// Returns a login minted by an `auth_provider_command`, which issues it for the operator's own endpoints.
-/// The provider controls the issuer it declares, so the issuer does not change the answer.
-pub(crate) fn external_provider_auth(auth: Option<&GrokAuth>) -> Option<&GrokAuth> {
-    auth.filter(|a| a.auth_mode == AuthMode::External)
+/// The external login must belong to this global command, endpoint and account.
+pub(crate) fn external_provider_auth<'a>(
+    endpoints: &config::EndpointsConfig,
+    auth: Option<&'a GrokAuth>,
+) -> Option<&'a GrokAuth> {
+    let auth = auth.filter(|a| a.auth_mode == AuthMode::External && !a.key.is_empty())?;
+    if !endpoints.has_custom_endpoint() {
+        return None;
+    }
+    let loaded = xai_grok_config::LoadedConfig::load().ok()?;
+    let binding = loaded.login_command()?;
+    if !binding.permits_models(
+        endpoints.models_base_url.as_deref(),
+        endpoints.models_list_url.as_deref(),
+    ) {
+        return None;
+    }
+    let login = GrokComConfig::from_loaded_config(&loaded).ok()?;
+    if !login.has_external_provider() {
+        return None;
+    }
+    let store =
+        xai_grok_login::read_auth_json(&xai_grok_login::auth_json_path(binding.home())).ok()?;
+    let saved = store.get(&login.auth_scope())?;
+    (saved.auth_mode == AuthMode::External
+        && saved.key == auth.key
+        && saved.user_id == auth.user_id
+        && saved.principal_type == auth.principal_type
+        && saved.principal_id == auth.principal_id
+        && saved.team_id == auth.team_id
+        && saved.organization_id == auth.organization_id)
+        .then_some(auth)
 }
 
 /// Whether the models list may be fetched.
@@ -20,7 +48,7 @@ pub(crate) fn models_fetch_enabled(
     endpoints: &config::EndpointsConfig,
     auth: Option<&GrokAuth>,
 ) -> bool {
-    (endpoints.has_custom_endpoint() && external_provider_auth(auth).is_some())
+    (endpoints.has_custom_endpoint() && external_provider_auth(endpoints, auth).is_some())
         || crate::util::config::resolve_remote_fetch_enabled()
 }
 
@@ -84,11 +112,16 @@ pub(in crate::agent::remote_config) fn resolve_models_cache_scope(
         // Custom endpoints authenticate with `XAI_API_KEY`, else an external provider token.
         // Any other login identity never scopes this cache.
         ModelFetchAuth::CustomEndpoint => {
-            match (read_xai_api_key_env(), external_provider_auth(auth)) {
+            match (
+                read_xai_api_key_env(),
+                external_provider_auth(endpoints, auth),
+            ) {
                 (Err(_), Some(provider)) => scope_hash(&[
                     "models-custom-endpoint-external",
                     origin.as_str(),
                     xai_grok_cloud_config::settings_cache_identity(provider, alpha).as_str(),
+                    provider.principal_type.as_deref().unwrap_or(""),
+                    provider.principal_id.as_deref().unwrap_or(""),
                 ]),
                 (key, _) => scope_hash(&[
                     "models-custom-endpoint",

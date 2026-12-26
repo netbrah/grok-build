@@ -491,6 +491,16 @@ async fn post_tool_use_and_failure_never_double_fire() {
 struct McpErrorResultTool;
 
 impl xai_grok_tools::types::tool_metadata::ToolMetadata for McpErrorResultTool {
+    xai_grok_tools::tool_contract! {
+        input_schema: Self,
+        llm_input_schema: Remote,
+        side_effects: Unknown,
+        replay_policy: Never,
+        turn_scope: Owned,
+        concurrency: WriteExclusive,
+        surface_policy: Dynamic,
+    }
+
     fn kind(&self) -> xai_grok_tools::types::tool::ToolKind {
         xai_grok_tools::types::tool::ToolKind::Other
     }
@@ -537,7 +547,8 @@ async fn mcp_error_result_fires_only_failure_and_delivers_original_output() {
     let local = tokio::task::LocalSet::new();
     local
         .run_until(async {
-            let (actor, mut gateway_rx, _persistence_rx) = test_actor().await;
+            let (mut actor, mut gateway_rx, _persistence_rx) = test_actor().await;
+            approve_permission_prompts(&mut actor);
             *actor.agent.borrow_mut() = test_grok_build_agent_with_todo().await;
             let bridge = actor.agent.borrow().tool_bridge().clone();
             bridge
@@ -998,6 +1009,7 @@ async fn post_tool_use_dispatch_merges_file_then_client_contributions() {
             };
             let drained = DrainedToolSuccess::new(run);
             let prepared = PreparedToolCall {
+                approval: None,
                 call_id: "call_1".to_string(),
                 tool_call_id: acp::ToolCallId::new("call_1"),
                 tool_name: "search__memory".to_string(),

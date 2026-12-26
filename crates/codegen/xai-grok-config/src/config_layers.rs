@@ -48,6 +48,10 @@ impl Default for ConfigLayers {
 
 impl ConfigLayers {
     pub fn load() -> std::io::Result<Self> {
+        Self::load_with_user(load_from_disk()?)
+    }
+
+    pub(crate) fn load_with_user(mut user: toml::Value) -> std::io::Result<Self> {
         use crate::campaigns::{CampaignOverrides, take_campaign_entries};
 
         let mut system_managed = load_system_managed_config()?;
@@ -56,7 +60,6 @@ impl ConfigLayers {
         let mut managed = load_managed_config()?;
         let managed_campaigns = take_campaign_entries(&mut managed, "managed");
 
-        let mut user = load_from_disk()?;
         let user_campaigns = take_campaign_entries(&mut user, "user");
 
         let env_overlay = crate::env_overlay::load_env_overlay();

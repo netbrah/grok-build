@@ -323,6 +323,10 @@ pub fn lookup_auth(map: &AuthStore, scope: &str) -> Option<GrokAuth> {
 fn inherited_lookup(map: &AuthStore, scope: &str) -> Option<GrokAuth> {
     use crate::backend::{ActiveAuthBackend, AuthBackend};
 
+    // Legacy entries carry no binding to the selected helper or endpoint.
+    if scope.starts_with(crate::config::EXTERNAL_SCOPE_PREFIX) {
+        return None;
+    }
     ActiveAuthBackend::default()
         .inherited_scopes()
         .iter()
@@ -463,6 +467,16 @@ mod tests {
         let mut map = AuthStore::new();
         map.insert(LEGACY_SCOPE.into(), make_auth(AuthMode::WebLogin));
         assert!(lookup_auth(&map, "other-scope").is_none());
+    }
+
+    #[test]
+    fn external_login_does_not_inherit_an_unscoped_token() {
+        let mut map = AuthStore::new();
+        map.insert(LEGACY_SCOPE.into(), make_auth(AuthMode::External));
+        assert!(lookup_auth(&map, "external::selected").is_none());
+        map.insert("external::selected".into(), make_auth(AuthMode::External));
+        assert!(lookup_auth(&map, "external::selected").is_some());
+        assert!(lookup_auth(&map, "external::changed").is_none());
     }
 
     #[test]

@@ -1073,11 +1073,11 @@ pub(crate) fn execute(
                 return (false, meta);
             }
             let setup_started = std::time::Instant::now();
-            let raw_config = xai_grok_shell::config::load_effective_config();
+            let raw_config = xai_grok_shell::config::LoadedConfig::load();
             let setup = raw_config
                 .ok()
                 .and_then(|raw| {
-                    let cfg = xai_grok_shell::agent::config::Config::new_from_toml_cfg(
+                    let cfg = xai_grok_shell::agent::config::Config::from_loaded_config(
                             &raw,
                         )
                         .ok()?;

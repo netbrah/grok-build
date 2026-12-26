@@ -80,6 +80,16 @@ fn format_concise_background_prompt(bash: &BashOutput) -> String {
 pub struct BashConciseTool;
 
 impl crate::types::tool_metadata::ToolMetadata for BashConciseTool {
+    crate::tool_contract! {
+        input_schema: Self,
+        llm_input_schema: Versioned,
+        side_effects: Process,
+        replay_policy: Never,
+        turn_scope: Owned,
+        concurrency: WriteExclusive,
+        surface_policy: Configured,
+    }
+
     fn kind(&self) -> ToolKind {
         ToolKind::Execute
     }
@@ -96,16 +106,14 @@ impl crate::types::tool_metadata::ToolMetadata for BashConciseTool {
         crate::types::tool_metadata::ToolMetadata::emitted_notifications(&BashTool)
     }
 
-    fn advertised_input_schema(
+    fn hidden_input_params(
         &self,
         contract_version: Option<&str>,
-        input_schema: &serde_json::Value,
         effective_params: &serde_json::Value,
-    ) -> Option<serde_json::Value> {
-        crate::types::tool_metadata::ToolMetadata::advertised_input_schema(
+    ) -> &'static [&'static str] {
+        crate::types::tool_metadata::ToolMetadata::hidden_input_params(
             &BashTool,
             contract_version,
-            input_schema,
             effective_params,
         )
     }

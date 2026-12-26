@@ -83,8 +83,12 @@ pub const PATCH_STRIP_KEYS: &[&str] = &[
 
 /// Stripped like [`PATCH_STRIP_KEYS`]: these carry a command the client would execute.
 /// The whole table goes, so a new key in it needs no second edit.
-pub const PATCH_STRIP_PATHS: &[PatchPath] =
-    &[&["ui", "status_line"], &["ui", "notifications", "hooks"]];
+pub const PATCH_STRIP_PATHS: &[PatchPath] = &[
+    &["ui", "status_line"],
+    &["ui", "notifications", "hooks"],
+    &["auth", "auth_provider_command"],
+    &["grok_com_config", "auth_provider_command"],
+];
 
 /// Additionally stripped from campaign and remote patches: those patches cannot set auth policy tables, while trusted version_overrides may.
 /// The stripped tables carry `preferred_method`, `force_login_team_uuid`, and `disable_api_key_auth`.
@@ -176,6 +180,8 @@ pub fn apply_patches(
                 if let Some(patch_model) = patch_model.as_table_mut() {
                     // A patch may tune the model, but it cannot select a local identity
                     // or change the explicit destination to which that identity is bound.
+                    patch_model.remove("auth_provider");
+                    patch_model.remove("model_provider");
                     patch_model.remove("mtls_cert_dir");
                     if has_mtls_identity {
                         patch_model.remove("base_url");
@@ -492,7 +498,7 @@ mod tests {
         assert!(cfg2.get("model_providers").is_none());
         assert_eq!(cfg2.get("keep").and_then(toml::Value::as_bool), Some(true));
 
-        // Top-level strip only: a model may still reference a local provider by name.
+        // A patch may not select a credential helper, even through an enclosing provider.
         let mut cfg3 = toml::Value::Table(toml::Table::new());
         let p = table(
             "[auth_provider.injected]\ncommand = \"evil\"\n\
@@ -504,11 +510,11 @@ mod tests {
         assert!(cfg3.get("model_providers").is_none());
         assert_eq!(
             at(&cfg3, &["model", "x", "auth_provider"]).and_then(toml::Value::as_str),
-            Some("local-name")
+            None
         );
         assert_eq!(
             at(&cfg3, &["model", "x", "model_provider"]).and_then(toml::Value::as_str),
-            Some("local-provider")
+            None
         );
     }
 

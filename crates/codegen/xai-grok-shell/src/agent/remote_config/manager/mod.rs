@@ -494,7 +494,7 @@ impl ModelsManager {
                 .filter(|(_, e)| e.info.is_picker_eligible(is_session_auth))
                 .map(|(id, e)| EligibleTaskModel {
                     id: id.clone(),
-                    model_family: e.info.model_family.clone(),
+                    model_family: e.info.model_family,
                 })
                 .collect(),
             authority: if cat.has_fetched_real_catalog || !remote_fetch_enabled {
@@ -579,13 +579,19 @@ impl ModelsManager {
     pub(crate) fn model_shares_route(
         &self,
         model_id: &str,
-        base_url: &str,
-        api_backend: &xai_grok_sampling_types::ApiBackend,
+        config: &xai_grok_sampler::SamplerConfig,
     ) -> bool {
-        let base_url = base_url.trim_end_matches('/');
+        let Some(route) = &config.route else {
+            return false;
+        };
+        let base_url = config.base_url.trim_end_matches('/');
         self.with_catalog_entry(model_id, |e| {
             !e.has_own_credentials()
-                && e.info().api_backend == *api_backend
+                && e.info().api_backend == config.api_backend
+                && e.info().bind(&config.base_url, route.provider.auth_method) == *route
+                && e.mtls_cert_dir == config.mtls_cert_dir
+                && e.info.query_params == config.query_params
+                && e.info.env_http_headers == config.env_http_headers
                 && (e.info().base_url.trim_end_matches('/') == base_url
                     || e.api_base_url
                         .as_deref()
@@ -621,8 +627,11 @@ impl ModelsManager {
 
     /// Catalog `model_family` for `model_id`. A missing row is `None`.
     /// The slug is never consulted.
-    pub(crate) fn model_family(&self, model_id: &str) -> Option<String> {
-        self.with_catalog_entry(model_id, |e| e.info().model_family.clone())
+    pub(crate) fn model_family(
+        &self,
+        model_id: &str,
+    ) -> Option<xai_grok_sampling_types::ModelFamily> {
+        self.with_catalog_entry(model_id, |e| e.info().model_family)
             .flatten()
     }
 
@@ -1170,8 +1179,13 @@ impl ModelsManager {
         };
 
         let session_auth = auth_manager.current_or_expired();
-        let credentials =
-            resolve_credentials(current_model, session_auth.as_ref().map(|a| a.key.as_str()));
+        let session_key = session_auth.as_ref().map(|a| a.key.as_str());
+        let mut credentials = resolve_credentials(current_model, session_key);
+        config::enforce_disable_api_key_auth(
+            &mut credentials,
+            config.grok_com_config.api_key_auth_disabled(),
+            session_key,
+        );
 
         sampling_config_for_model(
             current_model,

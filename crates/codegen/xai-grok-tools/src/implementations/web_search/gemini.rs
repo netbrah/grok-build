@@ -498,12 +498,26 @@ pub fn parse_generate_content_url_context(value: &Value) -> UrlContextParseOutco
 /// Vertex AI project/location bases append `/interactions` directly; Gemini Developer API
 /// and proxy bases normalize through [`url_root`] and append `/v1beta/interactions`.
 pub fn interactions_url(base_url: &str) -> String {
-    let trimmed = base_url.trim_end_matches('/');
-    if trimmed.contains("/projects/") && trimmed.contains("/locations/") {
-        format!("{trimmed}/interactions")
+    let profile = xai_grok_shell_base::provider::ProviderConfig::utility(base_url, false).profile;
+    let Ok(mut url) = url::Url::parse(base_url) else {
+        return String::new();
+    };
+    let path = url.path().trim_end_matches('/');
+    let target = if profile == xai_grok_config::RouteProfile::Vertex {
+        let mut parts = path.split('/');
+        if !parts.any(|s| s == "projects")
+            || parts.next().is_none_or(str::is_empty)
+            || parts.next() != Some("locations")
+            || parts.next().is_none_or(str::is_empty)
+        {
+            return String::new();
+        }
+        format!("{path}/interactions")
     } else {
-        format!("{}/v1beta/interactions", url_root(trimmed))
-    }
+        format!("{}/v1beta/interactions", url_root(path))
+    };
+    url.set_path(&target);
+    url.into()
 }
 
 /// Normalize a Responses or native Gemini versioned base to its API root.

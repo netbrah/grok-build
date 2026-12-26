@@ -53,14 +53,14 @@ pub trait ExternalCommandRunner: Send + Sync {
     /// failure classification the refresher's verdict depends on.
     async fn run_external_command(
         &self,
-        command: &str,
+        command: &crate::LoginCommand,
     ) -> Result<GrokAuth, crate::ExternalRefreshError>;
 }
 #[async_trait::async_trait]
 impl ExternalCommandRunner for AuthManager {
     async fn run_external_command(
         &self,
-        command: &str,
+        command: &crate::LoginCommand,
     ) -> Result<GrokAuth, crate::ExternalRefreshError> {
         self.run_external_refresh_command(command).await
     }
@@ -149,7 +149,7 @@ pub trait TokenRefresher: Send + Sync {
 /// The compiled-in backend chooses the refresh authority, so this build renews only against the one it logs in to.
 pub fn build_refresher(
     auth_manager: Arc<AuthManager>,
-    auth_provider_command: Option<String>,
+    auth_provider_command: Option<crate::LoginCommand>,
     diagnostic_uploader: Option<DiagnosticUploader>,
 ) -> Arc<dyn TokenRefresher> {
     crate::backend::ActiveAuthBackend::default().refresher(

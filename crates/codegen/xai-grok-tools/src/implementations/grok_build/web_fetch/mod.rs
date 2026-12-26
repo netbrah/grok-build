@@ -109,6 +109,16 @@ pub struct WebFetchInput {
 pub struct WebFetchTool;
 
 impl crate::types::tool_metadata::ToolMetadata for WebFetchTool {
+    crate::tool_contract! {
+        input_schema: Self,
+        llm_input_schema: Versioned,
+        side_effects: Network,
+        replay_policy: Never,
+        turn_scope: Owned,
+        concurrency: WriteExclusive,
+        surface_policy: Configured,
+    }
+
     fn kind(&self) -> ToolKind {
         ToolKind::WebFetch
     }

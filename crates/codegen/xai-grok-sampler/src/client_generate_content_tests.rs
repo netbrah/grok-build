@@ -305,7 +305,7 @@ async fn generate_content_stream_routes_authenticates_projects_and_parses() {
     assert!(header("anthropic-version").is_none());
     assert_eq!(header("accept").as_deref(), Some("text/event-stream"));
     assert_eq!(header("content-type").as_deref(), Some("application/json"));
-    assert_eq!(header("x-grok-req-id").as_deref(), Some("req-gemini-1"));
+    assert!(header("x-grok-req-id").is_none());
 
     // Body: the projection, with the prior step's opaque reasoning replayed.
     let body = &captured.body;

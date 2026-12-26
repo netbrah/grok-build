@@ -169,19 +169,18 @@ pub struct AuthChannels {
 }
 /// Sets no `GROK_AUTH_EXPIRED`: operator binaries, which live outside this repo, read that variable as "headless, don't prompt" and decline the run.
 pub async fn run_external_auth_provider(
-    command: &str,
+    command: &crate::LoginCommand,
     auth_manager: &Arc<AuthManager>,
     over_stale_credential: bool,
     on_stderr: Option<StderrCallback>,
 ) -> anyhow::Result<(GrokAuth, bool)> {
     let inherit_stderr = on_stderr.is_none();
     tracing::info!(
-        cmd = %command,
         over_stale_credential,
         inherit_stderr,
         "auth: running external auth provider (interactive login)"
     );
-    let mut cmd = xai_grok_shell_base::util::subprocess::shell_c(command);
+    let mut cmd = command.spawn_command()?;
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .kill_on_drop(true);
@@ -195,7 +194,7 @@ pub async fn run_external_auth_provider(
     #[allow(clippy::disallowed_methods)]
     let mut child = cmd
         .spawn()
-        .map_err(|e| anyhow::anyhow!("failed to start auth provider `{command}`: {e}"))?;
+        .map_err(|e| anyhow::anyhow!("failed to start auth provider: {e}"))?;
     let stderr_task = if let Some(cb) = on_stderr {
         let stderr = child.stderr.take().expect("stderr was set to piped");
         Some(tokio::task::spawn_local(async move {
@@ -207,7 +206,6 @@ pub async fn run_external_auth_provider(
                     Ok(0) => break,
                     Ok(_) => {
                         let trimmed = line.trim_end();
-                        tracing::debug!(line = trimmed, "auth: provider stderr");
                         cb(trimmed);
                     }
                     Err(e) => {
@@ -225,13 +223,14 @@ pub async fn run_external_auth_provider(
         child.wait_with_output(),
     )
     .await
-    .map_err(|_| anyhow::anyhow!("external auth provider `{command}` timed out after 300s"))?
-    .map_err(|e| anyhow::anyhow!("external auth provider `{command}` IO error: {e}"))?;
+    .map_err(|_| anyhow::anyhow!("external auth provider timed out after 300s"))?
+    .map_err(|e| anyhow::anyhow!("external auth provider IO error: {e}"))?;
     if let Some(task) = stderr_task {
         let _ = task.await;
     }
-    let mut auth = parse_output(&output)
-        .map_err(|e| anyhow::anyhow!("external auth provider `{command}`: {e}"))?;
+    anyhow::ensure!(command.is_current(), "external login authorization expired");
+    let mut auth =
+        parse_output(&output).map_err(|e| anyhow::anyhow!("external auth provider: {e}"))?;
     let principal_policy = crate::oidc::login_principal_policy(auth_manager.grok_com_config());
     crate::oidc::enforce_login_principal(
         principal_policy.as_ref(),
@@ -459,7 +458,7 @@ pub(super) async fn run_auth_flow_steps(
     tracing::info!(
         has_oidc = grok_com_config.oidc.is_some(),
         has_oauth2 = grok_com_config.oauth2.is_some(),
-        has_external_auth = grok_com_config.auth_provider_command.is_some(),
+        has_external_auth = grok_com_config.has_external_provider(),
         reauth,
         "auth: starting auth flow"
     );
@@ -698,7 +697,7 @@ pub async fn mint_session_noninteractive(auth_manager: &Arc<AuthManager>) -> Opt
         );
         return None;
     }
-    if let Some(cmd) = grok_com_config.auth_provider_command.as_deref() {
+    if let Some(cmd) = grok_com_config.auth_provider_command.as_ref() {
         match run_external_auth_provider(cmd, auth_manager, false, None).await {
             Ok((auth, _)) => return Some(auth),
             Err(e) => {
@@ -1152,7 +1151,7 @@ mod tests {
     async fn mint_session_noninteractive_uses_external_provider() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = GrokComConfig {
-            auth_provider_command: Some("printf '%s' xai-ext-token".to_string()),
+            auth_provider_command: Some(crate::LoginCommand::for_test("printf '%s' xai-ext-token")),
             ..GrokComConfig::default()
         };
         let mgr = Arc::new(
@@ -1173,9 +1172,10 @@ mod tests {
             expires_at: Some(Utc::now() - chrono::Duration::hours(1)),
             ..oidc_session("stale-token", None)
         });
-        let (auth, _) = run_external_auth_provider(echo_env, &mgr, true, None)
-            .await
-            .expect("provider output must parse");
+        let (auth, _) =
+            run_external_auth_provider(&crate::LoginCommand::for_test(echo_env), &mgr, true, None)
+                .await
+                .expect("provider output must parse");
         assert_eq!(
             auth.key, "e=unset",
             "a login over an expired credential must not tell the binary to take its silent path"
@@ -1195,9 +1195,14 @@ mod tests {
             expires_at: Some(Utc::now() - chrono::Duration::hours(1)),
             ..oidc_session("stale-token", None)
         });
-        let (auth, _) = run_external_auth_provider(conforming, &mgr, true, None)
-            .await
-            .expect("the sign-in run must reach the binary's interactive branch");
+        let (auth, _) = run_external_auth_provider(
+            &crate::LoginCommand::for_test(conforming),
+            &mgr,
+            true,
+            None,
+        )
+        .await
+        .expect("the sign-in run must reach the binary's interactive branch");
         assert_eq!(auth.key, "sso-token");
     }
     /// External-provider output is team-pinned before persist (parity with OIDC / device-code).
@@ -1211,7 +1216,7 @@ mod tests {
         );
         let cmd = format!("printf '%s' {}", team_jwt("team-wrong"));
         assert!(
-            run_external_auth_provider(&cmd, &mgr, false, None)
+            run_external_auth_provider(&crate::LoginCommand::for_test(&cmd), &mgr, false, None)
                 .await
                 .is_err(),
             "wrong-team external token must be rejected"
@@ -1235,9 +1240,10 @@ mod tests {
                 .with_proxy_base_url(&dead_proxy_url()),
         );
         let cmd = format!("printf '%s' {jwt}");
-        let (auth, _) = run_external_auth_provider(&cmd, &mgr, false, None)
-            .await
-            .expect("matching-team external token must be accepted");
+        let (auth, _) =
+            run_external_auth_provider(&crate::LoginCommand::for_test(&cmd), &mgr, false, None)
+                .await
+                .expect("matching-team external token must be accepted");
         assert_eq!(auth.key, jwt);
     }
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1260,9 +1266,14 @@ mod tests {
                 .with_proxy_base_url(&format!("http://127.0.0.1:{port}")),
         );
         assert!(mgr.current_or_expired().is_none(), "precondition: no auth");
-        let (auth, _) = run_external_auth_provider("printf '%s' fresh-token", &mgr, true, None)
-            .await
-            .unwrap();
+        let (auth, _) = run_external_auth_provider(
+            &crate::LoginCommand::for_test("printf '%s' fresh-token"),
+            &mgr,
+            true,
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(auth.key, "fresh-token");
         assert!(auth.is_zdr_team(), "flags must come from /user fetch");
         assert_eq!(auth.user_id, "u-1");
@@ -1279,9 +1290,14 @@ mod tests {
             organization_id: Some("org-1".into()),
             ..oidc_session("old-token", None)
         });
-        let (auth, _) = run_external_auth_provider("printf '%s' fresh-token", &mgr, true, None)
-            .await
-            .unwrap();
+        let (auth, _) = run_external_auth_provider(
+            &crate::LoginCommand::for_test("printf '%s' fresh-token"),
+            &mgr,
+            true,
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(auth.key, "fresh-token");
         assert!(auth.is_zdr_team(), "flags must carry from previous auth");
         assert_eq!(auth.user_id, "test-user");
@@ -1291,7 +1307,7 @@ mod tests {
     async fn device_flow_still_runs_external_provider() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = GrokComConfig {
-            auth_provider_command: Some("printf '%s' xai-ext-token".to_string()),
+            auth_provider_command: Some(crate::LoginCommand::for_test("printf '%s' xai-ext-token")),
             ..GrokComConfig::default()
         };
         assert!(
@@ -1814,9 +1830,10 @@ mod tests {
                 .with_proxy_base_url(&dead_proxy_url()),
         );
         let cmd = r#"sh -c 'i=0; while [ $i -lt 2000 ]; do printf "%s" "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" >&2; i=$((i+1)); done; printf token'"#;
-        let (auth, _) = run_external_auth_provider(cmd, &mgr, false, None)
-            .await
-            .expect("CLI path must inherit stderr so large stderr does not deadlock");
+        let (auth, _) =
+            run_external_auth_provider(&crate::LoginCommand::for_test(cmd), &mgr, false, None)
+                .await
+                .expect("CLI path must inherit stderr so large stderr does not deadlock");
         assert_eq!(auth.key, "token");
     }
     struct AlwaysTransientRefresher;

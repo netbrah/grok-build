@@ -261,6 +261,16 @@ fn default_aspect_ratio() -> String {
 pub struct ImageEditTool;
 
 impl crate::types::tool_metadata::ToolMetadata for ImageEditTool {
+    crate::tool_contract! {
+        input_schema: Self,
+        llm_input_schema: Versioned,
+        side_effects: NetworkAndFiles,
+        replay_policy: Never,
+        turn_scope: Owned,
+        concurrency: WriteExclusive,
+        surface_policy: Configured,
+    }
+
     fn kind(&self) -> ToolKind {
         ToolKind::ImageGen
     }

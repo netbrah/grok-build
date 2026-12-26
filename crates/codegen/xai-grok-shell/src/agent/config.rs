@@ -24,6 +24,7 @@ use xai_grok_sampling_types::{
     messages::McpServerDecl, reasoning_effort_meta_value, reasoning_efforts_meta_value,
     resolve_api_backend, resolve_family, resolve_reasoning_efforts,
 };
+use xai_grok_shell_base::provider::{AuthMethod as ProviderAuth, ModelBinding, ProviderConfig};
 use xai_grok_tools::types::compat::{CompatConfig, CompatConfigToml};
 /// Determines behavior like relay sync enablement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -53,10 +54,7 @@ pub(crate) fn default_agent_type() -> String {
 /// the baked catalog rows (and every proxy-defaulted auxiliary endpoint)
 /// target the proxy with no config at all. Stock builds keep the public
 /// endpoint.
-#[cfg(feature = "apex-deploy")]
-pub const CLI_CHAT_PROXY_BASE_URL_DEFAULT: &str = "https://api.example.invalid/v1";
-#[cfg(not(feature = "apex-deploy"))]
-pub const CLI_CHAT_PROXY_BASE_URL_DEFAULT: &str = "https://cli-chat-proxy.grok.com/v1";
+pub const CLI_CHAT_PROXY_BASE_URL_DEFAULT: &str = xai_grok_config::MODEL_PROXY_BASE_URL_DEFAULT;
 /// ZC-APEX-FEATURE-1 (apex-ayl.127, checkpoint 5 / DISAGREE-1): the
 /// first-party inference base is repointed the same way. Bundled rows
 /// (including the PRE_BAKE_SEED_KEYS rows exempt from the row-aware
@@ -64,10 +62,7 @@ pub const CLI_CHAT_PROXY_BASE_URL_DEFAULT: &str = "https://cli-chat-proxy.grok.c
 /// no-config credential fall-through (`read_xai_api_key_env` arm 3)
 /// rides it — without this gate the APEX key would be sent to `api.x.ai`
 /// in the deploy build (S-a `creds.base_url` assertion pins it).
-#[cfg(feature = "apex-deploy")]
-pub const XAI_API_BASE_URL_DEFAULT: &str = CLI_CHAT_PROXY_BASE_URL_DEFAULT;
-#[cfg(not(feature = "apex-deploy"))]
-pub const XAI_API_BASE_URL_DEFAULT: &str = "https://api.x.ai/v1";
+pub const XAI_API_BASE_URL_DEFAULT: &str = xai_grok_config::MODEL_API_BASE_URL_DEFAULT;
 const NO_INLINE_CITATIONS_RESPONSE_INCLUDE: &str = "no_inline_citations";
 /// One or more environment variable names that may hold a model API key.
 /// Serde `untagged`: accepts a string or an array in TOML/JSON.
@@ -379,7 +374,7 @@ pub struct EndpointsConfig {
     pub default_context_window: Option<u64>,
     /// Provider family for hydrated models with no explicit family.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub default_model_family: Option<String>,
+    pub default_model_family: Option<xai_grok_sampling_types::ModelFamily>,
     /// Harness agent type for hydrated models left at the built-in default.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_agent_type: Option<String>,
@@ -1206,9 +1201,11 @@ pub struct Config {
     /// Not a `GrokComConfig` field (that struct is public and exhaustive); passed into the login flow by callers.
     #[serde(skip)]
     pub login_device_flow: Option<bool>,
-    /// `[auth_provider.<name>]` tables, populated by [`parse_auth_providers`] from trusted config layers only.
+    /// Parsed tables for validation and inspection. These carry no execution authority.
     #[serde(skip)]
     pub auth_providers: IndexMap<String, xai_grok_config_types::AuthProviderConfig>,
+    #[serde(skip)]
+    pub(crate) model_commands: BTreeMap<String, xai_grok_config::VerifiedModelCommand>,
     #[serde(skip)]
     pub model_providers: IndexMap<String, ModelProviderConfig>,
     /// Written by the client via `config_toml_edit`; absorbed so it isn't flagged as an unrecognized key.
@@ -1600,6 +1597,7 @@ impl Default for Config {
             grok_com_config: GrokComConfig::default(),
             login_device_flow: None,
             auth_providers: IndexMap::new(),
+            model_commands: BTreeMap::new(),
             model_providers: IndexMap::new(),
             hints: None,
             ui: UiConfig::default(),
@@ -1792,15 +1790,13 @@ fn parse_auth_providers(
                 }
                 providers.insert(name.clone(), provider);
             }
-            Err(error) => {
+            Err(_) => {
                 warnings.push(ConfigWarning::auth_provider(
                     name,
                     None,
                     ConfigWarningKind::InvalidValue,
-                    format!(
-                        "failed to parse ({error}); provider skipped, referencing models \
-                         resolve with no credential"
-                    ),
+                    "failed to parse provider, referencing models resolve with no credential"
+                        .to_owned(),
                 ));
             }
         }
@@ -1864,12 +1860,35 @@ impl Config {
         };
         Ok((config, unrecognized_keys))
     }
+    /// Parses arbitrary TOML, including cached documents, without granting execution.
     pub fn new_from_toml_cfg(raw_config: &toml::Value) -> Result<Self, String> {
+        Self::parse_config(raw_config, None)
+    }
+
+    pub fn from_loaded_config(loaded: &xai_grok_config::LoadedConfig) -> Result<Self, String> {
+        Self::parse_config(loaded, Some(loaded)).inspect_err(|_| loaded.revoke())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_login(mut self, command: &str) -> Self {
+        self.grok_com_config.auth_provider_command =
+            Some(xai_grok_login::LoginCommand::for_test(command));
+        drop_model_tables_under_external_auth(&mut self);
+        self
+    }
+
+    fn parse_config(
+        raw_config: &toml::Value,
+        loaded: Option<&xai_grok_config::LoadedConfig>,
+    ) -> Result<Self, String> {
         let raw_config = &xai_grok_login::expand_auth_alias(raw_config);
+        super::model_providers::validate_route_inputs(raw_config)?;
         if let Some(models) = raw_config.get("model").and_then(toml::Value::as_table) {
             for (row, model) in models {
                 if let Some(value) = model.get("tool_search_variants") {
-                    value.clone().try_into::<xai_grok_sampling_types::ToolSearchVariants>()
+                    value
+                        .clone()
+                        .try_into::<xai_grok_sampling_types::ToolSearchVariants>()
                         .map_err(|error| format!("model.{row}.tool_search_variants: {error}"))?;
                 }
             }
@@ -1880,6 +1899,7 @@ impl Config {
         } = super::config_model_override_parse::parse_model_overrides(raw_config);
         let (mut auth_providers, auth_provider_warnings) = parse_auth_providers(raw_config);
         let (model_providers, mut model_provider_warnings) = parse_model_providers(raw_config);
+        super::model_providers::validate_provider_bindings(&config_models, &model_providers)?;
         validate_baked_tool_search()?;
         for (model_id, model) in &config_models {
             // MGW F1 (apex-ayl.115): server-tool pairing violations are
@@ -1926,25 +1946,30 @@ impl Config {
                 ));
             }
         }
+        let reserved = auth_providers
+            .keys()
+            .filter(|name| name.starts_with("model_provider:"))
+            .cloned()
+            .collect::<Vec<_>>();
+        for name in reserved {
+            auth_providers.shift_remove(&name);
+            model_provider_warnings.push(super::config_model_override_parse::ConfigWarning::model_provider(
+                name.trim_start_matches("model_provider:"),
+                Some("auth"),
+                super::config_model_override_parse::ConfigWarningKind::ConflictingFields,
+                "the model_provider: prefix is reserved for inline authentication, conflicting commands ignored".to_owned(),
+            ));
+        }
         for (id, provider) in &model_providers {
             if let Some(auth) = &provider.auth {
                 let synthetic = model_provider_auth_name(id);
-                if auth_providers.contains_key(&synthetic) {
-                    model_provider_warnings
-                        .push(
-                            super::config_model_override_parse::ConfigWarning::model_provider(
-                                id,
-                                Some("auth"),
-                                super::config_model_override_parse::ConfigWarningKind::ConflictingFields,
-                                format!(
-                                "inline auth overwrites a hand-written \
-                                 [auth_provider.\"{synthetic}\"]; the `model_provider:` prefix is \
-                                 a reserved namespace"
-                            ),
-                            ),
-                        );
+                if raw_config
+                    .get("auth_provider")
+                    .and_then(|table| table.get(&synthetic))
+                    .is_none()
+                {
+                    auth_providers.insert(synthetic, auth.clone());
                 }
-                auth_providers.insert(synthetic, auth.clone());
             }
         }
         let mut base = toml::Value::try_from(Self::default()).map_err(|e| e.to_string())?;
@@ -1971,7 +1996,6 @@ impl Config {
         config.harness.merge_deprecated_keys();
         config.mcp_servers = parsed_mcp_servers.into_iter().collect();
         config.config_models = config_models;
-        drop_model_tables_under_external_auth(&mut config);
         config.config_warnings = config_warnings;
         config.auth_providers = auth_providers;
         config.model_providers = model_providers;
@@ -2075,8 +2099,28 @@ impl Config {
             );
         }
         super::config_model_override_parse::log_config_warnings(&config.config_warnings);
-        config.grok_com_config =
-            GrokComConfig::from_effective_config(raw_config).map_err(|error| error.to_string())?;
+        config.grok_com_config = match loaded {
+            Some(loaded) => {
+                config.model_commands = loaded.model_commands().clone();
+                GrokComConfig::from_loaded_config(loaded)
+            }
+            None => GrokComConfig::from_effective_config(raw_config),
+        }
+        .map_err(|error| error.to_string())?;
+        if config
+            .grok_com_config
+            .auth_provider_command
+            .as_ref()
+            .is_some_and(|command| {
+                !command.permits_models(
+                    config.endpoints.models_base_url.as_deref(),
+                    config.endpoints.models_list_url.as_deref(),
+                )
+            })
+        {
+            config.grok_com_config.auth_provider_command = None;
+        }
+        drop_model_tables_under_external_auth(&mut config);
         config.login_device_flow = match raw_config
             .get("grok_com_config")
             .and_then(toml::Value::as_table)
@@ -3358,7 +3402,7 @@ fn fill_from_catalog_inference(entry: &mut ModelEntry) {
     let info = &mut entry.info;
     // Row-aware: the row's explicit `model_family` is consulted before any
     // slug inference; `None` or an unmappable string defers to the slug.
-    let family = resolve_family(info.model_family.as_deref(), &info.model);
+    let family = resolve_family(info.model_family, &info.model);
     if info.model_family.is_none() {
         let inferred = match family {
             CatalogFamily::Xai => Some("xai"),
@@ -3374,7 +3418,7 @@ fn fill_from_catalog_inference(entry: &mut ModelEntry) {
                 source = "catalog-inference",
                 "hydrated model without model_family, inferring provider family"
             );
-            info.model_family = Some(model_family.to_owned());
+            info.model_family = Some(model_family.into());
         }
     }
     if info.api_backend == ApiBackend::default()
@@ -3484,7 +3528,7 @@ fn fill_from_endpoint_defaults(entry: &mut ModelEntry, endpoints: &EndpointsConf
         // (COMP-1). Codex must be declared per row (or arrive via catalog
         // inference, which maps gpt-* slugs to "codex" before this fill
         // runs); any other default value still fills as before.
-        && !model_family.eq_ignore_ascii_case("codex")
+        && *model_family != xai_grok_sampling_types::ModelFamily::Codex
     {
         tracing::debug!(
             model = %info.model,
@@ -3492,7 +3536,7 @@ fn fill_from_endpoint_defaults(entry: &mut ModelEntry, endpoints: &EndpointsConf
             source = "endpoint-defaults",
             "hydrated model without model_family, filling from endpoint defaults"
         );
-        info.model_family = Some(model_family.clone());
+        info.model_family = Some(*model_family);
     }
     if info.extra_headers.is_empty() && !endpoints.default_extra_headers.is_empty() {
         tracing::debug!(
@@ -3613,8 +3657,28 @@ pub(crate) fn resolve_model_list(
                 if entry.info.agent_type == DEFAULT_AGENT_TYPE {
                     entry.info.agent_type.clone_from(&donor.info.agent_type);
                 }
+                if let Some(wire) = &mut entry.info.wire_capabilities {
+                    wire.max_output_tokens = donor
+                        .info
+                        .wire_capabilities
+                        .as_ref()
+                        .and_then(|w| w.max_output_tokens);
+                } else if entry
+                    .info
+                    .feed_api_backend
+                    .as_ref()
+                    .is_none_or(|backend| backend == &donor.info.api_backend)
+                {
+                    entry
+                        .info
+                        .wire_capabilities
+                        .clone_from(&donor.info.wire_capabilities);
+                }
                 if entry.info.tool_search_variants.is_none() {
-                    entry.info.tool_search_variants.clone_from(&donor.info.tool_search_variants);
+                    entry
+                        .info
+                        .tool_search_variants
+                        .clone_from(&donor.info.tool_search_variants);
                 }
                 if entry.info.api_backend == ApiBackend::default()
                     && entry.info.feed_api_backend.is_none()
@@ -3634,6 +3698,11 @@ pub(crate) fn resolve_model_list(
                             entry.info.supports_search_tool,
                             entry.info.api_backend.clone(),
                         );
+                    } else {
+                        entry.info.supports_search_tool = entry
+                            .info
+                            .tool_search
+                            .legacy_admission_bit(entry.info.api_backend.clone());
                     }
                 }
             }
@@ -3737,16 +3806,28 @@ pub(crate) fn resolve_model_list(
         resolved.insert(key.clone(), entry);
     }
     for (key, entry) in resolved.iter_mut() {
+        let has_key = entry.auth_provider.is_some() && entry.own_credential().is_some();
         if let Some(ref mut provider) = entry.auth_provider {
             if provider.is_fail_closed() {
                 continue;
             }
-            let config = cfg.auth_providers.get(&provider.name);
+            if has_key {
+                provider.attach_trusted_config(None);
+                continue;
+            }
+            let config = cfg.model_commands.get(key).filter(|binding| {
+                binding.name() == provider.name
+                    && binding.matches_route(
+                        &entry.info.model,
+                        &entry.info.base_url,
+                        entry.api_base_url.as_deref(),
+                    )
+            });
             if config.is_none() {
-                tracing::debug!(
+                tracing::warn!(
                     model_key = %key,
                     provider = %provider.name,
-                    "provider ref has no trusted config; failing closed with an empty command"
+                    "auth provider requires a matching user-global model and destination"
                 );
             }
             provider.attach_trusted_config(config);
@@ -4000,7 +4081,7 @@ pub(crate) struct ModelAuthorityView {
     pub model: String,
     pub context_window: FieldAuthority<NonZeroU64>,
     pub api_backend: FieldAuthority<ApiBackend>,
-    pub model_family: FieldAuthority<Option<String>>,
+    pub model_family: FieldAuthority<Option<xai_grok_sampling_types::ModelFamily>>,
     pub max_completion_tokens: FieldAuthority<Option<u32>>,
     pub reasoning_efforts: FieldAuthority<Vec<ReasoningEffortOption>>,
     pub cache_ttl: FieldAuthority<Option<String>>,
@@ -4113,7 +4194,7 @@ fn model_authority_view(
                 api_backend = donor.info.api_backend.clone();
                 api_backend_source = FieldSource::Donor;
             }
-            let family = resolve_family(row.info.model_family.as_deref(), &row.info.model);
+            let family = resolve_family(row.info.model_family, &row.info.model);
             if api_backend == ApiBackend::default()
                 && row.info.feed_api_backend.is_none()
                 && family != CatalogFamily::Other
@@ -4149,7 +4230,7 @@ fn model_authority_view(
     // seams on the bundled row for EVERY key (apex-b0f); mirror them
     // 1:1 so the replay labels seam fills identically.
     if !is_prefetched && let Some(b) = bundled_entry {
-        let family = resolve_family(b.info.model_family.as_deref(), &b.info.model);
+        let family = resolve_family(b.info.model_family, &b.info.model);
         if api_backend == ApiBackend::default()
             && b.info.feed_api_backend.is_none()
             && family != CatalogFamily::Other
@@ -4240,6 +4321,18 @@ fn model_authority_view(
         context_window = cw;
         context_window_source = FieldSource::Config;
     }
+    // The sibling pass can supply a missing window independently of an
+    // explicit feed backend. Record that provenance without changing the wire.
+    if context_window.get() == DEFAULT_CONTEXT_WINDOW
+        && context_window != info.context_window
+        && cfg.config_models.values().any(|sibling| {
+            sibling.model.as_ref() == Some(&info.model)
+                && sibling.context_window == Some(info.context_window.get())
+        })
+    {
+        context_window = info.context_window;
+        context_window_source = FieldSource::SiblingInheritance;
+    }
     debug_assert_eq!(
         context_window, info.context_window,
         "context_window replay diverged from the resolver for {key:?}"
@@ -4252,12 +4345,10 @@ fn model_authority_view(
     // block assigns this field only inside its branches (a broader start
     // would leak past the `is_none()` seam guards).
     let mut model_family = if is_prefetched {
-        donor
-            .map(|d| d.info.model_family.clone())
-            .unwrap_or_default()
+        donor.map(|d| d.info.model_family).unwrap_or_default()
     } else {
         bundled_entry
-            .map(|b| b.info.model_family.clone())
+            .map(|b| b.info.model_family)
             .unwrap_or_default()
     };
     let mut model_family_source =
@@ -4268,25 +4359,25 @@ fn model_authority_view(
         };
     if let Some(row) = row {
         if let Some(family) = &row.info.model_family {
-            model_family = Some(family.clone());
+            model_family = Some(*family);
             model_family_source = FieldSource::ProxyRow;
         } else {
             match resolve_family(None, &row.info.model) {
                 CatalogFamily::Xai => {
-                    model_family = Some("xai".to_owned());
+                    model_family = Some("xai".into());
                     model_family_source = FieldSource::CatalogInference;
                 }
                 CatalogFamily::OpenAi => {
-                    model_family = Some("codex".to_owned());
+                    model_family = Some("codex".into());
                     model_family_source = FieldSource::CatalogInference;
                 }
                 CatalogFamily::Anthropic | CatalogFamily::Other => {}
             }
             if model_family.is_none()
                 && let Some(family) = &endpoints.default_model_family
-                && !family.eq_ignore_ascii_case("codex")
+                && *family != xai_grok_sampling_types::ModelFamily::Codex
             {
-                model_family = Some(family.clone());
+                model_family = Some(*family);
                 model_family_source = FieldSource::EndpointDefaults;
             }
         }
@@ -4296,13 +4387,13 @@ fn model_authority_view(
     // (apex-b0f); mirror 1:1.
     if !is_prefetched && let Some(b) = bundled_entry {
         if model_family.is_none() {
-            match resolve_family(b.info.model_family.as_deref(), &b.info.model) {
+            match resolve_family(b.info.model_family, &b.info.model) {
                 CatalogFamily::Xai => {
-                    model_family = Some("xai".to_owned());
+                    model_family = Some("xai".into());
                     model_family_source = FieldSource::CatalogInference;
                 }
                 CatalogFamily::OpenAi => {
-                    model_family = Some("codex".to_owned());
+                    model_family = Some("codex".into());
                     model_family_source = FieldSource::CatalogInference;
                 }
                 CatalogFamily::Anthropic | CatalogFamily::Other => {}
@@ -4310,14 +4401,14 @@ fn model_authority_view(
         }
         if model_family.is_none()
             && let Some(family) = &endpoints.default_model_family
-            && !family.eq_ignore_ascii_case("codex")
+            && *family != xai_grok_sampling_types::ModelFamily::Codex
         {
-            model_family = Some(family.clone());
+            model_family = Some(*family);
             model_family_source = FieldSource::EndpointDefaults;
         }
     }
     if let Some(family) = override_cfg.and_then(|ov| ov.model_family.as_ref()) {
-        model_family = Some(family.clone());
+        model_family = Some(*family);
         model_family_source = FieldSource::Config;
     }
     debug_assert_eq!(
@@ -4696,7 +4787,7 @@ fn model_authority_view(
             reachable_for_messages: inference_input.is_some_and(|r| {
                 r.info.api_backend == ApiBackend::default()
                     && r.info.feed_api_backend.is_none()
-                    && resolve_family(r.info.model_family.as_deref(), &r.info.model)
+                    && resolve_family(r.info.model_family, &r.info.model)
                         == CatalogFamily::Anthropic
                     && !donor.is_some_and(|d| d.info.api_backend != ApiBackend::default())
             }),
@@ -4719,7 +4810,7 @@ fn model_authority_view(
             reachable_for_messages: inference_input.is_some_and(|r| {
                 r.info.api_backend == ApiBackend::default()
                     && r.info.feed_api_backend.is_none()
-                    && resolve_family(r.info.model_family.as_deref(), &r.info.model)
+                    && resolve_family(r.info.model_family, &r.info.model)
                         != CatalogFamily::Anthropic
                     && !donor.is_some_and(|d| d.info.api_backend != ApiBackend::default())
             }) && is_anthropic_model(&info.model)
@@ -4939,13 +5030,23 @@ pub(crate) fn entry_config_from_default_row(
     ModelEntryConfig {
         id: row.id.clone(),
         model: row.model.clone(),
-        model_family: row.model_family.clone(),
+        model_family: row.model_family,
         multi_agent_v2: row.multi_agent_v2,
         strict_responses_input: row.strict_responses_input.unwrap_or(false),
         supports_search_tool,
         tool_search,
         tool_search_variants: row.tool_search_variants.clone(),
-        use_responses_lite: row.use_responses_lite.unwrap_or(false),
+        wire_capabilities: row.wire_capabilities.clone().map(|mut wire| {
+            wire.max_output_tokens = [
+                row.max_completion_tokens,
+                row.max_output_tokens.and_then(|n| u32::try_from(n).ok()),
+            ]
+            .into_iter()
+            .flatten()
+            .filter_map(std::num::NonZeroU32::new)
+            .min();
+            wire
+        }),
         base_url: row
             .base_url
             .clone()
@@ -5054,7 +5155,7 @@ pub struct ModelEntryConfig {
     pub model: String,
     /// See [`ModelInfo::model_family`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model_family: Option<String>,
+    pub model_family: Option<xai_grok_sampling_types::ModelFamily>,
     /// Per-model native (v2) multi-agent gate (MA-3, spec Q1.2). `Some(true)`
     /// is one conjunct of the `NativeAgentsEnabled` formula; `None`/`false`
     /// ship dark. Deliberately has no endpoint- or global-level default.
@@ -5075,10 +5176,9 @@ pub struct ModelEntryConfig {
     /// Ordered native Messages search variants; absent defaults to BM25.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_search_variants: Option<xai_grok_sampling_types::ToolSearchVariants>,
-    /// Responses-lite declaration placement (S3a): tools ride a leading
-    /// `additional_tools` input item, not top-level `tools`. Absent = false.
-    #[serde(default)]
-    pub use_responses_lite: bool,
+    /// Protocol capabilities. Routes can restrict these at binding time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wire_capabilities: Option<xai_grok_sampling_types::WireCapabilities>,
     /// The base URL of the model. e.g. "https://api.x.ai/v1"
     pub base_url: String,
     /// Human-readable display name of the model.
@@ -5329,7 +5429,7 @@ impl Default for ModelEntryConfig {
             supports_search_tool: false,
             tool_search: ToolSearchMode::Off,
             tool_search_variants: None,
-            use_responses_lite: false,
+            wire_capabilities: None,
             feed_max_input_tokens: None,
             feed_max_output_tokens: None,
             feed_api_backend: None,
@@ -5359,8 +5459,10 @@ fn is_default_laziness_detector(cfg: &LazinessDetectorPerModelConfig) -> bool {
 #[derive(Clone, Debug, Serialize, Deserialize, Default, JsonSchema)]
 #[serde(default)]
 pub struct ConfigModelOverride {
+    #[serde(skip)]
+    pub provider: xai_grok_shell_base::provider::ProviderSelection,
     pub model: Option<String>,
-    pub model_family: Option<String>,
+    pub model_family: Option<xai_grok_sampling_types::ModelFamily>,
     /// True when the target backend enforces the strict OpenAI/Azure
     /// Responses input schema (replayed reasoning items with a non-empty
     /// `content` array 400 with `array_above_max_length` — REPLAY-1).
@@ -5389,15 +5491,9 @@ pub struct ConfigModelOverride {
     /// NAMES to withhold on the admitted route, comma-separated. Absent leaves
     /// the row's list untouched (inherit); a present value replaces it.
     pub deferred_tools: Option<String>,
-    /// Responses-lite declaration placement (S3a). As of this commit no
-    /// code in the tree reads the flag: placement is top-level `tools`
-    /// per A-25 / D3-A (probe R4 dropped a declaration sent through a
-    /// leading `additional_tools` input item, so it never reaches the
-    /// model), and the merge below is a one-way latch — `true` sets the
-    /// resolved row, absent or `false` cannot clear a bundled row that
-    /// ships it enabled. Absent = false.
-    #[serde(default)]
-    pub use_responses_lite: bool,
+    /// Protocol capabilities. Routes can restrict these at binding time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wire_capabilities: Option<xai_grok_sampling_types::WireCapabilities>,
     pub base_url: Option<String>,
     /// Directory containing this model's mTLS client certificate and private key.
     /// Requires one HTTPS `base_url`; an alternate `api_base_url` is rejected.
@@ -5551,8 +5647,16 @@ impl ConfigModelOverride {
                 .filter(|s| !s.is_empty())
                 .collect();
         }
-        if self.use_responses_lite {
-            entry.info.use_responses_lite = true;
+        entry.info.provider = self.provider.clone();
+        if let Some(wire) = &self.wire_capabilities {
+            let ceiling = entry
+                .info
+                .wire_capabilities
+                .as_ref()
+                .and_then(|w| w.max_output_tokens);
+            let mut wire = wire.clone();
+            wire.max_output_tokens = ceiling;
+            entry.info.wire_capabilities = Some(wire);
         }
         if let Some(ref v) = self.base_url {
             entry.info.base_url = v.clone();
@@ -5584,7 +5688,12 @@ impl ConfigModelOverride {
         if let Some(ref v) = self.api_backend {
             entry.info.api_backend = v.clone();
         }
-        if let Some(mode) = self.tool_search {
+        let policy_mode = self
+            .wire_capabilities
+            .as_ref()
+            .map(|w| w.tool_search)
+            .filter(|_| self.supports_search_tool.is_none());
+        if let Some(mode) = self.tool_search.or(policy_mode) {
             entry.info.tool_search = mode;
             entry.info.supports_search_tool =
                 mode.legacy_admission_bit(entry.info.api_backend.clone());
@@ -5668,7 +5777,11 @@ impl ConfigModelOverride {
             entry.info.reasoning_efforts = self.reasoning_efforts.clone();
             entry.info.reasoning_effort_server_default = false;
         }
-        if let Some(v) = self.supports_backend_search {
+        if let Some(v) = self.supports_backend_search.or_else(|| {
+            self.wire_capabilities
+                .as_ref()
+                .map(|w| w.hosted_tools.backend_search)
+        }) {
             entry.info.supports_backend_search = v;
         }
         if let Some(v) = self.normalize_content_types {
@@ -5716,10 +5829,12 @@ impl ConfigModelOverride {
         if self.reasoning_summary.is_some() {
             entry.info.reasoning_summary = self.reasoning_summary;
         }
-        if self.api_key.is_some() {
+        // A helper selects its own auth group. Never inherit a fallback
+        // credential from a catalog row or endpoint default for this route.
+        if self.api_key.is_some() || self.auth_provider.is_some() {
             entry.api_key.clone_from(&self.api_key);
         }
-        if self.env_key.is_some() {
+        if self.env_key.is_some() || self.auth_provider.is_some() {
             entry.env_key.clone_from(&self.env_key);
         }
         if let Some(ref name) = self.auth_provider {
@@ -5739,6 +5854,8 @@ impl ConfigModelOverride {
 /// Shared model metadata: the common fields across all model sources.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ModelInfo {
+    #[serde(skip)]
+    pub provider: xai_grok_shell_base::provider::ProviderSelection,
     /// Stable unique identifier for this catalog entry.
     /// Falls back to `model` when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -5747,7 +5864,7 @@ pub struct ModelInfo {
     pub model: String,
     /// Provider family that mints this model's conversation items (e.g. "xai"); `None` means unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model_family: Option<String>,
+    pub model_family: Option<xai_grok_sampling_types::ModelFamily>,
     /// Per-model native (v2) multi-agent gate (MA-3, spec Q1.2); `None` = dark.
     /// The gate formula ANDs this row with the `multi_agent_v2` feature and
     /// the subagents-enabled disjunct (single enablement point, MA-3 Q1.3).
@@ -5776,11 +5893,9 @@ pub struct ModelInfo {
     /// ship empty (deferral is probe-evidence driven, never a bundled default).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deferred_tools: Vec<String>,
-    /// Responses-lite declaration placement (S3a): tools ride a leading
-    /// `additional_tools` input item, not top-level `tools` (T6 reads this
-    /// through the existing config plumbing). Default false (off).
-    #[serde(default)]
-    pub use_responses_lite: bool,
+    /// Protocol capabilities. Routes can restrict these at binding time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wire_capabilities: Option<xai_grok_sampling_types::WireCapabilities>,
     /// The base URL of the model (session endpoint). e.g. "https://cli-chat-proxy.grok.com/v1"
     pub base_url: String,
     /// Human-readable name of the model.
@@ -5939,6 +6054,7 @@ impl ModelInfo {
     /// Used when a configured model ID isn't found in presets or remote models.
     pub fn fallback(slug: &str) -> Self {
         ModelInfo {
+            provider: Default::default(),
             user_selectable: true,
             id: None,
             model: slug.to_owned(),
@@ -5949,7 +6065,7 @@ impl ModelInfo {
             tool_search: ToolSearchMode::Off,
             tool_search_variants: None,
             deferred_tools: Vec::new(),
-            use_responses_lite: false,
+            wire_capabilities: None,
             base_url: String::new(),
             name: None,
             description: None,
@@ -6005,17 +6121,18 @@ impl ModelInfo {
     }
     pub(crate) fn from_config(entry: &ModelEntryConfig) -> Self {
         ModelInfo {
+            provider: Default::default(),
             user_selectable: true,
             id: entry.id.clone(),
             model: entry.model.clone(),
-            model_family: entry.model_family.clone(),
+            model_family: entry.model_family,
             multi_agent_v2: entry.multi_agent_v2.clone(),
             strict_responses_input: entry.strict_responses_input,
             supports_search_tool: entry.supports_search_tool,
             tool_search: entry.tool_search,
             tool_search_variants: entry.tool_search_variants.clone(),
             deferred_tools: Vec::new(),
-            use_responses_lite: entry.use_responses_lite,
+            wire_capabilities: entry.wire_capabilities.clone(),
             base_url: entry.base_url.clone(),
             name: entry.name.clone(),
             description: entry.description.clone(),
@@ -6510,6 +6627,7 @@ impl<'de> Deserialize<'de> for FeatureEntries {
 }
 /// Resolved credentials for a model session.
 pub(crate) struct ResolvedCredentials {
+    pub route: Option<Arc<ModelBinding>>,
     pub api_backend: ApiBackend,
     pub api_key: Option<String>,
     pub base_url: String,
@@ -6527,26 +6645,111 @@ pub(crate) fn first_own_credential(
         .map(str::to_owned)
         .or_else(|| env_key.and_then(EnvKeys::resolve_value))
 }
+impl ModelInfo {
+    pub(crate) fn bind(&self, url: &str, method: ProviderAuth) -> Arc<ModelBinding> {
+        let provider = ProviderConfig::resolve(
+            &self.provider,
+            url,
+            self.model_family,
+            method,
+            self.auth_scheme,
+        );
+        let mut wire = self.wire_capabilities.clone().unwrap_or_default();
+        // No deployment currently admits the internal Lite envelope.
+        wire.responses_framing = xai_grok_sampling_types::ResponsesFraming::Standard;
+        wire.context_window = Some(self.context_window);
+        wire.max_request_bytes = Some(
+            self.max_request_bytes
+                .unwrap_or_else(|| self.api_backend.default_max_request_bytes()),
+        );
+        let feed_cap = self
+            .feed_max_output_tokens
+            .and_then(|v| u32::try_from(v).ok())
+            .and_then(std::num::NonZeroU32::new);
+        wire.max_output_tokens = [wire.max_output_tokens, feed_cap]
+            .into_iter()
+            .flatten()
+            .min();
+        wire.tool_search = self.tool_search;
+        wire.hosted_tools.backend_search = self.supports_backend_search
+            && self
+                .wire_capabilities
+                .as_ref()
+                .is_none_or(|w| w.hosted_tools.backend_search);
+        wire.multi_agent.supports_subagent_headers &= provider.quirks.sends_x_grok_headers;
+        if self.api_backend != ApiBackend::Messages {
+            wire.anthropic_betas.clear();
+            wire.context_management = Default::default();
+        }
+        Arc::new(ModelBinding {
+            provider,
+            helper_scope: None,
+            wire_capabilities: wire,
+            model_family: self.model_family,
+            compression: self.provider.compression,
+            strict_responses_input: self.strict_responses_input,
+            normalize_content_types: self.normalize_content_types,
+        })
+    }
+}
+
+/// Older restored sessions have no transient policy. Resolve it once from
+/// the current row and the actual captured destination.
+pub(crate) fn captured_route(
+    credentials: &xai_chat_state::Credentials,
+    cfg: &xai_grok_sampling_types::SamplingConfig,
+    models: &IndexMap<String, ModelEntry>,
+) -> Arc<ModelBinding> {
+    if let Some(route) = &credentials.route {
+        return route.clone();
+    }
+    let method =
+        if credentials.api_key.is_none() && !crate::util::is_xai_api_bearer_url(&cfg.base_url) {
+            ProviderAuth::Anonymous
+        } else if credentials.auth_type == xai_chat_state::AuthType::SessionToken {
+            ProviderAuth::SessionToken
+        } else {
+            ProviderAuth::ApiKey
+        };
+    if let Some(entry) = find_model_by_id(models, &cfg.model) {
+        return entry.info.bind(&cfg.base_url, method);
+    }
+    let mut info = ModelInfo::fallback(&cfg.model);
+    info.api_backend = cfg.api_backend.clone();
+    info.context_window = cfg.context_window;
+    info.max_request_bytes = cfg.max_request_bytes;
+    info.bind(&cfg.base_url, method)
+}
+
 /// Priority: model api_key/env_key > cached auth-provider token > session token > XAI_API_KEY.
 pub(crate) fn resolve_credentials(
     model: &ModelEntry,
     session_key: Option<&str>,
 ) -> ResolvedCredentials {
     let info = model.info();
-    let (api_key, base_url, auth_type) = if let Some(key) = model.own_credential() {
+    let own = model.own_credential();
+    let helper = model
+        .auth_provider
+        .as_ref()
+        .filter(|provider| own.is_none() && provider.permits(&info.model, &info.base_url));
+    let (api_key, base_url, auth_type) = if let Some(key) = own {
         (
             Some(key),
             info.base_url.clone(),
             xai_chat_state::AuthType::ApiKey,
         )
-    } else if let Some(provider) = model.auth_provider.as_ref() {
-        debug_assert!(model.effective_auth_provider().is_some());
+    } else if model.auth_provider.is_some() {
         (
-            provider.cached_token(),
+            helper.and_then(|provider| provider.cached_token()),
             info.base_url.clone(),
             xai_chat_state::AuthType::ApiKey,
         )
     } else if let Some(key) = session_key
+        && model.env_key.as_ref().is_none_or(EnvKeys::is_empty)
+        && info
+            .bind(&info.base_url, ProviderAuth::SessionToken)
+            .provider
+            .allows_session(&info.base_url)
         && xai_grok_login::backend::AuthBackend::may_receive_session(
             &xai_grok_login::backend::ActiveAuthBackend::default(),
             &info.base_url,
@@ -6557,7 +6760,16 @@ pub(crate) fn resolve_credentials(
             info.base_url.clone(),
             xai_chat_state::AuthType::SessionToken,
         )
-    } else if let Ok(key) = crate::agent::auth_method::read_xai_api_key_env() {
+    } else if model.env_key.as_ref().is_none_or(EnvKeys::is_empty)
+        && info
+            .bind(
+                model.api_base_url.as_deref().unwrap_or(&info.base_url),
+                ProviderAuth::ApiKey,
+            )
+            .provider
+            .session_token_allowed
+        && let Ok(key) = crate::agent::auth_method::read_xai_api_key_env()
+    {
         let url = model
             .api_base_url
             .clone()
@@ -6586,7 +6798,21 @@ pub(crate) fn resolve_credentials(
         auth_type = ?auth_type,
         "resolved credentials"
     );
+    let method = if auth_type == xai_chat_state::AuthType::SessionToken {
+        ProviderAuth::SessionToken
+    } else if helper.is_some() {
+        ProviderAuth::ExecCommand
+    } else if api_key.is_some() {
+        ProviderAuth::ApiKey
+    } else {
+        ProviderAuth::Anonymous
+    };
+    let mut route = info.bind(&base_url, method);
+    if let Some(provider) = helper {
+        Arc::make_mut(&mut route).helper_scope = provider.scope();
+    }
     ResolvedCredentials {
+        route: Some(route),
         api_backend: info.api_backend.clone(),
         api_key,
         base_url,
@@ -6600,14 +6826,26 @@ pub(crate) fn resolve_credentials(
 /// naming the model and both fixes. First-party xAI routes keep the ambient
 /// `XAI_API_KEY` last resort (stock behavior), never custom-endpoint models.
 pub(crate) fn custom_endpoint_credential_error(model: &ModelEntry) -> Option<String> {
-    if model.has_own_credentials() {
+    if model.own_credential().is_some()
+        || model
+            .auth_provider
+            .as_ref()
+            .is_some_and(|helper| helper.permits(&model.info.model, &model.info.base_url))
+    {
         return None;
     }
     let key_url = model
         .api_base_url
         .clone()
         .unwrap_or_else(|| model.info().base_url.clone());
-    if crate::util::is_xai_api_url(&key_url) {
+    if model.auth_provider.is_none()
+        && model.env_key.as_ref().is_none_or(EnvKeys::is_empty)
+        && model
+            .info
+            .bind(&key_url, ProviderAuth::ApiKey)
+            .provider
+            .session_token_allowed
+    {
         return None;
     }
     let slug = model.info().model.clone();
@@ -6634,12 +6872,34 @@ pub(crate) fn enforce_disable_api_key_auth(
         && crate::util::is_xai_api_url(&creds.base_url)
     {
         creds.auth_type = xai_chat_state::AuthType::SessionToken;
-        creds.api_key = session_key.map(str::to_owned);
+        let allowed = creds.auth_scheme == AuthScheme::Bearer
+            && crate::util::is_xai_api_bearer_url(&creds.base_url)
+            && creds.route.as_ref().is_none_or(|r| {
+                r.provider.session_token_allowed
+                    && r.provider.matches_endpoint(&creds.base_url)
+                    && !matches!(
+                        r.provider.auth_method,
+                        ProviderAuth::ExecCommand | ProviderAuth::Anonymous
+                    )
+            });
+        creds.api_key = session_key.filter(|_| allowed).map(str::to_owned);
+        if let Some(route) = creds.route.as_mut() {
+            let binding = Arc::make_mut(route);
+            binding.helper_scope = None;
+            let provider = &mut binding.provider;
+            provider.auth_method = if allowed {
+                ProviderAuth::SessionToken
+            } else {
+                ProviderAuth::Anonymous
+            };
+            provider.quirks.sends_proxy_auth_headers = allowed
+                && provider.deployment == xai_grok_shell_base::provider::Deployment::ManagedProxy;
+        }
         xai_grok_telemetry::unified_log::debug(
             "auth: kill switch blocked a first-party API key at the credential seam",
             None,
             Some(serde_json::json!({
-                "replaced_with_session": session_key.is_some(),
+                "replaced_with_session": creds.api_key.is_some(),
                 "base_url": creds.base_url,
             })),
         );
@@ -6664,24 +6924,28 @@ pub(crate) fn try_resolve_model_credentials(
     model_id: &str,
     session_key: Option<&str>,
 ) -> Option<ResolvedCredentials> {
-    resolve_routed_model_credentials(model_id, session_key)
+    resolve_routed_model(model_id, session_key, None)
         .ok()
         .flatten()
+        .map(|(_, credentials)| credentials)
 }
 
 /// Distinguish an absent route from an unreadable or invalid effective config.
-pub(crate) fn resolve_routed_model_credentials(
+pub(crate) fn resolve_routed_model(
     model_id: &str,
     session_key: Option<&str>,
-) -> Result<Option<ResolvedCredentials>, ()> {
-    let raw = crate::config::load_effective_config().map_err(|e| {
+    live: Option<&IndexMap<String, ModelEntry>>,
+) -> Result<Option<(ModelEntry, ResolvedCredentials)>, ()> {
+    let raw = xai_grok_config::LoadedConfig::load().map_err(|e| {
         tracing::warn!(error = %e, "config load failed for credential resolution");
     })?;
-    let cfg = Config::new_from_toml_cfg(&raw).map_err(|e| {
+    let cfg = Config::from_loaded_config(&raw).map_err(|e| {
         tracing::warn!(error = %e, "config parse failed for credential resolution");
     })?;
     let models = resolve_model_list(&cfg, None);
-    let Some(entry) = find_model_by_id(&models, model_id) else {
+    let Some(entry) = find_model_by_id(&models, model_id)
+        .or_else(|| live.and_then(|rows| find_model_by_id(rows, model_id)))
+    else {
         return Ok(None);
     };
     let mut credentials = resolve_credentials(entry, session_key);
@@ -6690,7 +6954,7 @@ pub(crate) fn resolve_routed_model_credentials(
         cfg.grok_com_config.api_key_auth_disabled(),
         session_key,
     );
-    Ok(Some(credentials))
+    Ok(Some((entry.clone(), credentials)))
 }
 /// Per-model auth facts (BYOK status and auth scheme) from one effective-config load, memoized by the session actor.
 #[derive(Clone, Copy)]
@@ -6755,13 +7019,13 @@ enum ModelLookup<'a> {
 /// plus whether the config routes through a custom (non-first-party) endpoint.
 /// Keeps "config unavailable" distinct from "model absent" so callers can stay conservative on a transient config failure.
 fn with_resolved_model<T>(model_id: &str, f: impl FnOnce(ModelLookup, bool) -> T) -> T {
-    let Some(raw) = crate::config::load_effective_config()
+    let Some(raw) = xai_grok_config::LoadedConfig::load()
         .map_err(|e| tracing::warn!(error = %e, "config load failed for model auth lookup"))
         .ok()
     else {
         return f(ModelLookup::ConfigUnavailable, false);
     };
-    let Some(cfg) = Config::new_from_toml_cfg(&raw)
+    let Some(cfg) = Config::from_loaded_config(&raw)
         .map_err(|e| tracing::warn!(error = %e, "config parse failed for model auth lookup"))
         .ok()
     else {
@@ -6807,6 +7071,9 @@ pub(crate) fn resolve_aux_model_sampling_config(
             return None;
         }
     }
+    if !crate::util::is_xai_api_bearer_url(&endpoints.resolve_inference_base_url()) {
+        return None;
+    }
     let xai_bearer = session_key
         .map(|s| s.to_owned())
         .or_else(|| crate::agent::auth_method::read_xai_api_key_env().ok())
@@ -6814,6 +7081,7 @@ pub(crate) fn resolve_aux_model_sampling_config(
     if let Some(bearer) = xai_bearer {
         let entry = ModelEntry {
             info: ModelInfo {
+                provider: Default::default(),
                 user_selectable: false,
                 id: None,
                 model_family: None,
@@ -6823,7 +7091,7 @@ pub(crate) fn resolve_aux_model_sampling_config(
                 tool_search: ToolSearchMode::Off,
                 tool_search_variants: None,
                 deferred_tools: Vec::new(),
-                use_responses_lite: false,
+                wire_capabilities: None,
                 model: catalog_entry
                     .map(|e| e.info.model)
                     .unwrap_or_else(|| model_id.to_owned()),
@@ -6880,7 +7148,7 @@ pub(crate) fn resolve_aux_model_sampling_config(
                 mcp_toolset_server: None,
             },
             mtls_cert_dir: None,
-            api_key: Some(bearer),
+            api_key: session_key.is_none().then_some(bearer),
             env_key: None,
             auth_provider: None,
             api_base_url: None,
@@ -6914,9 +7182,19 @@ pub(crate) fn stamp_session_local_sampler_fields(
     cfg.client_identifier = client_identifier;
     cfg.conversation_group_id = active_session_config.conversation_group_id.clone();
     cfg.attribution_callback = active_session_config.attribution_callback.clone();
-    if crate::util::is_xai_api_bearer_url(&cfg.base_url) {
-        cfg.bearer_resolver = active_session_config.bearer_resolver.clone();
-    }
+    cfg.bearer_resolver = match (&cfg.route, &active_session_config.route) {
+        (Some(aux), Some(active))
+            if aux.provider == active.provider
+                && aux.helper_scope == active.helper_scope
+                && aux.provider.allows_session(&cfg.base_url)
+                && active
+                    .provider
+                    .allows_session(&active_session_config.base_url) =>
+        {
+            active_session_config.bearer_resolver.clone()
+        }
+        _ => None,
+    };
     cfg.max_retries = max_retries;
 }
 /// Finalize the image-describe model and sampler config for user attachments. Shared so the aux resolve happy path and the `None` fallback cannot diverge between those entry points.
@@ -6960,13 +7238,16 @@ pub(crate) fn resolve_chat_state_auth_type(
 /// Third-party Responses providers reject `no_inline_citations`.
 /// So it must stay on a trusted first-party route and apply only to models with backend search.
 pub(crate) fn response_include_extensions(
-    supports_backend_search: bool,
+    route: &ModelBinding,
     api_backend: &ApiBackend,
     base_url: &str,
 ) -> Vec<String> {
-    let is_trusted_route = crate::util::is_trusted_cli_chat_proxy_url(base_url)
-        || crate::util::is_trusted_xai_https_url(base_url);
-    if supports_backend_search && api_backend == &ApiBackend::Responses && is_trusted_route {
+    if route.wire_capabilities.hosted_tools.backend_search
+        && route.provider.quirks.supports_no_inline_citations
+        && route.provider.matches_endpoint(base_url)
+        && api_backend == &ApiBackend::Responses
+        && crate::util::is_trusted_xai_https_url(base_url)
+    {
         vec![NO_INLINE_CITATIONS_RESPONSE_INCLUDE.to_owned()]
     } else {
         Vec::new()
@@ -7115,7 +7396,9 @@ fn validate_tool_search_variants_row(
     let baked = crate::models::default_model_rows()
         .iter()
         .find(|row| row.id.as_deref().unwrap_or(row.model.as_str()) == model_id);
-    let baked_backend = baked.and_then(|row| row.api_backend.clone()).unwrap_or_default();
+    let baked_backend = baked
+        .and_then(|row| row.api_backend.clone())
+        .unwrap_or_default();
     let backend = model.api_backend.clone().unwrap_or(baked_backend.clone());
     let baked_mode = baked
         .map(|row| row.resolved_tool_search())
@@ -7228,11 +7511,21 @@ pub(crate) fn sampling_config_for_model(
     {
         extra_headers.shift_remove(xai_grok_sampling_types::ENC_AFFINITY_PIN_HEADER);
     }
-    inject_url_derived_headers(
-        &mut extra_headers,
-        alpha_test_key.as_deref(),
-        &credentials.base_url,
-    );
+    let _ = alpha_test_key;
+    let route = if credentials.auth_type == xai_chat_state::AuthType::SessionToken
+        && credentials
+            .route
+            .as_ref()
+            .is_none_or(|r| r.provider.auth_method == ProviderAuth::Anonymous)
+        && model.env_key.as_ref().is_none_or(EnvKeys::is_empty)
+    {
+        info.bind(&credentials.base_url, ProviderAuth::SessionToken)
+    } else {
+        credentials
+            .route
+            .unwrap_or_else(|| info.bind(&credentials.base_url, ProviderAuth::ApiKey))
+    };
+    inject_route_headers(&mut extra_headers, &route.provider, &credentials.base_url);
     let api_backend = info.api_backend.clone();
     // ANTHROPIC-WIRE-1 (cut 3): only "5m"/"1h" are wire tiers; any other
     // value is a config typo — refuse it (warn) and fall back to the 5m
@@ -7299,11 +7592,8 @@ pub(crate) fn sampling_config_for_model(
         },
         None => None,
     };
-    let extra_response_includes = response_include_extensions(
-        info.supports_backend_search,
-        &api_backend,
-        &credentials.base_url,
-    );
+    let extra_response_includes =
+        response_include_extensions(&route, &api_backend, &credentials.base_url);
     // The scalar row key resolves to backend-specific members.
     // An empty or unsupported-only selection stays absent on the wire.
     let server_tools = match info.server_tools.as_deref() {
@@ -7321,9 +7611,12 @@ pub(crate) fn sampling_config_for_model(
         .filter(|name| !name.is_empty())
         .map(str::to_owned);
     let request_compression =
-        crate::util::config::request_compression_for_url(&credentials.base_url);
+        crate::util::config::resolve_compression(&route, &credentials.base_url);
+    let session = credentials.auth_type == xai_chat_state::AuthType::SessionToken;
+    let allowed = route.provider.allows_session(&credentials.base_url);
     SamplerConfig {
-        api_key: credentials.api_key,
+        route: Some(route),
+        api_key: credentials.api_key.filter(|_| !session || allowed),
         model: model_name,
         base_url: credentials.base_url,
         mtls_cert_dir: model.mtls_cert_dir.clone(),
@@ -7342,7 +7635,7 @@ pub(crate) fn sampling_config_for_model(
         mcp_servers: info.mcp_servers.clone(),
         mcp_toolset_server,
         auth_scheme: credentials.auth_scheme,
-        uses_session_token: credentials.auth_type == xai_chat_state::AuthType::SessionToken,
+        uses_session_token: session && allowed,
         request_compression,
         extra_headers,
         extra_response_includes,
@@ -7360,7 +7653,7 @@ pub(crate) fn sampling_config_for_model(
         max_retries: info.max_retries,
         rate_limit_retry_threshold: info.rate_limit_retry_threshold,
         stream_tool_calls: info.stream_tool_calls.unwrap_or(false),
-        idle_timeout_secs: None,
+        idle_timeout_secs: info.inference_idle_timeout_secs,
         client_identifier: None,
         deployment_id,
         user_id,
@@ -7375,30 +7668,31 @@ pub(crate) fn sampling_config_for_model(
         compaction_at_tokens: info.compaction_at_tokens,
         doom_loop_recovery: None,
         header_injector: None,
-        model_family: info.model_family.clone(),
+        model_family: info.model_family,
         strict_responses_input: info.strict_responses_input,
     }
 }
-/// Fold URL-derived headers into `extra_headers`. The sampler crate is intentionally URL-agnostic: it does not inspect `base_url` to decide which auth or staging headers to add.
-/// Replicate the URL-derived header logic at the shell boundary so callers downstream see a single homogenous header bag. cli-chat-proxy bases get `X-XAI-Token-Auth` and `x-authenticateresponse` headers.
-/// This mirrors the inline match in the legacy `sampling::Client::new` on `is_cli_chat_proxy_url`. Existing entries are never overwritten so callers can pre-set a value.
-pub(crate) fn inject_url_derived_headers(
+pub(crate) fn inject_route_headers(
     headers: &mut IndexMap<String, String>,
-    alpha_test_key: Option<&str>,
+    provider: &ProviderConfig,
     base_url: &str,
 ) {
-    if crate::util::is_cli_chat_proxy_url(base_url) {
-        headers
-            .entry("X-XAI-Token-Auth".to_string())
-            .or_insert_with(|| "xai-grok-cli".to_string());
-        headers
-            .entry("x-authenticateresponse".to_string())
-            .or_insert_with(|| "authenticate-response".to_string());
+    headers.retain(|name, _| provider.permits_header(name, base_url));
+    let mut insert = |name: &str, value: &str| {
+        if !headers.keys().any(|key| key.eq_ignore_ascii_case(name)) {
+            headers.insert(name.to_owned(), value.to_owned());
+        }
+    };
+    if provider.permits_header("x-xai-token-auth", base_url) {
+        insert("X-XAI-Token-Auth", "xai-grok-cli");
+        insert("x-authenticateresponse", "authenticate-response");
     }
-    headers
-        .entry(crate::http::CLIENT_MODE_HEADER.to_string())
-        .or_insert_with(|| crate::http::process_client_mode().to_string());
-    let _ = (alpha_test_key, base_url);
+    if provider.permits_header(crate::http::CLIENT_MODE_HEADER, base_url) {
+        insert(
+            crate::http::CLIENT_MODE_HEADER,
+            crate::http::process_client_mode(),
+        );
+    }
 }
 fn resolve_hidden_default_web_search_sampling_config(
     model_id: &str,
@@ -7410,6 +7704,7 @@ fn resolve_hidden_default_web_search_sampling_config(
 ) -> SamplerConfig {
     let entry = ModelEntry {
         info: ModelInfo {
+            provider: Default::default(),
             id: None,
             model_family: None,
             multi_agent_v2: None,
@@ -7418,7 +7713,7 @@ fn resolve_hidden_default_web_search_sampling_config(
             tool_search: ToolSearchMode::Off,
             tool_search_variants: None,
             deferred_tools: Vec::new(),
-            use_responses_lite: false,
+            wire_capabilities: None,
             model: model_id.to_owned(),
             base_url: endpoints.resolve_inference_base_url(),
             name: None,

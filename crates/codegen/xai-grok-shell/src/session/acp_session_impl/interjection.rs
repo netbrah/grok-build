@@ -696,7 +696,7 @@ impl HeldInputLedger {
             HeldBand {
                 held: self.entries.iter().filter(|entry| entry.source == source).count(),
                 limit,
-                refused_total: reason.map_or(0, |reason| self.refused_totals[reason as usize]),
+                refused_total: reason.and_then(|reason| self.refused_totals.get(reason as usize)).copied().unwrap_or(0),
             }
         };
         let monitor_pins = match (self.pin_owner, self.pinned_in.as_ref()) {
@@ -778,7 +778,8 @@ impl HeldInputLedger {
         key: Occurrence,
         observed_len: usize,
     ) {
-        self.refused_totals[reason as usize] = self.refused_totals[reason as usize].saturating_add(1);
+        let total = self.refused_totals.get_mut(reason as usize).expect("one counter per refusal reason");
+        *total = total.saturating_add(1);
         self.refusal = Some(HoldRefusal {
             source,
             reason,
@@ -1250,7 +1251,9 @@ impl SessionActor {
                     bands: self.held_input_bands(&state),
                     held_human: Vec::new(),
                 }.record();
-                record["missing_parent_stamps"] = serde_json::json!(missing_parent_stamps);
+                record.as_object_mut().expect("held input record").insert(
+                    "missing_parent_stamps".into(), serde_json::json!(missing_parent_stamps),
+                );
                 missing_stamp_report = Some(record);
             }
             let parent_selection = if parents.iter().any(|parent| {
@@ -1334,13 +1337,13 @@ impl SessionActor {
                 items.sort_by_key(|item| item.key);
                 let mut batch = Vec::new();
                 let mut index = 0;
-                while index < items.len() {
-                    match &items[index].content {
-                        HeldReleaseContent::Item(item) => { batch.push(item.clone()); submitted.push(items[index].key); index += 1; }
+                while let Some(entry) = items.get(index) {
+                    match &entry.content {
+                        HeldReleaseContent::Item(item) => { batch.push(item.clone()); submitted.push(entry.key); index += 1; }
                         HeldReleaseContent::Monitor => {
                             let mut monitors = Vec::new();
-                            while index < items.len() && matches!(items[index].content, HeldReleaseContent::Monitor) {
-                                let key = items[index].key;
+                            while let Some(entry) = items.get(index).filter(|item| matches!(item.content, HeldReleaseContent::Monitor)) {
+                                let key = entry.key;
                                 if let Some(event) = view.as_ref().and_then(|view| view.iter().find_map(|(candidate, event)| (candidate == key).then_some(event))) {
                                     monitors.push(event.clone()); submitted.push(key);
                                 }
@@ -1502,7 +1505,8 @@ impl HeldInputHostRecord {
             },
         });
         if !self.held_human.is_empty() {
-            record["held_human"] = serde_json::json!(self.held_human);
+            record.as_object_mut().expect("held input record")
+                .insert("held_human".into(), serde_json::json!(self.held_human));
         }
         record
     }

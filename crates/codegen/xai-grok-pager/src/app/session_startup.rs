@@ -1135,7 +1135,7 @@ async fn restore_session_from_remote(
     cwd: &str,
     progress_on_stdout: bool,
 ) -> anyhow::Result<ResolvedExisting> {
-    let raw_config = xai_grok_shell::config::load_effective_config()
+    let raw_config = xai_grok_shell::config::LoadedConfig::load()
         .map_err(|e| anyhow::anyhow!("Failed to load config: {}", e))?;
     if let Some((false, source)) =
         xai_grok_shell::util::config::session_registry_local_override_sourced(Some(&raw_config))
@@ -1152,7 +1152,7 @@ async fn restore_session_from_remote(
             session_id
         ),
     );
-    let agent_config = xai_grok_shell::agent::config::Config::new_from_toml_cfg(&raw_config)
+    let agent_config = xai_grok_shell::agent::config::Config::from_loaded_config(&raw_config)
         .map_err(|e| anyhow::anyhow!("Failed to create agent config: {}", e))?;
     use xai_grok_login::{AuthManager, ensure_authenticated_or_noninteractive};
     use xai_grok_shell::agent::session_registry_client::SessionRegistryClient;

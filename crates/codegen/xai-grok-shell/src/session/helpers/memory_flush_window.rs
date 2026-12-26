@@ -31,7 +31,7 @@ pub fn select_flush_window(
     // pass strictly decreases `start` until the two agree (apex-waj.21 review F-4;
     // ruling apex-waj.18 A-26: a bare `tool_search_output` is the provider desync).
     loop {
-        while start > 0 && !matches!(messages[start], ConversationItem::User(_)) {
+        while start > 0 && !matches!(messages.get(start), Some(ConversationItem::User(_))) {
             start -= 1;
         }
         let snapped = xai_grok_sampling_types::conversation::tool_search::snap_index_over_discovery_pairs(

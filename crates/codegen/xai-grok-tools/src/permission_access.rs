@@ -20,18 +20,18 @@ impl From<&crate::types::ToolInput> for AccessKind {
                 path: g.path.clone(),
                 glob: g.include.clone(),
             },
-            ToolInput::TodoWrite(_)
-            | ToolInput::TaskOutput(_)
+            ToolInput::TodoWrite(_) => AccessKind::Tool("todo_write".to_owned()),
+            ToolInput::KillTask(_) => AccessKind::Tool("kill_task".to_owned()),
+            ToolInput::EnterPlanMode(_) => AccessKind::Tool("enter_plan_mode".to_owned()),
+            ToolInput::ExitPlanMode(_) => AccessKind::Tool("exit_plan_mode".to_owned()),
+            ToolInput::UpdateGoal(_) => AccessKind::Tool("update_goal".to_owned()),
+            ToolInput::TaskOutput(_)
             | ToolInput::WaitTasks(_)
-            | ToolInput::KillTask(_)
             | ToolInput::Skill(_)
             | ToolInput::MemorySearch(_)
             | ToolInput::SearchTool(_)
             | ToolInput::SchedulerList(_)
-            | ToolInput::EnterPlanMode(_)
-            | ToolInput::ExitPlanMode(_)
-            | ToolInput::AskUserQuestion(_)
-            | ToolInput::UpdateGoal(_) => AccessKind::Read(None),
+            | ToolInput::AskUserQuestion(_) => AccessKind::Read(None),
             ToolInput::Task(_) => AccessKind::Tool("task".to_owned()),
             ToolInput::SchedulerCreate(_) => AccessKind::Tool("scheduler_create".to_owned()),
             ToolInput::SchedulerDelete(_) => AccessKind::Tool("scheduler_delete".to_owned()),
@@ -97,6 +97,32 @@ impl From<&crate::types::ToolInput> for AccessKind {
         }
     }
 }
+/// Some configured tools erase their typed arguments into JSON. Only their registered
+/// read contract can grant read access. The arguments supply the resource for deny rules.
+pub(crate) fn declared_dynamic_access(
+    contract: &crate::contract::ToolContract,
+    kind: crate::types::tool::ToolKind,
+    input: &crate::types::ToolInput,
+) -> Option<AccessKind> {
+    use crate::types::tool::ToolKind;
+    let crate::types::ToolInput::Dynamic(value) = input else {
+        return None;
+    };
+    if contract.side_effects() != crate::contract::SideEffects::Read {
+        return None;
+    }
+    match kind {
+        ToolKind::Read => dynamic_string_field(value, &["filePath", "file_path", "path"])
+            .map(|path| AccessKind::Read(Some(path))),
+        ToolKind::Search | ToolKind::List => Some(AccessKind::Grep {
+            path: dynamic_string_field(value, &["path"]),
+            glob: dynamic_string_field(value, &["include", "pattern"]),
+        }),
+        ToolKind::Skill => Some(AccessKind::Read(None)),
+        _ => None,
+    }
+}
+
 fn dynamic_string_field(value: &serde_json::Value, keys: &[&str]) -> Option<String> {
     let object = value.as_object()?;
     keys.iter()
@@ -150,16 +176,14 @@ fn access_kind_from_dynamic(value: &serde_json::Value) -> AccessKind {
                 "replace_all",
             ],
         );
-        return if is_mutation {
-            AccessKind::Edit(path)
-        } else {
-            AccessKind::Read(Some(path))
-        };
+        if is_mutation {
+            return AccessKind::Edit(path);
+        }
     }
     if let Some(command) = dynamic_string_field(value, &["command"]) {
         return AccessKind::Bash(command);
     }
-    AccessKind::Read(None)
+    AccessKind::Tool("unclassified_tool".to_owned())
 }
 #[cfg(test)]
 mod tests {
@@ -392,7 +416,7 @@ mod tests {
             AccessKind::from(&ToolInput::Dynamic(serde_json::json!({
                 "filePath": "src/main.rs"
             }))),
-            AccessKind::Read(Some(p)) if p == "src/main.rs"
+            AccessKind::Tool(name) if name == "unclassified_tool"
         ));
         assert!(matches!(
             AccessKind::from(&ToolInput::Dynamic(serde_json::json!({

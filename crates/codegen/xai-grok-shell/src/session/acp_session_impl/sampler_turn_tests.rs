@@ -858,6 +858,7 @@ fn other_binding(
     b.config.query_params.clear();
     b.config.env_http_headers.clear();
     b.credentials = xai_chat_state::Credentials {
+        route: None,
         api_key: Some("binding-row-b-key".into()),
         auth_type: xai_chat_state::AuthType::ApiKey,
         alpha_test_key: Some("binding-row-b-alpha".into()),
@@ -1003,7 +1004,11 @@ async fn legacy_reconstruction_uses_one_atomic_pair() {
                 ),
                 ..Default::default()
             };
-            crate::agent::config::inject_url_derived_headers(&mut expected.extra_headers, None, "");
+            crate::agent::config::inject_route_headers(
+                &mut expected.extra_headers,
+                &xai_grok_shell_base::provider::ProviderConfig::utility("", true),
+                "",
+            );
             assert_config_eq(
                 &fallback,
                 &expected,
@@ -1758,6 +1763,7 @@ async fn provider_recovery_updates_failed_binding_not_new_actor() {
                 .extra_headers
                 .insert("x-u5-source".into(), "failed-a".into());
             a.credentials.api_key = Some(first);
+            a.credentials.auth_type = xai_chat_state::AuthType::ApiKey;
             a.credentials.alpha_test_key = Some("u5-a-alpha".into());
             a.credentials.client_version = Some("u5-a-version".into());
             actor
@@ -1984,6 +1990,16 @@ struct NativeRegisteredTool {
 }
 
 impl xai_grok_tools::types::tool_metadata::ToolMetadata for NativeRegisteredTool {
+    xai_grok_tools::tool_contract! {
+        input_schema: Self,
+        llm_input_schema: Remote,
+        side_effects: Unknown,
+        replay_policy: Never,
+        turn_scope: Owned,
+        concurrency: WriteExclusive,
+        surface_policy: Dynamic,
+    }
+
     fn kind(&self) -> xai_grok_tools::types::tool::ToolKind {
         xai_grok_tools::types::tool::ToolKind::Other
     }
@@ -2831,6 +2847,16 @@ async fn normal_turn_reprepares_non_mcp_tools_after_model_switch() {
 struct ChildRootMessageTool;
 
 impl xai_grok_tools::types::tool_metadata::ToolMetadata for ChildRootMessageTool {
+    xai_grok_tools::tool_contract! {
+        input_schema: Self,
+        llm_input_schema: Remote,
+        side_effects: Unknown,
+        replay_policy: Never,
+        turn_scope: Owned,
+        concurrency: WriteExclusive,
+        surface_policy: Dynamic,
+    }
+
     fn kind(&self) -> xai_grok_tools::types::tool::ToolKind {
         xai_grok_tools::types::tool::ToolKind::ActiveAgentMessage
     }
@@ -3638,6 +3664,16 @@ struct ParentGoldenTool {
 }
 
 impl xai_grok_tools::types::tool_metadata::ToolMetadata for ParentGoldenTool {
+    xai_grok_tools::tool_contract! {
+        input_schema: Self,
+        llm_input_schema: Remote,
+        side_effects: Unknown,
+        replay_policy: Never,
+        turn_scope: Owned,
+        concurrency: WriteExclusive,
+        surface_policy: Dynamic,
+    }
+
     fn kind(&self) -> xai_grok_tools::types::tool::ToolKind {
         self.kind
     }
@@ -3801,6 +3837,7 @@ async fn parent_golden_fixture(
     binding.config.max_completion_tokens = Some(512);
     binding.config.extra_headers.clear();
     binding.credentials = xai_chat_state::Credentials {
+        route: None,
         api_key: Some("parent-capture-fixture".into()),
         auth_type: xai_chat_state::AuthType::ApiKey,
         alpha_test_key: None,
@@ -4889,7 +4926,9 @@ fn parent_bridge_companion_preserves_filtered_coordinates() {
     let (commands, command_rx) = tokio::sync::mpsc::unbounded_channel();
     let (_chat, chat_rx) = tokio::sync::mpsc::unbounded_channel();
     let handle = identity_snapshot_handle(&actor, commands);
-    let task = local.block_on(&runtime, async {
+    let task = {
+        let _runtime = runtime.enter();
+        let _local = local.enter();
         tokio_util::task::AbortOnDropHandle::new(tokio::task::spawn_local(
             super::super::run_session(
                 actor.clone(),
@@ -4904,7 +4943,7 @@ fn parent_bridge_companion_preserves_filtered_coordinates() {
                 crate::session::fs_watch::FsWatchCapabilities::none(),
             ),
         ))
-    });
+    };
     let legacy = local
         .block_on(
             &runtime,
@@ -5231,7 +5270,9 @@ async fn a2_received_body(
 ) -> ParentGoldenExchange {
     let config = actor.turn_sampler_config_from_binding(binding).await;
     assert_eq!(
-        config.model_family.as_deref(),
+        config
+            .model_family
+            .map(xai_grok_sampling_types::ModelFamily::as_str),
         Some(family),
         "A2 lowering uses the captured model family"
     );
@@ -8056,6 +8097,16 @@ async fn context_distinguishes_prepared_inventory_from_last_bound_declarations()
 struct A6DispatchTool(std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>);
 
 impl xai_grok_tools::types::tool_metadata::ToolMetadata for A6DispatchTool {
+    xai_grok_tools::tool_contract! {
+        input_schema: Self,
+        llm_input_schema: Remote,
+        side_effects: Unknown,
+        replay_policy: Never,
+        turn_scope: Owned,
+        concurrency: WriteExclusive,
+        surface_policy: Dynamic,
+    }
+
     fn kind(&self) -> xai_grok_tools::types::tool::ToolKind {
         xai_grok_tools::types::tool::ToolKind::Other
     }
@@ -11572,7 +11623,7 @@ async fn construction_sites_carry_the_row_dialect() {
             let (mut manager, _tmp) = super::super::support::manager_with_entries();
             for (id, family) in [("f2-codex", "codex"), ("f2-xai", "xai"), ("f2-strict", "strict")] {
                 let mut entry = super::super::support::entry_with_search_flag(id, false);
-                entry.info.model_family = Some(family.to_owned());
+                entry.info.model_family = Some(family.into());
                 entry.info.api_backend = ApiBackend::Responses;
                 entry.info.tool_search = ToolSearchMode::Server;
                 entry.info.base_url = "https://example.invalid/v1".into();

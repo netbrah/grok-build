@@ -30,8 +30,15 @@ urlencoding = { workspace = true }
 which = { workspace = true }
 xai-dirs = { workspace = true }
 xai-grok-env = { workspace = true }
+xai-grok-models = { workspace = true }
 xai-tty-utils = { workspace = true }
 xai-grok-version = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = ["Win32_Storage_FileSystem", "Win32_System_SystemServices"] }
 
 # core-foundation: read macOS MDM managed preferences (`ai.x.grok`) for the
 # admin-deployed requirements layer.
@@ -43,6 +50,7 @@ serial_test = { workspace = true }
 tempfile = { workspace = true }
 
 [features]
+apex-deploy = []
 default-bazel = []
 # TS bindings for the announcement types only; see xai-grok-announcements/generate.sh.
 ts = ["dep:ts-rs"]

@@ -35,7 +35,7 @@ inverted to SUBSET DRIFT by apex-ayl.128 — coordinator adjudication
         -> merge (overlay wins on collision) + validate against the
            apex-hw0 schema (config.schema.json#/definitions/
            ConfigModelOverride — the model-row definition)
-        -> default_models.json (upstream shape: the four role pins + a
+        -> default_models.json (upstream shape: the role pins + a
            `models` array sorted by id; include_str!-ed; ZERO network
            inside `cargo build` — the build is validate-only)
         -> catalog_drift_report.json (the drift classification + the
@@ -67,16 +67,11 @@ curated[]; off-proxy it is subsumed by removed_but_curated[]
 (F5/N-R2-3: the classification classes are disjoint; counts never
 double-count).
 
-STILL HARD FAIL (exit 2): the 15-key completeness of EVERY curated row
-(every overlay entry, baking or between-build) and of every bake-listed
-model (it must ride the merged catalog with a full row); the CLOSED
-OVERLAY KEY SET (F2/M3: every row key must be in (ConfigModelOverride
-schema properties − credential fields) ∪ {id, model, context_window,
-max_completion_tokens} — a renamed credential key such as
-env_key_typo fails the gate BEFORE the artifact is written);
-credential fields in the overlay (exit 3 — input bad shape); C-class
-caps on on-proxy curated rows; dangling role pins; the REQUIRED_FIELDS
-schema cross-check (below); schema + wire cross-checks.
+Every curated row must supply the 17 required fields and a complete
+wire_capabilities declaration. Unknown fields, forbidden cap overrides,
+dangling role pins and invalid wire combinations stop the bake with exit
+code 2. The gate rejects malformed input and credential fields with exit
+code 3.
 
 DERIVATION RULE (v4 adjudication, supersedes spec item 4): EFFORT_VALUES
 derives at run time from config.schema.json#/definitions/
@@ -134,7 +129,7 @@ U32_MAX = 2**32 - 1
 # D3 + CATALOG-REQUIRED-CURATION-1 (apex-kb6) + apex-ayl.128
 # adjudication: the FULL-ROW curation contract — every overlay entry
 # (baking or between-build) and every bake-listed model must carry ALL
-# of these (14 non-null keys + the null-allowed cache_ttl). This list is
+# of these (including wire_capabilities and supports_search_tool). This list is
 # the single documented copy of the curation contract (an APEX-overlay
 # concept — the runtime schema is deliberately all-optional); the gate
 # cross-checks it against ConfigModelOverride.properties at run start
@@ -153,6 +148,8 @@ REQUIRED_FIELDS = [
     "cache_ttl",
     "multi_agent_v2",
     "supports_backend_search",
+    "supports_search_tool",
+    "wire_capabilities",
     "strict_responses_input",
     "extra_headers",
     "auto_compact_threshold_percent",
@@ -160,6 +157,15 @@ REQUIRED_FIELDS = [
     "compactions_remaining",
     "system_prompt_label",
 ]
+OPTIONAL_CATALOG_FIELDS = {
+    "id", "model", "description", "context_window", "max_completion_tokens",
+    "auth_scheme", "tool_search", "context_windows", "base_url", "server_tools",
+    "tool_search_variants",
+}
+RESERVED_HEADERS = {
+    "anthropic-beta", "authorization", "proxy-authorization", "cookie",
+    "x-api-key", "x-goog-api-key", "api-key",
+}
 # NOTE (apex-ayl.128 adjudication): EFFORT_VALUES is NO LONGER a
 # hardcoded copy here — it derives at run time from
 # config.schema.json#/definitions/ReasoningEffort.enum via
@@ -253,10 +259,18 @@ def normalize_efforts(menu):
 
 
 def load_json(path, what):
+    def unique_keys(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError(f"duplicate key {key!r}")
+            result[key] = value
+        return result
+
     try:
         with open(path) as f:
-            return json.load(f)
-    except (OSError, json.JSONDecodeError) as e:
+            return json.load(f, object_pairs_hook=unique_keys)
+    except (OSError, ValueError) as e:
         print(f"3: cannot read {what} at {path}: {e!r}", file=sys.stderr)
         sys.exit(3)
 
@@ -347,24 +361,11 @@ def check_required_fields_against_schema(full_schema):
 
 
 def allowed_overlay_keys(full_schema):
-    """F2 (M3 closed key set, post dual review): the CLOSED set of legal
-    overlay row keys — (ConfigModelOverride schema properties −
-    CREDENTIAL_FIELDS) ∪ the generated C-class keys {id, model,
-    context_window, max_completion_tokens}. A key outside this set (e.g.
-    a RENAMED credential such as env_key_typo) is a hard fail (exit 2)
-    before the artifact is written: the apex-ayl.130 Rust gate would
-    reject it at build time; the bake layer closes the ride first. The
-    C-class union covers the keys the generated catalog owns (id/model
-    are authoritative in the merge; context_window /
-    max_completion_tokens ride on overlay-only models — their sole cap
-    source). None when the schema lacks the properties block (the
-    REQUIRED_FIELDS cross-check has already failed the gate by then)."""
-    cmo = ((full_schema.get("definitions") or {}).get("ConfigModelOverride") or {})
-    props = cmo.get("properties")
+    """Only modeled catalog keys may ride into the embedded fallback."""
+    props = full_schema.get("definitions", {}).get("ConfigModelOverride", {}).get("properties")
     if not isinstance(props, dict):
         return None
-    return ((set(props) - set(CREDENTIAL_FIELDS))
-            | {"id", "model", "context_window", "max_completion_tokens"})
+    return (set(props) | {"id"}) & (set(REQUIRED_FIELDS) | OPTIONAL_CATALOG_FIELDS)
 
 
 def parse_skip_entries(overlay):
@@ -490,6 +491,81 @@ def classify_drift(gen_models, ov_models, skip_entries, bake_list):
     return classification, warns
 
 
+def capability_validator(schema):
+    """Make the schema's optional config fields mandatory for curated rows."""
+    from jsonschema import Draft7Validator
+
+    definitions = dict(schema["definitions"])
+    for name in ("WireCapabilities", "ContextManagementCapabilities",
+                 "MultiAgentCapabilities", "HostedTools"):
+        shape = definitions[name]
+        definitions[name] = {**shape, "required": list(shape["properties"])}
+    return Draft7Validator({"definitions": definitions,
+                            "$ref": "#/definitions/WireCapabilities"})
+
+
+def capability_problems(entry):
+    """Check relationships which JSON schema cannot express across the row."""
+    caps = entry["wire_capabilities"]
+    if not isinstance(caps, dict):
+        return ["wire_capabilities must be an object"]
+    backend = entry.get("api_backend")
+    problems = []
+    if caps.get("responses_framing") != "standard":
+        problems.append("responses_framing must be standard on catalog routes")
+    modalities = caps.get("input_modalities")
+    if not isinstance(modalities, list) or "text" not in modalities:
+        problems.append("input_modalities must include text")
+    betas = caps.get("anthropic_betas")
+    if isinstance(betas, list) and all(isinstance(b, str) for b in betas):
+        if len(betas) != len(set(betas)):
+            problems.append("anthropic_betas must be unique")
+        if betas and backend != "messages":
+            problems.append("anthropic_betas requires messages")
+        context = caps.get("context_management")
+        if isinstance(context, dict):
+            if any(context.values()) and "context-management-2025-06-27" not in betas:
+                problems.append("context_management requires the context-management beta")
+            if context.get("clear_thinking_20251015") and not caps.get("thinking"):
+                problems.append("context_management.clear_thinking_20251015 requires thinking")
+    if backend != "responses":
+        for key in ("supports_phase", "supports_service_tier", "supports_verbosity",
+                    "supports_prompt_cache_options", "supports_remote_compaction"):
+            if caps.get(key):
+                problems.append(f"{key} requires responses")
+        if caps.get("custom_tools") != "none" or caps.get("prompt_profile") == "developer":
+            problems.append("custom_tools and developer prompt_profile require responses")
+    if (caps.get("structured_output") == "native_json_schema"
+            and backend not in ("responses", "chat_completions")):
+        problems.append("structured_output cannot use a native schema with tools")
+    legacy = "off"
+    if entry.get("supports_search_tool"):
+        if backend == "messages":
+            legacy = "server"
+        elif backend in ("responses", "interactions"):
+            legacy = "client"
+    mode = caps.get("tool_search")
+    if (mode != entry.get("tool_search", legacy)
+            or (mode == "client" and backend not in ("responses", "interactions"))
+            or (mode == "server" and backend not in ("responses", "messages"))):
+        problems.append("tool_search conflicts with the effective search mode or backend")
+    hosted = caps.get("hosted_tools")
+    if isinstance(hosted, dict):
+        if hosted.get("backend_search") != entry.get("supports_backend_search"):
+            problems.append("hosted_tools.backend_search disagrees with supports_backend_search")
+        if hosted.get("code_execution") != (entry.get("server_tools") == "code_execution"):
+            problems.append("hosted_tools.code_execution disagrees with server_tools")
+    if caps.get("thinking") != entry.get("supports_reasoning_effort"):
+        problems.append("thinking disagrees with supports_reasoning_effort")
+    multi = caps.get("multi_agent")
+    if (isinstance(multi, dict) and multi.get("mode") == "xai_model_hosted"
+            and entry.get("model_family") != "xai"):
+        problems.append("multi_agent.mode requires the xai family")
+    if (backend == "messages" or entry.get("model_family") == "anthropic") and entry.get("multi_agent_v2"):
+        problems.append("multi_agent_v2 is quarantined on Anthropic and Messages rows")
+    return [f"wire_capabilities.{problem}" for problem in problems]
+
+
 def validate_entry_fields(mid, entry, effort_values):
     """kb6 full-row contract for one overlay entry (dict). Returns problem
     strings (empty = valid). Absent keys are the caller's `missing`
@@ -503,7 +579,21 @@ def validate_entry_fields(mid, entry, effort_values):
         if key in entry and not (isinstance(entry[key], str) and entry[key]):
             problems.append(f"{key} must be a non-empty string (got {entry[key]!r})")
 
-    for key in ("supports_reasoning_effort", "multi_agent_v2",
+    if "wire_capabilities" in entry:
+        problems.extend(capability_problems(entry))
+    if "api_backend" in entry and entry["api_backend"] not in API_BACKENDS:
+        problems.append("api_backend is unknown")
+    if "model_family" in entry and entry["model_family"] not in (
+            "xai", "codex", "openai", "anthropic", "google", "other"):
+        problems.append("model_family is unknown")
+    for key, limit in (("context_window", 2**64 - 1), ("max_completion_tokens", U32_MAX)):
+        if key in entry and not _is_uint(entry[key], 1, limit):
+            problems.append(f"{key} requires a positive limit <= {limit}")
+    if not mid or entry.get("id", mid) != mid:
+        problems.append("id must match the overlay key")
+    if "model" in entry and not (isinstance(entry["model"], str) and entry["model"]):
+        problems.append("model must be a nonempty wire slug")
+    for key in ("supports_reasoning_effort", "multi_agent_v2", "supports_search_tool",
                 "supports_backend_search", "strict_responses_input"):
         if key in entry and not _is_bool(entry[key]):
             problems.append(f"{key} must be a bool (got {entry[key]!r})")
@@ -530,8 +620,11 @@ def validate_entry_fields(mid, entry, effort_values):
         h = entry["extra_headers"]
         if not isinstance(h, dict) or not all(
                 isinstance(k, str) and isinstance(v, str) for k, v in h.items()):
-            problems.append(
-                f"extra_headers must be an object of string -> string (got {h!r})")
+            problems.append("extra_headers must map strings to strings")
+        else:
+            for key in h:
+                if key.strip().lower() in RESERVED_HEADERS:
+                    problems.append(f"extra_headers.{key} is reserved")
 
     # cache_ttl: the one null-allowed key — null (no TTL override) or a
     # documented tier.
@@ -644,9 +737,9 @@ def find_wire_mismatches(ov_models):
     return mismatches
 
 
-def collect_missing(ov_models, bake_list, effort_values):
+def collect_missing(ov_models, bake_list, effort_values, validate_caps=None):
     """v4 subset contract (inverts the D3 full-coverage contract):
-    completeness (the 15-key contract + field validation + the wire
+    completeness (the 17-key contract + field validation + the wire
     cross-check) is enforced on EVERY overlay entry (baking or
     between-build) and on EVERY bake-listed model (it must ride the
     merged catalog with a full row). An on-proxy model WITHOUT an
@@ -661,6 +754,10 @@ def collect_missing(ov_models, bake_list, effort_values):
     def problems_for(mid, entry):
         problems = [f for f in REQUIRED_FIELDS if f not in entry]
         problems += validate_entry_fields(mid, entry, effort_values)
+        if validate_caps is not None and isinstance(entry.get("wire_capabilities"), dict):
+            for error in validate_caps.iter_errors(entry["wire_capabilities"]):
+                path = ".".join(["wire_capabilities", *map(str, error.path)])
+                problems.append(f"{path}: {error.message}")
         # apex-ayl.136: wire-check by the row's WIRE SLUG (a twin row
         # rides its base slug's wire).
         problems += _wire_problems(effective_model(ov_models, mid), entry)
@@ -736,11 +833,11 @@ def merge_rows(generated, overlay_models, bake_list=()):
         # Runtime mapping (ModelEntryConfig names; the crate parse struct
         # reads these).
         cw = src.get("max_input_tokens")
-        gen_has_cw = isinstance(cw, (int, float)) and cw > 0
+        gen_has_cw = _is_uint(cw, 1, 2**64 - 1)
         if gen_has_cw:
             fields["context_window"] = int(cw)
         mo = src.get("max_output_tokens")
-        gen_has_mct = isinstance(mo, (int, float)) and 0 < mo <= U32_MAX
+        gen_has_mct = _is_uint(mo, 1, U32_MAX)
         if gen_has_mct:
             fields["max_completion_tokens"] = int(mo)
         entry = overlay_models.get(mid) or {}
@@ -1010,7 +1107,7 @@ def build_scaffold(mid, gen_row, digest, effort_values):
     """v4 item 6 easy-add loop: a paste-ready overlay row for an
     unlisted on-proxy model — pre-filled from the generated C-class
     evidence (mode/costs/providers/caps) + the live hint menu, with the
-    ~5 TODO judgment fields NULLed for operator paste (the gate stays
+    TODO fields NULLed for operator paste (the gate stays
     fail-closed until the operator fills them). Nulled fields +
     'reasoning_efforts.default' are listed in todo_fields."""
     gen_row = gen_row or {}
@@ -1037,6 +1134,8 @@ def build_scaffold(mid, gen_row, digest, effort_values):
         "cache_ttl": None,
         "multi_agent_v2": None,
         "supports_backend_search": None,
+        "supports_search_tool": None,
+        "wire_capabilities": None,
         "strict_responses_input": None,
         "extra_headers": {},
         "auto_compact_threshold_percent": 80,
@@ -1057,6 +1156,8 @@ def build_scaffold(mid, gen_row, digest, effort_values):
         todo.append("reasoning_efforts.default")
     todo.append("multi_agent_v2")
     todo.append("supports_backend_search")
+    todo.append("supports_search_tool")
+    todo.append("wire_capabilities")
     todo.append("strict_responses_input")
     todo.append("system_prompt_label")
     evidence = {k: gen_row[k] for k in
@@ -1177,6 +1278,9 @@ def main():
     if not isinstance(bake_list, list) or not all(isinstance(b, str) for b in bake_list):
         print("3: catalog_overlay.json 'bake' must be a list of model ids", file=sys.stderr)
         sys.exit(3)
+    if len(bake_list) != len(set(bake_list)):
+        print("3: catalog_overlay.json bake contains duplicate model ids", file=sys.stderr)
+        sys.exit(3)
     skip_entries = parse_skip_entries(overlay)
 
     # v4 adjudication: the effort vocabulary DERIVES from the schema at
@@ -1210,13 +1314,7 @@ def main():
             )
             sys.exit(3)
 
-    # F2 (M3, post dual review): the CLOSED overlay key set — every row
-    # key must be a ConfigModelOverride schema property (minus the
-    # credential fields) or a generated C-class key. The name-based
-    # credential check above misses a RENAMED credential (env_key_typo
-    # & friends); the schema has no additionalProperties, so only this
-    # check closes the ride at the bake layer. Hard fail (exit 2),
-    # naming the key + the row; the artifact is NOT written.
+    # Config-only fields cannot be represented by DefaultModelEntry.
     allowed = allowed_overlay_keys(full_schema)
     if allowed is not None:
         disallowed = []
@@ -1230,9 +1328,7 @@ def main():
         if disallowed:
             print(
                 f"FAIL-CLOSED: {len(disallowed)} overlay entr(y/ies) carry "
-                "key(s) outside the closed set (ConfigModelOverride "
-                "properties − credential fields ∪ the generated C-class "
-                "keys id/model/context_window/max_completion_tokens) — "
+                "key(s) outside the closed set of modeled catalog fields — "
                 "an unknown or renamed key would otherwise ride the "
                 "baked artifact (the apex-ayl.130 build gate would "
                 "reject it at compile time):",
@@ -1292,7 +1388,12 @@ def main():
 
     # v4 subset contract: completeness of EVERY overlay entry + EVERY
     # bake-listed model (an unlisted on-proxy model is drift, not failure).
-    missing = collect_missing(ov_models, bake_list, effort_values)
+    try:
+        validate_caps = capability_validator(full_schema)
+    except KeyError as error:
+        print(f"3: config.schema.json missing wire definition {error}", file=sys.stderr)
+        sys.exit(3)
+    missing = collect_missing(ov_models, bake_list, effort_values, validate_caps)
     if missing:
         print(
             f"FAIL-CLOSED: {len(missing)} model(s) lack complete and "
@@ -1314,7 +1415,7 @@ def main():
             print(f"  missing: {mid}: {detail}", file=sys.stderr)
             for problem in problems:
                 if problem not in REQUIRED_FIELDS:
-                    print(f"  invalid: {mid}: {problem}", file=sys.stderr)
+                    print(f"  invalid: catalog_overlay.json {mid}: {problem}", file=sys.stderr)
         sys.exit(2)
 
     # D3: role pins ride the overlay; every pin must reference a row.
@@ -1339,6 +1440,9 @@ def main():
     validator = make_row_validator(full_schema)
     errors = []
     for mid in sorted(models):
+        for key, limit in (("context_window", 2**64 - 1), ("max_completion_tokens", U32_MAX)):
+            if not _is_uint(models[mid].get(key), 1, limit):
+                errors.append(f"default_models.json {mid}: {key} requires a positive limit <= {limit}")
         for err in sorted(validator.iter_errors(models[mid]), key=lambda e: list(e.path)):
             errors.append(f"{mid}: /{'/'.join(str(p) for p in err.path)}: {err.message}")
     if errors:

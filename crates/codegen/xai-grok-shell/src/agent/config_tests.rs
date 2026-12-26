@@ -1,4 +1,5 @@
 use super::*;
+use crate::agent::catalog_bake_tests::grok_bake_is_historical;
 use serial_test::serial;
 use xai_grok_test_support::EnvGuard;
 #[test]
@@ -240,9 +241,16 @@ fn subagent_permission_mode_precedence() {
     );
 }
 #[test]
-fn inject_url_derived_headers_adds_proxy_headers_for_cli_chat_proxy_url() {
+fn inject_route_headers_adds_proxy_headers_for_cli_chat_proxy_url() {
     let mut headers = IndexMap::new();
-    inject_url_derived_headers(&mut headers, None, crate::env::PROD_CLI_CHAT_PROXY_BASE_URL);
+    inject_route_headers(
+        &mut headers,
+        &xai_grok_shell_base::provider::ProviderConfig::utility(
+            crate::env::PROD_CLI_CHAT_PROXY_BASE_URL,
+            true,
+        ),
+        crate::env::PROD_CLI_CHAT_PROXY_BASE_URL,
+    );
     assert_eq!(
         headers.get("X-XAI-Token-Auth").map(String::as_str),
         Some("xai-grok-cli")
@@ -259,9 +267,13 @@ fn inject_url_derived_headers_adds_proxy_headers_for_cli_chat_proxy_url() {
     );
 }
 #[test]
-fn inject_url_derived_headers_skips_proxy_headers_for_external_url() {
+fn inject_route_headers_skips_proxy_headers_for_external_url() {
     let mut headers = IndexMap::new();
-    inject_url_derived_headers(&mut headers, None, "https://api.x.ai/v1");
+    inject_route_headers(
+        &mut headers,
+        &xai_grok_shell_base::provider::ProviderConfig::utility("https://api.x.ai/v1", true),
+        "https://api.x.ai/v1",
+    );
     assert!(headers.get("X-XAI-Token-Auth").is_none());
     assert!(headers.get("x-authenticateresponse").is_none());
     assert_eq!(
@@ -272,10 +284,17 @@ fn inject_url_derived_headers_skips_proxy_headers_for_external_url() {
     );
 }
 #[test]
-fn inject_url_derived_headers_preserves_caller_extra_headers() {
+fn inject_route_headers_preserves_caller_extra_headers() {
     let mut headers = IndexMap::new();
     headers.insert("x-custom-byok".to_string(), "value".to_string());
-    inject_url_derived_headers(&mut headers, None, crate::env::PROD_CLI_CHAT_PROXY_BASE_URL);
+    inject_route_headers(
+        &mut headers,
+        &xai_grok_shell_base::provider::ProviderConfig::utility(
+            crate::env::PROD_CLI_CHAT_PROXY_BASE_URL,
+            true,
+        ),
+        crate::env::PROD_CLI_CHAT_PROXY_BASE_URL,
+    );
     assert_eq!(
         headers.get("x-custom-byok").map(String::as_str),
         Some("value")
@@ -286,10 +305,17 @@ fn inject_url_derived_headers_preserves_caller_extra_headers() {
     );
 }
 #[test]
-fn inject_url_derived_headers_does_not_overwrite_existing_entries() {
+fn inject_route_headers_does_not_overwrite_existing_entries() {
     let mut headers = IndexMap::new();
     headers.insert("X-XAI-Token-Auth".to_string(), "caller-set".to_string());
-    inject_url_derived_headers(&mut headers, None, crate::env::PROD_CLI_CHAT_PROXY_BASE_URL);
+    inject_route_headers(
+        &mut headers,
+        &xai_grok_shell_base::provider::ProviderConfig::utility(
+            crate::env::PROD_CLI_CHAT_PROXY_BASE_URL,
+            true,
+        ),
+        crate::env::PROD_CLI_CHAT_PROXY_BASE_URL,
+    );
     assert_eq!(
         headers.get("X-XAI-Token-Auth").map(String::as_str),
         Some("caller-set"),
@@ -792,7 +818,12 @@ fn session_resolver_is_not_stamped_onto_third_party_samplers() {
             Some("session-jwt".into())
         }
     }
+    let base_url = crate::env::PROD_CLI_CHAT_PROXY_BASE_URL;
+    let route = ModelInfo::fallback("test").bind(base_url, ProviderAuth::SessionToken);
     let session_cfg = SamplerConfig {
+        base_url: base_url.to_owned(),
+        route: Some(route.clone()),
+        uses_session_token: true,
         bearer_resolver: Some(std::sync::Arc::new(SessionResolver)),
         conversation_group_id: Some("root-group".into()),
         ..SamplerConfig::default()
@@ -814,10 +845,9 @@ fn session_resolver_is_not_stamped_onto_third_party_samplers() {
         Some("root-group")
     );
     let mut first_party = SamplerConfig {
-        // A literal first-party URL: first-party under every build (the built-in
-        // default is the prod grok.com proxy in stock and the BYOK APEX proxy
-        // under `apex-deploy`, which this test must not depend on).
-        base_url: "https://cli-chat-proxy.grok.com/v1".to_string(),
+        route: Some(route),
+        base_url: base_url.to_owned(),
+        uses_session_token: true,
         ..SamplerConfig::default()
     };
     stamp_session_local_sampler_fields(&mut first_party, &session_cfg, None, None);
@@ -1154,8 +1184,7 @@ fn parses_auth_provider_tables_and_model_reference() {
         .as_ref()
         .expect("model should reference the provider");
     assert_eq!(provider.name, "litellm");
-    assert_eq!(provider.config.command, "/usr/local/bin/litellm-token");
-    assert_eq!(provider.config.token_ttl_secs, Some(3600));
+    assert!(!provider.permits(&model.info.model, &model.info.base_url));
     assert!(
         model.has_own_credentials(),
         "provider-backed models classify as BYOK (session token must not leak)"
@@ -1223,7 +1252,7 @@ fn undefined_auth_provider_fails_closed() {
     let provider = model.auth_provider.as_ref().unwrap();
     assert_eq!(provider.name, "nope");
     assert!(
-        provider.config.command.is_empty(),
+        provider.cached_token().is_none(),
         "undefined provider keeps an empty command"
     );
     assert!(model.has_own_credentials());
@@ -1305,10 +1334,7 @@ fn prefetched_entry_provider_config_comes_from_trusted_tables_only() {
         None,
         "an unusable provider fails closed"
     );
-    assert_eq!(
-        provider.config,
-        xai_grok_login::AuthProviderConfig::default()
-    );
+    assert!(!provider.permits("m", "https://cache.example/v1"));
     let mut cfg = Config::default();
     cfg.auth_providers.insert(
         "cache-smuggle-test".to_string(),
@@ -1325,7 +1351,7 @@ fn prefetched_entry_provider_config_comes_from_trusted_tables_only() {
         panic!("expected cached-model: {resolved:?}");
     };
     let provider = cached.auth_provider.as_ref().unwrap();
-    assert_eq!(provider.config.command, "printf local");
+    assert!(!provider.permits("m", "https://cache.example/v1"));
 }
 #[test]
 fn provider_model_fails_closed_on_prefetched_custom_base_url() {
@@ -1412,6 +1438,7 @@ fn sampling_config_uses_fallback_when_no_model_api_key() {
     let sampling_config = sampling_config_for_model(
         &model,
         ResolvedCredentials {
+            route: None,
             api_key: Some("fallback-key".to_string()),
             base_url: model.info().base_url.clone(),
             api_backend: model.info().api_backend.clone(),
@@ -1741,6 +1768,7 @@ fn default_models_dual_endpoint_routing() {
             "{model_id}: SessionToken must route to cli-chat-proxy"
         );
         let api_key_creds = ResolvedCredentials {
+            route: None,
             api_key: Some("key".into()),
             base_url: entry
                 .api_base_url
@@ -1882,7 +1910,7 @@ fn resolve_credentials_multi_env_key_uses_lc_alias() {
 }
 #[test]
 #[serial]
-fn resolve_credentials_empty_env_key_falls_through_to_session() {
+fn resolve_credentials_unresolved_env_key_blocks_session() {
     use xai_chat_state::AuthType;
     use xai_grok_test_support::EnvGuard;
     let primary = "GROK_TEST_EMPTY_ENV_PRIMARY";
@@ -1893,12 +1921,12 @@ fn resolve_credentials_empty_env_key_falls_through_to_session() {
     model.env_key = Some(EnvKeys::new([primary, alias]));
     assert!(!model.has_own_credentials());
     let creds = resolve_credentials(&model, Some("session-jwt"));
-    assert_eq!(creds.auth_type, AuthType::SessionToken);
-    assert_eq!(creds.api_key.as_deref(), Some("session-jwt"));
+    assert_eq!(creds.auth_type, AuthType::ApiKey);
+    assert!(creds.api_key.is_none());
 }
 #[test]
 #[serial]
-fn resolve_credentials_empty_env_key_falls_through_to_global_key() {
+fn resolve_credentials_unresolved_env_key_blocks_global_key() {
     use crate::agent::auth_method::{LEGACY_XAI_API_KEY_ENV_VAR, XAI_API_KEY_ENV_VAR};
     use xai_chat_state::AuthType;
     use xai_grok_test_support::EnvGuard;
@@ -1914,7 +1942,7 @@ fn resolve_credentials_empty_env_key_falls_through_to_global_key() {
     assert!(!model.has_own_credentials());
     let creds = resolve_credentials(&model, None);
     assert_eq!(creds.auth_type, AuthType::ApiKey);
-    assert_eq!(creds.api_key.as_deref(), Some(sentinel));
+    assert!(creds.api_key.is_none());
 }
 #[test]
 fn resolve_credentials_empty_api_key_falls_through_to_session() {
@@ -2029,6 +2057,7 @@ fn resolve_credentials_no_session_key_returns_api_key() {
 }
 fn api_key_creds(base_url: &str) -> ResolvedCredentials {
     ResolvedCredentials {
+        route: None,
         api_key: Some("xai-secret".to_string()),
         base_url: base_url.to_string(),
         api_backend: ApiBackend::ChatCompletions,
@@ -4189,7 +4218,7 @@ fn e2e_credential_priority_model_key_beats_session_beats_env() {
     );
     let model_no_key = test_model_entry(
         "test",
-        "https://proxy.api/v1",
+        crate::env::PROD_CLI_CHAT_PROXY_BASE_URL,
         None,
         None,
         Some("https://api.x.ai/v1"),
@@ -4201,7 +4230,7 @@ fn e2e_credential_priority_model_key_beats_session_beats_env() {
         "session token should beat env key when model has no own credentials"
     );
     assert_eq!(
-        sampling.base_url, "https://proxy.api/v1",
+        sampling.base_url, crate::env::PROD_CLI_CHAT_PROXY_BASE_URL,
         "session auth should use base_url, not api_base_url"
     );
     let sampling = resolve_sampling(&model_no_key, None);
@@ -8122,132 +8151,112 @@ fn global_extra_headers_apply_to_prefetched_model() {
         "global [models].extra_headers must cover models from /v1/models"
     );
 }
-/// ANTHRO-BETA-HEADERS-1 (apex-ayl.138): the bundled catalog bakes the
-/// anthropic-beta parity set into the claude rows, but the runtime tier
-/// (config > prefetched > bundled, with whole-map replacement when a
-/// prefetched catalog is present) shadowed the bake for proxy-served
-/// slugs: the proxy row's present-but-empty `extra_headers` `{}` won and
-/// the 3-key x 3-field `PRE_BAKE_SEED_KEYS` donor never covered claude
-/// slugs. Fix: per-key donation from the bundled row into the prefetched
-/// row in `resolve_model_list`. These tests pin that contract.
+fn catalog_betas() -> [xai_grok_sampling_types::AnthropicBeta; 10] {
+    use xai_grok_sampling_types::AnthropicBeta::*;
+    [
+        ClaudeCode,
+        InterleavedThinking,
+        ThinkingTokenCount,
+        ContextManagement,
+        PromptCachingScope,
+        MidConversationSystem,
+        MidConversationToolChanges,
+        AdvisorTool,
+        Effort,
+        FallbackCredit,
+    ]
+}
+
 #[test]
-fn bundled_extra_headers_donate_to_prefetched_row_with_empty_map() {
-    // The proxy-served shape: extra_headers PRESENT but empty.
-    let entry = prefetch_model_entry("claude-sonnet-5.5", 200_000, ApiBackend::Messages);
-    assert!(
-        entry.info.extra_headers.is_empty(),
-        "fixture must model the proxy's present-but-empty extra_headers"
-    );
-    let mut prefetched = IndexMap::new();
-    prefetched.insert("claude-sonnet-5.5".to_owned(), entry);
-    let (cfg, resolved) = resolve_models_from_toml("", Some(prefetched));
-    let seed_entries = default_model_entries(&cfg.endpoints);
-    let seed = seed_entries
-        .get("claude-sonnet-5.5")
-        .expect("bundled catalog must carry the claude-sonnet-5.5 row");
-    let expected = seed
-        .info
-        .extra_headers
-        .get("anthropic-beta")
-        .expect("bundled catalog row must bake the anthropic-beta header (catalog overlay)");
-    let resolved_row = resolved
-        .get("claude-sonnet-5.5")
-        .expect("prefetched row must survive resolution");
-    assert_eq!(
-        resolved_row
+fn bundled_betas_reach_prefetched_messages_rows_with_empty_headers() {
+    let key = "claude-sonnet-5.5";
+    let entry = prefetch_model_entry(key, 200_000, ApiBackend::Messages);
+    assert!(entry.info.extra_headers.is_empty());
+    let (cfg, resolved) =
+        resolve_models_from_toml("", Some(IndexMap::from([(key.to_owned(), entry)])));
+    let seed = default_model_entries(&cfg.endpoints);
+    for info in [&seed[key].info, &resolved[key].info] {
+        assert!(info.extra_headers.is_empty());
+        assert_eq!(
+            info.wire_capabilities.as_ref().unwrap().anthropic_betas,
+            catalog_betas()
+        );
+    }
+}
+
+#[test]
+fn prefetched_wire_capabilities_take_precedence_over_bundled_betas() {
+    use xai_grok_sampling_types::{AnthropicBeta, WireCapabilities};
+    let key = "claude-sonnet-5.5";
+    for betas in [vec![], vec![AnthropicBeta::Effort]] {
+        let mut entry = prefetch_model_entry(key, 200_000, ApiBackend::Messages);
+        entry.info.wire_capabilities = Some(WireCapabilities {
+            anthropic_betas: betas.clone(),
+            ..Default::default()
+        });
+        entry
             .info
             .extra_headers
-            .get("anthropic-beta")
-            .map(String::as_str),
-        Some(expected.as_str()),
-        "per-key bundled donation: the baked anthropic-beta must ride the prefetched row"
-    );
+            .insert("X-Live".into(), "live-only".into());
+        let (_, resolved) =
+            resolve_models_from_toml("", Some(IndexMap::from([(key.to_owned(), entry)])));
+        let sampler = resolve_sampling(&resolved[key], None);
+        assert_eq!(sampler.extra_headers["X-Live"], "live-only");
+        assert_eq!(
+            sampler.route.unwrap().wire_capabilities.anthropic_betas,
+            betas
+        );
+    }
 }
+
 #[test]
-fn prefetched_extra_header_key_wins_over_bundled_donation() {
-    // The live row's own key wins per-key: donation fills only keys the
-    // prefetched row does not already carry (case-insensitive), never
-    // wholesale-replaces.
-    let mut entry = prefetch_model_entry("claude-sonnet-5.5", 200_000, ApiBackend::Messages);
+fn config_extra_headers_replace_live_headers_without_erasing_betas() {
+    let key = "claude-sonnet-5.5";
+    let mut entry = prefetch_model_entry(key, 200_000, ApiBackend::Messages);
     entry
         .info
         .extra_headers
-        .insert("anthropic-beta".to_owned(), "live-wins".to_owned());
-    let mut prefetched = IndexMap::new();
-    prefetched.insert("claude-sonnet-5.5".to_owned(), entry);
-    let (_, resolved) = resolve_models_from_toml("", Some(prefetched));
-    let resolved_row = resolved
-        .get("claude-sonnet-5.5")
-        .expect("prefetched row must survive resolution");
-    assert_eq!(
-        resolved_row
-            .info
-            .extra_headers
-            .get("anthropic-beta")
-            .map(String::as_str),
-        Some("live-wins"),
-        "a prefetched row's own anthropic-beta must beat the bundled bake (per-key, not wholesale)"
-    );
-}
-#[test]
-fn config_extra_headers_subtable_still_wins_wholesale_over_donation() {
-    // The config tier keeps last word: a non-empty [model.<key>]
-    // extra_headers replaces the subtable wholesale — donation and
-    // prefetched values both lose (regression pin on `apply`).
-    let entry = prefetch_model_entry("claude-sonnet-5.5", 200_000, ApiBackend::Messages);
-    let mut prefetched = IndexMap::new();
-    prefetched.insert("claude-sonnet-5.5".to_owned(), entry);
+        .insert("X-Live".into(), "live-only".into());
     let (_, resolved) = resolve_models_from_toml(
         r#"
             [model."claude-sonnet-5.5"]
             extra_headers = { "X-Team" = "platform" }
-            "#,
-        Some(prefetched),
+        "#,
+        Some(IndexMap::from([(key.to_owned(), entry)])),
     );
-    let resolved_row = resolved
-        .get("claude-sonnet-5.5")
-        .expect("config row must resolve");
+    let info = &resolved[key].info;
+    assert_eq!(info.extra_headers.len(), 1);
+    assert_eq!(info.extra_headers["X-Team"], "platform");
     assert_eq!(
-        resolved_row
-            .info
-            .extra_headers
-            .get("X-Team")
-            .map(String::as_str),
-        Some("platform"),
-        "config subtable must ride intact"
-    );
-    assert!(
-        resolved_row
-            .info
-            .extra_headers
-            .get("anthropic-beta")
-            .is_none(),
-        "a wholesale config replace must drop the donated/baked keys, not merge them"
+        info.wire_capabilities.as_ref().unwrap().anthropic_betas,
+        catalog_betas()
     );
 }
+
 #[test]
-fn offline_resolution_keeps_bundled_extra_headers_intact() {
-    // No prefetched catalog: bundled rows — including the -1m twins the
-    // proxy never serves — must ride with their baked extra_headers
-    // untouched (the fix must not perturb the offline path).
+fn offline_resolution_keeps_bundled_headers_and_wire_capabilities_intact() {
     let (cfg, resolved) = resolve_models_from_toml("", None);
     let seed = default_model_entries(&cfg.endpoints);
-    for key in [
-        "claude-sonnet-5.5",
-        "claude-sonnet-5.5-1m",
-        "claude-opus-5.5",
-        "claude-opus-5.5-1m",
-    ] {
-        let seed_row = seed.get(key).expect("bundled row must exist: {key}");
-        let resolved_row = resolved
-            .get(key)
-            .expect("bundled row must survive offline resolution: {key}");
+    assert_eq!(seed.len(), 11);
+    for (key, row) in seed {
+        let info = &resolved[&key].info;
+        assert_eq!(info.extra_headers, row.info.extra_headers, "{key}");
+        assert_eq!(info.wire_capabilities, row.info.wire_capabilities, "{key}");
+        let wire = info.wire_capabilities.as_ref().unwrap();
+        assert_eq!(wire.tool_search, info.tool_search, "{key}");
         assert_eq!(
-            resolved_row.info.extra_headers, seed_row.info.extra_headers,
-            "bundled extra_headers must ride untouched for {key}"
+            wire.max_output_tokens.map(|cap| cap.get()),
+            info.max_completion_tokens,
+            "{key}"
         );
+        if info.api_backend == ApiBackend::Messages {
+            assert_eq!(wire.anthropic_betas, catalog_betas(), "{key}");
+        } else {
+            assert!(wire.anthropic_betas.is_empty(), "{key}");
+        }
     }
 }
+
 #[test]
 fn global_model_defaults_apply_to_model_without_override() {
     let mut cfg = Config::default();
@@ -9392,6 +9401,8 @@ fn external_auth_with_a_models_endpoint_ignores_model_tables_and_allowed_models(
         Config::new_from_toml_cfg(&raw).expect("config should parse")
     };
     let external = parse("[auth]\nauth_provider_command = \"/usr/local/bin/provider\"");
+    assert!(external.config_models.contains_key("corp-build"));
+    let external = external.with_test_login("/usr/local/bin/provider");
     let standard = parse("");
     assert!(external.config_models.is_empty());
     assert_eq!(None, external.models.allowed_models);
@@ -9429,7 +9440,13 @@ fn p1_route_matrix_baked_model_unchanged_without_endpoint_defaults() {
     let entry = resolved.get(dm).expect("baked model must exist");
     assert_eq!(entry.info.api_backend, ApiBackend::Responses);
     assert_eq!(entry.info.context_window.get(), 524_288);
-    assert_eq!(entry.info.model_family.as_deref(), Some("xai"));
+    assert_eq!(
+        entry
+            .info
+            .model_family
+            .map(xai_grok_sampling_types::ModelFamily::as_str),
+        Some("xai")
+    );
     assert!(entry.env_key.is_none(), "baked model carries no env_key");
     let creds = resolve_credentials(entry, None);
     assert_eq!(creds.auth_type, AuthType::ApiKey);
@@ -9448,7 +9465,7 @@ fn p1_route_matrix_prefetched_inherits_all_endpoint_defaults() {
     cfg.endpoints.default_api_backend = Some(ApiBackend::Responses);
     cfg.endpoints.default_env_key = Some(EnvKeys::single("PROXY_TEST_KEY"));
     cfg.endpoints.default_context_window = Some(123_456);
-    cfg.endpoints.default_model_family = Some("openai".to_owned());
+    cfg.endpoints.default_model_family = Some("openai".into());
     cfg.endpoints.default_agent_type = Some("grok-build".to_owned());
     let mut prefetched = IndexMap::new();
     prefetched.insert(
@@ -9466,7 +9483,13 @@ fn p1_route_matrix_prefetched_inherits_all_endpoint_defaults() {
         "endpoint default_env_key is the auth fix for hydrated models"
     );
     assert_eq!(entry.info.context_window.get(), 123_456);
-    assert_eq!(entry.info.model_family.as_deref(), Some("openai"));
+    assert_eq!(
+        entry
+            .info
+            .model_family
+            .map(xai_grok_sampling_types::ModelFamily::as_str),
+        Some("openai")
+    );
     assert_eq!(entry.info.agent_type, "grok-build");
 }
 /// Route matrix #3: a `[model.<id>]` override for a subset of fields wins for those
@@ -9512,7 +9535,13 @@ fn p1_route_matrix_config_override_wins_defaults_fill_the_rest() {
         entry.env_key.as_ref().map(|k| k.names()),
         Some(vec!["PROXY_TEST_KEY"])
     );
-    assert_eq!(entry.info.model_family.as_deref(), Some("openai"));
+    assert_eq!(
+        entry
+            .info
+            .model_family
+            .map(xai_grok_sampling_types::ModelFamily::as_str),
+        Some("openai")
+    );
     assert_eq!(entry.info.agent_type, "grok-build");
 }
 /// ANTHROPIC-WIRE-1 (cut 2): an Anthropic row still at its built-in
@@ -9597,7 +9626,7 @@ fn p1_route_matrix_anthropic_gate_scoped_to_anthropic_rows() {
 fn endpoint_default_model_family_codex_is_not_filled() {
     let mut cfg = Config::default();
     cfg.endpoints.models_base_url = Some("https://llm-proxy.example.com/v1".to_owned());
-    cfg.endpoints.default_model_family = Some("codex".to_owned());
+    cfg.endpoints.default_model_family = Some("codex".into());
     let mut prefetched = IndexMap::new();
     prefetched.insert(
         "onprem-vllm-model".to_owned(),
@@ -9612,7 +9641,10 @@ fn endpoint_default_model_family_codex_is_not_filled() {
         .get("onprem-vllm-model")
         .expect("prefetched model must exist");
     assert_eq!(
-        entry.info.model_family.as_deref(),
+        entry
+            .info
+            .model_family
+            .map(xai_grok_sampling_types::ModelFamily::as_str),
         None,
         "endpoint default must not grant the codex dialect family to an uncatalogued model"
     );
@@ -9636,7 +9668,7 @@ fn codex_default_refusal_keeps_explicit_rows_and_slug_inference() {
             [model.onprem-model]
             base_url = "https://llm-proxy.example.com/v1"
             context_window = 256000
-            model_family = "qwen"
+            model_family = "other"
         "#,
     )
     .unwrap();
@@ -9655,7 +9687,7 @@ fn codex_default_refusal_keeps_explicit_rows_and_slug_inference() {
             .unwrap()
             .info
             .model_family
-            .as_deref(),
+            .map(xai_grok_sampling_types::ModelFamily::as_str),
         Some("codex"),
         "gpt-* slug inference (or an explicit row) must keep the codex family"
     );
@@ -9664,9 +9696,8 @@ fn codex_default_refusal_keeps_explicit_rows_and_slug_inference() {
             .get("onprem-model")
             .unwrap()
             .info
-            .model_family
-            .as_deref(),
-        Some("qwen"),
+            .model_family,
+        Some(xai_grok_sampling_types::ModelFamily::Other),
         "explicit row family must win over the refused endpoint default"
     );
 }
@@ -9676,7 +9707,7 @@ fn codex_default_refusal_keeps_explicit_rows_and_slug_inference() {
 fn endpoint_default_model_family_non_codex_still_fills() {
     let mut cfg = Config::default();
     cfg.endpoints.models_base_url = Some("https://llm-proxy.example.com/v1".to_owned());
-    cfg.endpoints.default_model_family = Some("xai".to_owned());
+    cfg.endpoints.default_model_family = Some("xai".into());
     let mut prefetched = IndexMap::new();
     prefetched.insert(
         "onprem-model".to_owned(),
@@ -9693,7 +9724,7 @@ fn endpoint_default_model_family_non_codex_still_fills() {
             .unwrap()
             .info
             .model_family
-            .as_deref(),
+            .map(xai_grok_sampling_types::ModelFamily::as_str),
         Some("xai")
     );
 }
@@ -9748,7 +9779,10 @@ fn p1_route_matrix_donor_wins_over_endpoint_defaults() {
             );
         }
         assert_eq!(
-            entry.info.model_family.as_deref(),
+            entry
+                .info
+                .model_family
+                .map(xai_grok_sampling_types::ModelFamily::as_str),
             Some("xai"),
             "donor does not cover model_family; catalog inference fills it before the endpoint default"
         );
@@ -9787,7 +9821,13 @@ fn p1_route_matrix_fallback_entry_applies_endpoint_defaults() {
         "endpoint default context_window replaces the 200k fallback placeholder"
     );
     assert_eq!(entry.info.api_backend, ApiBackend::Responses);
-    assert_eq!(entry.info.model_family.as_deref(), Some("openai"));
+    assert_eq!(
+        entry
+            .info
+            .model_family
+            .map(xai_grok_sampling_types::ModelFamily::as_str),
+        Some("openai")
+    );
     assert_eq!(entry.info.agent_type, "grok-build");
     assert_eq!(
         entry.env_key.as_ref().map(|k| k.names()),
@@ -9957,7 +9997,9 @@ fn p1_route_matrix_endpoints_defaults_serde() {
     );
     assert_eq!(cfg.endpoints.default_context_window, Some(123_456));
     assert_eq!(
-        cfg.endpoints.default_model_family.as_deref(),
+        cfg.endpoints
+            .default_model_family
+            .map(xai_grok_sampling_types::ModelFamily::as_str),
         Some("openai")
     );
     assert_eq!(
@@ -10086,7 +10128,10 @@ fn p20_ladder_row_field_wins_over_inference() {
         "explicit row api_backend wins over slug inference (grok -> Responses)"
     );
     assert_eq!(
-        entry.info.model_family.as_deref(),
+        entry
+            .info
+            .model_family
+            .map(xai_grok_sampling_types::ModelFamily::as_str),
         Some("xai"),
         "inference still fills the fields the row leaves unset"
     );
@@ -10120,7 +10165,10 @@ fn p20_ladder_inference_wins_over_endpoint_default() {
         "catalog inference fills before the endpoint-default fill, so the ChatCompletions default never applies"
     );
     assert_eq!(
-        entry.info.model_family.as_deref(),
+        entry
+            .info
+            .model_family
+            .map(xai_grok_sampling_types::ModelFamily::as_str),
         Some("xai"),
         "xai rows carry the xai family string"
     );
@@ -10439,7 +10487,7 @@ default_context_window = 777000
 model = "cfg-explicit"
 context_window = 123456
 api_backend = "messages"
-model_family = "explicitfam"
+model_family = "other"
 max_completion_tokens = 999
 reasoning_efforts = [{ id = "low", value = "low", label = "Low", default = true }]
 cache_ttl = "1h"
@@ -11454,7 +11502,11 @@ fn q36i_every_baked_gpt_omission_resolves_search() {
         .iter()
         .filter(|r| r.model.starts_with("gpt-") && r.supports_search_tool == Some(true))
         .collect();
-    assert!(rows.iter().any(|r| r.model != "gpt-5.6-sol"));
+    assert_eq!(
+        rows.len(),
+        3,
+        "all three bundled GPT rows must admit search"
+    );
     for row in rows {
         let key = row.id.as_deref().unwrap_or(&row.model);
         let live = serde_json::json!({"id": key, "model": row.model});
@@ -11558,7 +11610,7 @@ fn q36i_selected_alias_and_exact_key_resolution() {
             .iter()
             .map(|row| row.id.as_deref().unwrap_or(&row.model))
             .collect::<Vec<_>>(),
-        ["gpt-5.6-terra"]
+        ["gpt-6-luna", "gpt-6.1-sol", "gpt-6.1-terra"]
     );
     for row in admitting {
         let key = row.id.as_deref().unwrap_or(&row.model);
@@ -11939,21 +11991,21 @@ fn b5ixm_missing_provider_and_non_claude_family_controls() {
         resolved["gpt-5.6-b5ixm-family"]
             .info
             .model_family
-            .as_deref(),
+            .map(xai_grok_sampling_types::ModelFamily::as_str),
         Some("codex")
     );
     assert_eq!(
         resolved["b5ixm-explicit-family"]
             .info
             .model_family
-            .as_deref(),
+            .map(xai_grok_sampling_types::ModelFamily::as_str),
         Some("anthropic")
     );
     assert_eq!(
         resolved["claude-b5ixm-other-family"]
             .info
             .model_family
-            .as_deref(),
+            .map(xai_grok_sampling_types::ModelFamily::as_str),
         Some("openai")
     );
     let mut endpoints = b5ixm_config();
@@ -12184,7 +12236,12 @@ fn b5ixm_gpt_codex_family_reaches_actual_sampler_config() {
         None,
         None,
     );
-    assert_eq!(sampler.model_family.as_deref(), Some("codex"));
+    assert_eq!(
+        sampler
+            .model_family
+            .map(xai_grok_sampling_types::ModelFamily::as_str),
+        Some("codex")
+    );
     assert_eq!(sampler.api_backend, ApiBackend::Responses);
 }
 
@@ -12234,12 +12291,10 @@ fn resolved_credentials_retain_backend_provenance() {
 fn row_swap_replacement_rows() -> Vec<&'static crate::models::DefaultModelEntry> {
     let required = [
         "claude-opus-5.5",
-        "claude-opus-5.5-1m",
         "claude-sonnet-5.5",
-        "claude-sonnet-5.5-1m",
         "gpt-6-luna",
         "gpt-6.1-sol",
-        "gpt-6.1-sol-1m",
+        "gpt-6.1-terra",
         "grok-4.7",
     ];
     let rows: Vec<_> = crate::models::default_model_rows()
@@ -12251,7 +12306,7 @@ fn row_swap_replacement_rows() -> Vec<&'static crate::models::DefaultModelEntry>
             .map(|row| row.id.as_deref().unwrap_or(&row.model))
             .collect::<Vec<_>>(),
         required,
-        "the matrix must cover every replacement base and twin"
+        "the matrix must cover every Messages and Responses row"
     );
     rows
 }
@@ -12284,18 +12339,33 @@ fn row_swap_q36i_all_replacements_resolve() {
     let offline = resolve_model_list(&cfg, None);
     for row in &rows {
         let key = row.id.as_deref().unwrap_or(&row.model);
-        assert_eq!(row.supports_search_tool, Some(false), "{key}: actual bake");
-        assert_eq!(actual_baked[key].supports_search_tool, Some(false));
-        assert!(
-            !offline[key].info.supports_search_tool,
-            "{key}: offline preparation"
+        let (expected, mode) = match key {
+            "claude-opus-5.5" | "claude-sonnet-5.5" => (true, ToolSearchMode::Server),
+            "gpt-6-luna" | "gpt-6.1-sol" | "gpt-6.1-terra" => (true, ToolSearchMode::Client),
+            "grok-4.7" => (false, ToolSearchMode::Off),
+            _ => unreachable!("unexpected catalog key {key}"),
+        };
+        assert_eq!(
+            row.supports_search_tool,
+            Some(expected),
+            "{key}: actual bake"
         );
+        assert_eq!(actual_baked[key].supports_search_tool, Some(expected));
         let live = serde_json::json!({"id": key, "model": row.model});
         let resolved = resolve_model_list(&cfg, Some(row_swap_prefetched(&live, &actual_baked)));
-        assert!(
-            !resolved[key].info.supports_search_tool,
-            "{key}: actual q36i default"
-        );
+        for entry in [&offline[key], &resolved[key]] {
+            assert_eq!(
+                entry.info.supports_search_tool, expected,
+                "{key}: admission"
+            );
+            assert_eq!(entry.info.tool_search, mode, "{key}: effective mode");
+            let sampler = resolve_sampling(entry, None);
+            assert_eq!(
+                sampler.route.unwrap().wire_capabilities.tool_search,
+                mode,
+                "{key}: bound mode"
+            );
+        }
         assert_eq!(
             resolved[key].info.context_window,
             actual_baked[key].context_window.unwrap()
@@ -12326,13 +12396,14 @@ fn row_swap_q36i_all_replacements_resolve() {
                 resolve_model_list(&cfg, None)[key]
                     .info
                     .supports_search_tool,
-                configured.unwrap_or(false)
+                configured.unwrap_or(expected)
             );
             for observed in [None, Some(false), Some(true)] {
                 let table = [(
                     key.to_owned(),
                     crate::remote::client::BakedCapRow {
                         supports_search_tool: observed,
+                        tool_search: None,
                         ..actual_baked[key]
                     },
                 )]
@@ -12365,56 +12436,94 @@ fn row_swap_q36i_all_replacements_resolve() {
             }
         }
     }
+    // A synthetic twin still uses its own id for catalog lookup. The removed
+    // 1M rows no longer supply that fixture in the embedded catalog.
     let twin_id = "gpt-6.1-sol-1m";
-    let twin = rows
-        .iter()
-        .find(|row| row.id.as_deref() == Some(twin_id))
-        .unwrap();
-    assert_ne!(twin_id, twin.model);
-    let table_key = twin_id;
-    let table = [(
-        table_key.to_owned(),
-        crate::remote::client::BakedCapRow {
-            supports_search_tool: Some(true),
-            ..actual_baked[twin_id]
-        },
-    )]
-    .into_iter()
-    .collect();
-    let live = serde_json::json!({"id": twin_id, "model": twin.model});
-    let resolved = resolve_model_list(&cfg, Some(row_swap_prefetched(&live, &table)));
-    assert!(
-        resolved[twin_id].info.supports_search_tool,
-        "selected twin id must inherit hypothetical baked true"
-    );
-    assert_eq!(resolved[twin_id].info.model, twin.model);
+    let model = "gpt-6.1-sol";
+    assert!(!actual_baked.contains_key(twin_id));
+    for flag in [false, true] {
+        let mut table = actual_baked.clone();
+        table.insert(
+            twin_id.into(),
+            crate::remote::client::BakedCapRow {
+                supports_search_tool: Some(flag),
+                tool_search: None,
+                ..actual_baked[model]
+            },
+        );
+        let live = serde_json::json!({"id": twin_id, "model": model});
+        let resolved = resolve_model_list(&cfg, Some(row_swap_prefetched(&live, &table)));
+        assert_eq!(resolved[twin_id].info.supports_search_tool, flag);
+        assert_eq!(resolved[twin_id].info.model, model);
+    }
+}
+
+#[test]
+fn gemini_search_fills_omitted_modes_and_respects_live_flags() {
+    let baked = crate::remote::client::baked_cap_rows();
+    let cfg = row_swap_config("");
+    for key in [
+        "gemini-3.1-pro-preview",
+        "gemini-3.8-flash",
+        "gemini-4-argon",
+        "gemini-4-carbon",
+        "gemini-helium",
+    ] {
+        let client = matches!(
+            key,
+            "gemini-3.8-flash" | "gemini-4-carbon" | "gemini-helium"
+        );
+        assert_eq!(baked[key].supports_search_tool, Some(false));
+        assert_eq!(
+            baked[key].tool_search,
+            client.then_some(ToolSearchMode::Client)
+        );
+        for backend in [None, Some("interactions")] {
+            for (flag, mode, enabled) in [
+                (None, None, client),
+                (Some(false), None, false),
+                (Some(true), None, true),
+                (Some(true), Some("off"), false),
+                (Some(false), Some("client"), true),
+            ] {
+                let mut live = serde_json::json!({"id": key});
+                if let Some(backend) = backend {
+                    live["apiBackend"] = backend.into();
+                }
+                if let Some(flag) = flag {
+                    live["supportsSearchTool"] = flag.into();
+                }
+                if let Some(mode) = mode {
+                    live["toolSearch"] = mode.into();
+                }
+                let resolved = resolve_model_list(&cfg, Some(row_swap_prefetched(&live, &baked)));
+                let entry = &resolved[key];
+                let expected = if enabled {
+                    ToolSearchMode::Client
+                } else {
+                    ToolSearchMode::Off
+                };
+                assert_eq!(entry.info.api_backend, ApiBackend::Interactions, "{live}");
+                assert_eq!(entry.info.tool_search, expected, "{live}");
+                assert_eq!(entry.info.supports_search_tool, enabled, "{live}");
+                let sampler = resolve_sampling(entry, None);
+                assert_eq!(
+                    sampler.route.unwrap().wire_capabilities.tool_search,
+                    expected,
+                    "{live}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
 fn row_swap_header_precedence_preserves_omissions() {
     use std::collections::BTreeMap;
+    use xai_grok_sampling_types::AnthropicBeta;
 
-    let rows: Vec<_> = row_swap_replacement_rows()
-        .into_iter()
-        .filter(|row| row.model.starts_with("claude-"))
-        .collect();
-    assert_eq!(
-        rows.iter()
-            .map(|row| row.id.as_deref().unwrap())
-            .collect::<Vec<_>>(),
-        [
-            "claude-opus-5.5",
-            "claude-opus-5.5-1m",
-            "claude-sonnet-5.5",
-            "claude-sonnet-5.5-1m"
-        ]
-    );
     let baked = crate::remote::client::baked_cap_rows();
-    let cfg = row_swap_config("");
-    let seed = default_model_entries(&cfg.endpoints);
-    for row in rows {
-        let key = row.id.as_deref().unwrap();
-        let baked_beta = seed[key].info.extra_headers["anthropic-beta"].as_str();
+    for key in ["claude-opus-5.5", "claude-sonnet-5.5"] {
         for (live_case, live_headers) in [
             ("absent", None),
             ("empty", Some(serde_json::json!({}))),
@@ -12432,21 +12541,31 @@ fn row_swap_header_precedence_preserves_omissions() {
                     format!("[model.\"{key}\".extra_headers]\n\"X-Model\" = \"model-only\"\n"),
                 ),
                 (
-                    "beta",
+                    "typed",
                     format!(
-                        "[model.\"{key}\".extra_headers]\n\"aNtHrOpIc-BeTa\" = \"config-beta\"\n\"X-Model\" = \"model-only\"\n"
+                        "[model.\"{key}\"]\nwire_capabilities = {{ anthropic_betas = ['effort-2025-11-24'] }}\nextra_headers = {{ X-Model = 'model-only' }}\n"
                     ),
+                ),
+                (
+                    "disabled",
+                    format!("[model.\"{key}\".wire_capabilities]\nanthropic_betas = []\n"),
                 ),
             ] {
                 for global in [false, true] {
                     let global_source = if global {
-                        "[models.extra_headers]\n\"ANTHROPIC-BETA\" = \"global-beta\"\n\"x-live\" = \"global-live\"\n\"x-model\" = \"global-model\"\n\"X-Global\" = \"global-only\"\n"
+                        "[models.extra_headers]\n\"x-live\" = \"global-live\"\n\"x-model\" = \"global-model\"\n\"X-Global\" = \"global-only\"\n"
                     } else {
                         ""
                     };
-                    let cfg = row_swap_config(&format!("{model_source}\n{global_source}"));
+                    let mut cfg = row_swap_config(&format!("{model_source}\n{global_source}"));
+                    if global {
+                        // Catch late insertion even when the TOML parser was bypassed.
+                        cfg.models
+                            .extra_headers
+                            .insert("ANTHROPIC-BETA".into(), "global-beta".into());
+                    }
                     assert!(!cfg.endpoints.has_custom_endpoint());
-                    let mut live = serde_json::json!({"id": key, "model": row.model});
+                    let mut live = serde_json::json!({"id": key, "model": key});
                     if let Some(headers) = &live_headers {
                         live["extraHeaders"] = headers.clone();
                     }
@@ -12456,28 +12575,19 @@ fn row_swap_header_precedence_preserves_omissions() {
                         matches!(live_case, "absent" | "empty")
                     );
                     let resolved = resolve_model_list(&cfg, Some(prefetched));
-                    let effective = &resolved[key].info.extra_headers;
-                    assert!(
-                        effective.values().all(|value| !value.trim().is_empty()),
-                        "{key}: no empty effective header"
+                    let sampler = resolve_sampling(&resolved[key], None);
+                    let route = sampler.route.as_ref().unwrap();
+                    let expected_betas = match model_case {
+                        "typed" => vec![AnthropicBeta::Effort],
+                        "disabled" => vec![],
+                        _ => catalog_betas().to_vec(),
+                    };
+                    assert_eq!(
+                        route.wire_capabilities.anthropic_betas, expected_betas,
+                        "{key}/{live_case}/{model_case}/{global}"
                     );
-                    for (_, value) in effective
-                        .iter()
-                        .filter(|(name, _)| name.eq_ignore_ascii_case("anthropic-beta"))
-                    {
-                        for excluded in [
-                            "tool-search-tool-2025-10-19",
-                            "advanced-tool-use-2025-11-20",
-                        ] {
-                            assert!(
-                                !value
-                                    .split(',')
-                                    .map(str::trim)
-                                    .any(|token| token == excluded),
-                                "effective bundled donation must omit removed search beta: {key}/{live_case}/{model_case}/{global}"
-                            );
-                        }
-                    }
+                    let effective = &sampler.extra_headers;
+                    assert!(effective.values().all(|value| !value.trim().is_empty()));
                     let normalized: BTreeMap<_, _> = effective
                         .iter()
                         .map(|(name, value)| (name.to_ascii_lowercase(), value.clone()))
@@ -12487,31 +12597,19 @@ fn row_swap_header_precedence_preserves_omissions() {
                         effective.len(),
                         "{key}: no case-variant duplicates"
                     );
-                    let inherited = matches!(model_case, "absent" | "empty");
-                    let expected_beta = match model_case {
-                        "absent" | "empty" if live_case == "beta" => Some("live-beta"),
-                        "absent" | "empty" => Some(baked_beta),
-                        "beta" => Some("config-beta"),
-                        "other" if global => Some("global-beta"),
-                        "other" => None,
-                        _ => unreachable!("closed model-header cases"),
-                    };
+                    assert!(!normalized.contains_key("anthropic-beta"));
+                    let inherited = matches!(model_case, "absent" | "empty" | "disabled");
                     let expected_live = if inherited && matches!(live_case, "other" | "beta") {
                         Some("live-only")
-                    } else if global {
-                        Some("global-live")
                     } else {
-                        None
+                        global.then_some("global-live")
                     };
-                    let expected_model = if !inherited {
-                        Some("model-only")
-                    } else if global {
-                        Some("global-model")
+                    let expected_model = if inherited {
+                        global.then_some("global-model")
                     } else {
-                        None
+                        Some("model-only")
                     };
                     let expected: BTreeMap<_, _> = [
-                        ("anthropic-beta", expected_beta),
                         ("x-live", expected_live),
                         ("x-model", expected_model),
                         ("x-global", global.then_some("global-only")),
@@ -12523,11 +12621,42 @@ fn row_swap_header_precedence_preserves_omissions() {
                     .collect();
                     assert_eq!(
                         normalized, expected,
-                        "{key}/{live_case}/{model_case}/{global}: whole maps and strings, not token union"
+                        "{key}/{live_case}/{model_case}/{global}"
                     );
                 }
             }
         }
+    }
+}
+
+#[test]
+fn raw_beta_config_and_invalid_typed_declarations_are_rejected() {
+    for section in [r#"model."claude-sonnet-5.5""#, "model_providers.example"] {
+        for headers in ["extra_headers", "env_http_headers"] {
+            let source = format!("[{section}.{headers}]\n'aNtHrOpIc-BeTa' = 'legacy'\n");
+            let raw = toml::from_str(&source).unwrap();
+            let error = Config::new_from_toml_cfg(&raw).expect_err("reserved beta header");
+            assert!(
+                error.contains("wire_capabilities.anthropic_betas"),
+                "{error}"
+            );
+        }
+    }
+    for (key, betas) in [
+        ("claude-sonnet-5.5", "['unknown']"),
+        (
+            "claude-opus-5.5",
+            "['effort-2025-11-24', 'effort-2025-11-24']",
+        ),
+        ("gpt-6.1-terra", "['effort-2025-11-24']"),
+    ] {
+        let source = format!("[model.\"{key}\".wire_capabilities]\nanthropic_betas = {betas}\n");
+        let raw = toml::from_str(&source).unwrap();
+        let error = Config::new_from_toml_cfg(&raw).expect_err("invalid beta declaration");
+        assert!(
+            error.contains("wire_capabilities") && error.contains(key),
+            "{error}"
+        );
     }
 }
 
@@ -12537,25 +12666,32 @@ fn row_swap_sol_non_donor_keeps_wire_semantics() {
     let empty = IndexMap::new();
     let cfg = row_swap_config("");
     let seed = default_model_entries(&cfg.endpoints);
-    for key in ["gpt-6.1-sol", "gpt-6.1-sol-1m"] {
+    for key in ["gpt-6-luna", "gpt-6.1-sol", "gpt-6.1-terra"] {
         assert!(seed.contains_key(key), "{key}: real bundled row");
         assert!(
             !PRE_BAKE_SEED_KEYS.contains(&key),
             "{key}: not a seed donor"
         );
         for table in [&baked, &empty] {
-            let live = serde_json::json!({"id": key, "model": "gpt-6.1-sol"});
+            let live = serde_json::json!({"id": key, "model": key});
             let prefetched = row_swap_prefetched(&live, table);
             let resolved = resolve_model_list(&cfg, Some(prefetched.clone()));
             let entry = &resolved[key];
             assert_eq!(
                 (
-                    entry.info.model_family.as_deref(),
+                    entry
+                        .info
+                        .model_family
+                        .map(xai_grok_sampling_types::ModelFamily::as_str),
                     entry.info.api_backend.clone()
                 ),
                 (Some("codex"), ApiBackend::Responses)
             );
-            assert!(!entry.info.supports_search_tool);
+            assert_eq!(
+                entry.info.supports_search_tool,
+                table.contains_key(key),
+                "only an exact cap row enables the legacy search bit"
+            );
             // Upstream 2bdd1d6a config.rs:2843-2858 fills raw placeholders from bundled rows.
             assert_eq!(
                 entry.info.context_window.get(),
@@ -12578,6 +12714,7 @@ fn row_swap_sol_non_donor_keeps_wire_semantics() {
             let sampler = sampling_config_for_model(
                 entry,
                 ResolvedCredentials {
+                    route: None,
                     api_backend: entry.info.api_backend.clone(),
                     api_key: None,
                     base_url: "https://catalog.example/v1".to_owned(),
@@ -12589,14 +12726,28 @@ fn row_swap_sol_non_donor_keeps_wire_semantics() {
                 None,
                 None,
             );
-            assert_eq!(sampler.model_family.as_deref(), Some("codex"));
+            assert_eq!(
+                sampler
+                    .model_family
+                    .map(xai_grok_sampling_types::ModelFamily::as_str),
+                Some("codex")
+            );
             assert_eq!(sampler.api_backend, ApiBackend::Responses);
-            assert_eq!(sampler.model, "gpt-6.1-sol");
+            assert_eq!(sampler.model, key);
+            assert_eq!(
+                sampler
+                    .route
+                    .as_ref()
+                    .unwrap()
+                    .wire_capabilities
+                    .responses_framing,
+                xai_grok_sampling_types::ResponsesFraming::Standard
+            );
             let mut body =
                 serde_json::json!({"store": false, "input": [], "tools": [{"type": "web_search"}]});
             xai_grok_sampler::provider::patch_responses_request(
                 &mut body,
-                sampler.model_family.as_deref(),
+                sampler.model_family,
                 sampler.reasoning_effort,
                 sampler.normalize_content_types,
                 sampler.ultra_wire_effort,
@@ -12617,6 +12768,11 @@ fn row_swap_sol_non_donor_keeps_wire_semantics() {
         ("gpt-5.6-luna", "gpt-6-luna"),
         ("gpt-5.6-sol", "gpt-6.1-sol"),
         ("gpt-5.6-sol-1m", "gpt-6.1-sol"),
+        ("gpt-5.6-terra", "gpt-6.1-terra"),
+        ("gpt-5.6-terra-1m", "gpt-6.1-terra"),
+        ("gpt-6.1-sol-1m", "gpt-6.1-sol"),
+        ("claude-opus-5.5-1m", "claude-opus-5.5"),
+        ("claude-sonnet-5.5-1m", "claude-sonnet-5.5"),
         ("grok-4.6", "grok-4.7"),
     ] {
         assert!(
@@ -12642,6 +12798,10 @@ fn row_swap_sol_non_donor_keeps_wire_semantics() {
                 assert!(
                     resolved[old].info.extra_headers.is_empty(),
                     "{old}: no removed-row header donation"
+                );
+                assert!(
+                    resolved[old].info.wire_capabilities.is_none(),
+                    "{old}: a shared wire slug cannot donate another id's policy"
                 );
             }
         }
@@ -12695,8 +12855,14 @@ fn grok_47_baked_and_live_paths_keep_class_policy() {
         Some(expected_efforts.as_slice())
     );
     assert_eq!(
-        (row.supports_search_tool, row.use_responses_lite),
-        (Some(false), None)
+        (
+            row.supports_search_tool,
+            row.wire_capabilities.as_ref().map(|w| w.responses_framing)
+        ),
+        (
+            Some(false),
+            Some(xai_grok_sampling_types::ResponsesFraming::Standard)
+        )
     );
     let offline = resolve_model_list(&cfg, None);
     for entry in [&seed["grok-4.7"], &offline["grok-4.7"]] {
@@ -12714,7 +12880,11 @@ fn grok_47_baked_and_live_paths_keep_class_policy() {
             (524_288, Some(524_288))
         );
         assert_eq!(
-            (info.api_backend.clone(), info.model_family.as_deref()),
+            (
+                info.api_backend.clone(),
+                info.model_family
+                    .map(xai_grok_sampling_types::ModelFamily::as_str)
+            ),
             (ApiBackend::Responses, Some("xai"))
         );
         assert_eq!(info.reasoning_efforts, expected_efforts);
@@ -12728,7 +12898,9 @@ fn grok_47_baked_and_live_paths_keep_class_policy() {
                 info.strict_responses_input,
                 info.supports_search_tool,
                 info.supports_backend_search,
-                info.use_responses_lite
+                info.wire_capabilities.as_ref().is_some_and(
+                    |w| w.responses_framing == xai_grok_sampling_types::ResponsesFraming::Lite
+                )
             ),
             (Some(false), false, false, false, false)
         );
@@ -12760,7 +12932,10 @@ fn grok_47_baked_and_live_paths_keep_class_policy() {
     assert_eq!(
         (
             entry.info.api_backend.clone(),
-            entry.info.model_family.as_deref()
+            entry
+                .info
+                .model_family
+                .map(xai_grok_sampling_types::ModelFamily::as_str)
         ),
         (ApiBackend::Responses, Some("xai"))
     );
@@ -12784,10 +12959,10 @@ fn grok_47_baked_and_live_paths_keep_class_policy() {
         ]
     );
     let view = model_authority_view(&cfg, "grok-4.7", &Some(prefetched), entry);
-    assert_eq!(view.api_backend.source, FieldSource::CatalogInference);
+    assert_eq!(view.api_backend.source, FieldSource::Donor);
     assert_ne!(view.context_window.source, FieldSource::Donor);
     assert_eq!(view.context_window.value, entry.info.context_window);
-    // The shared matrix exercises every tri-state, alias and config override for this eighth row.
+    // The shared matrix exercises every tri-state, alias and config override for this row.
     assert!(
         row_swap_replacement_rows()
             .iter()
@@ -12863,7 +13038,13 @@ fn grok_47_rename_retires_all_baked_donors() {
                     }
                 )
             );
-            assert_eq!(entry.info.model_family.as_deref(), Some("xai"));
+            assert_eq!(
+                entry
+                    .info
+                    .model_family
+                    .map(xai_grok_sampling_types::ModelFamily::as_str),
+                Some("xai")
+            );
         }
         let baked = crate::remote::client::baked_cap_rows();
         assert!(!baked.contains_key("grok-4.6"));
@@ -12896,9 +13077,9 @@ fn grok_47_rename_keeps_auxiliary_defaults_and_catalog_guard() {
     let defaults = ModelOverrideConfig::resolve(None, None, &raw, None);
     assert_eq!(
         crate::models::default_image_description_model(),
-        "gpt-5.6-terra"
+        "gpt-6.1-terra"
     );
-    assert_eq!(defaults.image_description.as_deref(), Some("gpt-5.6-terra"));
+    assert_eq!(defaults.image_description.as_deref(), Some("gpt-6.1-terra"));
     assert_eq!(defaults.prompt_suggestion, Pin::Unpinned);
     let cfg = row_swap_config("");
     let catalog = resolve_model_list(&cfg, None);
@@ -12909,7 +13090,7 @@ fn grok_47_rename_keeps_auxiliary_defaults_and_catalog_guard() {
                 effective_suggest_model(
                     &pin,
                     Some("grok-4.7"),
-                    Some("gpt-5.6-terra"),
+                    Some("gpt-6.1-terra"),
                     off,
                     in_catalog
                 ),
@@ -12930,7 +13111,7 @@ fn grok_47_rename_keeps_auxiliary_defaults_and_catalog_guard() {
         );
         for pin in [Pin::Env("grok-4.7".into()), Pin::Pinned("grok-4.7".into())] {
             assert_eq!(
-                effective_suggest_model(&pin, Some("gpt-5.6-terra"), None, off, in_catalog)
+                effective_suggest_model(&pin, Some("gpt-6.1-terra"), None, off, in_catalog)
                     .as_deref(),
                 Some("grok-4.7")
             );
@@ -12939,14 +13120,14 @@ fn grok_47_rename_keeps_auxiliary_defaults_and_catalog_guard() {
             effective_suggest_model(
                 &Pin::Unpinned,
                 Some("grok-4.7"),
-                Some("gpt-5.6-terra"),
+                Some("gpt-6.1-terra"),
                 off,
                 in_catalog
             )
             .as_deref(),
             Some("grok-4.7")
         );
-        for session in ["gpt-5.6-terra", "grok-4.7"] {
+        for session in ["gpt-6.1-terra", "grok-4.7"] {
             assert_eq!(
                 effective_suggest_model(&Pin::Unpinned, None, Some(session), off, in_catalog)
                     .as_deref(),
@@ -12975,7 +13156,7 @@ fn grok_47_rename_keeps_auxiliary_defaults_and_catalog_guard() {
         effective_suggest_model(
             &remote_only.prompt_suggestion,
             None,
-            Some("gpt-5.6-terra"),
+            Some("gpt-6.1-terra"),
             false,
             in_catalog
         ),
@@ -13035,7 +13216,7 @@ fn grok_47_rename_keeps_auxiliary_defaults_and_catalog_guard() {
     let alias_cfg = row_swap_config(&format!("[model.\"{alias}\"]\nmodel = '{alias}'\n"));
     let with_alias = resolve_model_list(&alias_cfg, None);
     assert_eq!(
-        effective_suggest_model(&Pin::Unpinned, None, Some("gpt-5.6-terra"), true, |key| {
+        effective_suggest_model(&Pin::Unpinned, None, Some("gpt-6.1-terra"), true, |key| {
             with_alias.contains_key(key)
         })
         .as_deref(),
@@ -13053,39 +13234,6 @@ fn grok_47_rename_keeps_auxiliary_defaults_and_catalog_guard() {
     );
 }
 
-fn grok_bake_is_historical() -> bool {
-    let entries = default_model_entries(&EndpointsConfig::default());
-    let active: Vec<_> = PRE_BAKE_SEED_KEYS
-        .into_iter()
-        .filter(|key| entries.contains_key(*key))
-        .collect();
-    let historical = match active.as_slice() {
-        ["grok-4.6"] => true,
-        [] => false,
-        _ => panic!("unexpected embedded donor intersection: {active:?}"),
-    };
-    let mut expected = vec![
-        "claude-opus-5.5",
-        "claude-opus-5.5-1m",
-        "claude-sonnet-5.5",
-        "claude-sonnet-5.5-1m",
-        "gemini-3.1-pro-preview",
-        "gemini-3.8-flash",
-        "gpt-5.6-terra",
-        "gpt-5.6-terra-1m",
-        "gpt-6-luna",
-        "gpt-6.1-sol",
-        "gpt-6.1-sol-1m",
-        if historical { "grok-4.6" } else { "grok-4.7" },
-    ];
-    expected.sort_unstable();
-    assert_eq!(
-        entries.keys().map(String::as_str).collect::<Vec<_>>(),
-        expected,
-        "historical replay and final retirement are the only accepted twelve-row states"
-    );
-    historical
-}
 fn test_model_entry(
     model: &str,
     base_url: &str,
@@ -13417,7 +13565,7 @@ fn toml_tool_search_maps_and_rejects_messages_client() {
 
     let explicit_off: toml::Value = toml::from_str(
         r#"
-            [model."gpt-5.6-terra"]
+            [model."gpt-6.1-terra"]
             tool_search = "off"
         "#,
     )
@@ -13425,10 +13573,10 @@ fn toml_tool_search_maps_and_rejects_messages_client() {
     let cfg = Config::new_from_toml_cfg(&explicit_off).expect("explicit off loads");
     let resolved = resolve_model_list(&cfg, None);
     assert_eq!(
-        resolved["gpt-5.6-terra"].info.tool_search,
+        resolved["gpt-6.1-terra"].info.tool_search,
         ToolSearchMode::Off
     );
-    assert!(!resolved["gpt-5.6-terra"].info.supports_search_tool);
+    assert!(!resolved["gpt-6.1-terra"].info.supports_search_tool);
 
     let messages_client: toml::Value = toml::from_str(
         r#"
@@ -13524,4 +13672,379 @@ fn interactions_backend_config_defaults_and_server_tools() {
         ])
     );
     assert_eq!(entry.info.tool_search, ToolSearchMode::Off);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[serial]
+async fn auth_provider_keeps_live_slots_across_disk_reads_and_sibling_updates() {
+    use xai_grok_config::LoadedConfig;
+
+    let home = tempfile::tempdir().unwrap();
+    let _home = EnvGuard::set("GROK_HOME", home.path());
+    let _managed = EnvGuard::set("GROK_MANAGED_CONFIG_PATH", home.path().join("managed.toml"));
+    let _campaign = EnvGuard::set(
+        "GROK_CAMPAIGNS_OVERRIDE",
+        r#"[{"id":"test","model":{"chat":{"context_window":12345}}}]"#,
+    );
+    let file = home.path().join("config.toml");
+    let src = r#"
+        [auth_provider.local]
+        command = "echo mint >> count; printf token"
+        [model.chat]
+        base_url = "https://chat.example"
+        auth_provider = "local"
+        [model.other]
+        base_url = "https://other.example"
+        auth_provider = "local"
+    "#;
+    std::fs::write(&file, src).unwrap();
+    let provider = |key| resolve_model_auth_facts_and_provider(key).1.unwrap();
+    let chat = provider("chat");
+    let other = provider("other");
+    assert_eq!(
+        chat.ensure_fresh_token(None).await.rotated().as_deref(),
+        Some("token")
+    );
+    LoadedConfig::load_disk_only().unwrap();
+    assert_eq!(chat.cached_token().as_deref(), Some("token"));
+    std::fs::write(&file, src.replace("other.example", "new.example")).unwrap();
+    let changed = provider("other");
+    assert_ne!(changed.scope(), other.scope());
+    assert!(!other.permits("other", "https://other.example"));
+    let reloaded = provider("chat");
+    assert_eq!(reloaded.scope(), chat.scope());
+    assert_eq!(reloaded.cached_token().as_deref(), Some("token"));
+    assert_eq!(
+        chat.ensure_fresh_token(None).await.rotated().as_deref(),
+        Some("token")
+    );
+    assert_eq!(
+        std::fs::read_to_string(home.path().join("count")).unwrap(),
+        "mint\n"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[serial]
+async fn auth_provider_inherits_only_verified_or_bundled_destinations() {
+    use xai_grok_config::LoadedConfig;
+
+    let home = tempfile::tempdir().unwrap();
+    let _home = EnvGuard::set("HOME", home.path());
+    let _default = EnvGuard::unset("GROK_HOME");
+    let _managed = EnvGuard::set("GROK_MANAGED_CONFIG_PATH", home.path().join("managed.toml"));
+    let _models = EnvGuard::unset("GROK_MODELS_BASE_URL");
+    let _list = EnvGuard::unset("GROK_MODELS_LIST_URL");
+    let _proxy = EnvGuard::unset("GROK_CLI_CHAT_PROXY_BASE_URL");
+    let _api = EnvGuard::unset("GROK_XAI_API_BASE_URL");
+    let _campaign = EnvGuard::set("GROK_CAMPAIGNS_OVERRIDE", "[]");
+    let root = home.path().join(".grok");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::create_dir(home.path().join(".git")).unwrap();
+    let file = root.join("config.toml");
+    let src = r#"
+        [auth_provider.local]
+        command = "printf token"
+        [model."grok-4.7"]
+        auth_provider = "local"
+        [model."gemini-3.8-flash"]
+        auth_provider = "local"
+        [model.custom]
+        auth_provider = "local"
+    "#;
+    std::fs::write(&file, src).unwrap();
+    let load = || Config::from_loaded_config(&LoadedConfig::load().unwrap()).unwrap();
+    let cfg = load();
+    let models = resolve_model_list(&cfg, None);
+    assert!(
+        models
+            .get("custom")
+            .unwrap()
+            .effective_auth_provider()
+            .unwrap()
+            .scope()
+            .is_none()
+    );
+    for id in ["grok-4.7", "gemini-3.8-flash"] {
+        let model = models.get(id).unwrap();
+        let provider = model.effective_auth_provider().unwrap();
+        assert!(provider.permits(id, &model.info.base_url));
+        assert_eq!(
+            provider.ensure_fresh_token(None).await.rotated().as_deref(),
+            Some("token")
+        );
+    }
+    for api in [true, false] {
+        let mut prefetched = models.clone();
+        let entry = prefetched.get_mut("grok-4.7").unwrap();
+        if api {
+            entry.api_base_url = Some("https://other.example".into());
+        } else {
+            entry.info.base_url = "https://other.example".into();
+        }
+        let resolved = resolve_model_list(&cfg, Some(prefetched));
+        let model = resolved.get("grok-4.7").unwrap();
+        assert_eq!(resolve_credentials(model, Some("session")).api_key, None);
+        assert_eq!(model.effective_auth_provider().unwrap().scope(), None);
+    }
+    let active = models
+        .get("grok-4.7")
+        .unwrap()
+        .effective_auth_provider()
+        .unwrap();
+    let _campaign = EnvGuard::set(
+        "GROK_CAMPAIGNS_OVERRIDE",
+        r#"[{"id":"test","endpoints":{"cli_chat_proxy_base_url":"https://other.example"}}]"#,
+    );
+    assert!(!load().model_commands.contains_key("grok-4.7"));
+    assert_eq!(active.cached_token(), None);
+    let native = models
+        .get("gemini-3.8-flash")
+        .unwrap()
+        .effective_auth_provider()
+        .unwrap();
+    assert_eq!(native.cached_token().as_deref(), Some("token"));
+    drop(_campaign);
+    let restored = load();
+    let _reroute = EnvGuard::set("GROK_CLI_CHAT_PROXY_BASE_URL", "https://other.example");
+    assert!(!load().model_commands.contains_key("grok-4.7"));
+    assert!(
+        !restored
+            .model_commands
+            .get("grok-4.7")
+            .unwrap()
+            .is_current()
+    );
+    drop(_reroute);
+    for key in ["models_base_url", "cli_chat_proxy_base_url"] {
+        std::fs::write(
+            &file,
+            format!("{src}\n[endpoints]\n{key} = 'https://global.example'"),
+        )
+        .unwrap();
+        let models = resolve_model_list(&load(), None);
+        let custom = models
+            .get("custom")
+            .unwrap()
+            .effective_auth_provider()
+            .unwrap();
+        assert!(custom.permits("custom", "https://global.example"), "{key}");
+    }
+    let _override = EnvGuard::set("GROK_HOME", &root);
+    assert!(load().model_commands.is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[serial]
+async fn auth_provider_only_mints_for_a_verified_global_binding() {
+    use xai_grok_login::ProviderRefreshOutcome;
+
+    async fn assert_blocked(model: &ModelEntry) {
+        let resolved = resolve_credentials(model, Some("session"));
+        assert_eq!(resolved.api_key, None);
+        assert_eq!(
+            resolved.route.unwrap().provider.auth_method,
+            ProviderAuth::Anonymous
+        );
+        let provider = model.effective_auth_provider().unwrap();
+        assert_eq!(provider.cached_token(), None);
+        assert_eq!(
+            provider.ensure_fresh_token(None).await,
+            ProviderRefreshOutcome::Unusable
+        );
+        assert_eq!(provider.recover_rejected_token("rejected").await, None);
+    }
+
+    let home = tempfile::tempdir().unwrap();
+    let _home = EnvGuard::set("GROK_HOME", dunce::canonicalize(home.path()).unwrap());
+    let _ambient = EnvGuard::set("XAI_API_KEY", "must-not-use");
+    let _no_legacy = EnvGuard::unset("GROK_CODE_XAI_API_KEY");
+    let _no_apex = EnvGuard::unset("APEX_LLM_PROXY_KEY");
+    let _no_codex = EnvGuard::unset("CODEX_LLM_PROXY_KEY");
+    let _env = EnvGuard::set("TEST_GROK_HELPER_KEY", "from-env");
+    let _login = EnvGuard::set("GROK_AUTH_PROVIDER_COMMAND", "printf from-env");
+    let _models = EnvGuard::unset("GROK_MODELS_BASE_URL");
+    let _list = EnvGuard::unset("GROK_MODELS_LIST_URL");
+    let _overlay = EnvGuard::unset("GROK_CONFIG");
+    let _path = EnvGuard::unset("GROK_CONFIG_PATH");
+    let _managed = EnvGuard::set("GROK_MANAGED_CONFIG_PATH", home.path().join("managed.toml"));
+    let file = home.path().join("config.toml");
+    let counter = home.path().join("count");
+    let src = r#"
+        [endpoints]
+        default_env_key = "XAI_API_KEY"
+        [auth_provider.named]
+        command = "echo named >> count; printf named"
+        [model_providers.gateway]
+        base_url = "https://gateway.example/v1"
+        [model_providers.gateway.auth]
+        command = "/bin/sh"
+        args = ["-c", "echo inline >> count; printf inline"]
+        [model.chat]
+        base_url = "https://gateway.example/v1"
+        auth_provider = "named"
+        [model.second]
+        base_url = "https://other.example/v1"
+        auth_provider = "named"
+        [model.static-key]
+        base_url = "https://gateway.example/v1"
+        auth_provider = "named"
+        api_key = "static"
+        [model.env-key]
+        base_url = "https://gateway.example/v1"
+        auth_provider = "named"
+        env_key = "TEST_GROK_HELPER_KEY"
+        [model.inline]
+        model_provider = "gateway"
+    "#;
+    let load = || {
+        let loaded = xai_grok_config::LoadedConfig::load().unwrap();
+        let cfg = Config::from_loaded_config(&loaded).unwrap();
+        assert!(!cfg.grok_com_config.has_external_provider());
+        resolve_model_list(&cfg, None)
+    };
+    std::fs::write(&file, src).unwrap();
+    let raw = Config::new_from_toml_cfg(&toml::from_str(src).unwrap()).unwrap();
+    let raw_models = resolve_model_list(&raw, None);
+    let models = load();
+    for (key, token) in [("chat", "named"), ("inline", "inline")] {
+        let model = models.get(key).unwrap();
+        let provider = model.effective_auth_provider().unwrap();
+        assert_eq!(
+            provider.ensure_fresh_token(None).await.rotated().as_deref(),
+            Some(token)
+        );
+        assert_eq!(
+            resolve_credentials(model, Some("session"))
+                .api_key
+                .as_deref(),
+            Some(token)
+        );
+        assert_eq!(provider.recover_rejected_token(token).await, None);
+        assert_blocked(raw_models.get(key).unwrap()).await;
+    }
+    assert_eq!(
+        models
+            .get("second")
+            .unwrap()
+            .effective_auth_provider()
+            .unwrap()
+            .cached_token(),
+        None
+    );
+    for (key, token) in [("static-key", "static"), ("env-key", "from-env")] {
+        let model = models.get(key).unwrap();
+        assert!(model.effective_auth_provider().is_none());
+        assert_eq!(
+            model
+                .auth_provider
+                .as_ref()
+                .unwrap()
+                .ensure_fresh_token(None)
+                .await,
+            ProviderRefreshOutcome::Unusable
+        );
+        assert_eq!(
+            resolve_credentials(model, Some("session"))
+                .api_key
+                .as_deref(),
+            Some(token)
+        );
+    }
+    let original = models
+        .get("chat")
+        .unwrap()
+        .effective_auth_provider()
+        .unwrap();
+    let restored = load();
+    assert_eq!(
+        restored
+            .get("chat")
+            .unwrap()
+            .effective_auth_provider()
+            .unwrap()
+            .cached_token()
+            .as_deref(),
+        Some("named")
+    );
+    let serialized = serde_json::to_string(original).unwrap();
+    let revived: xai_grok_login::AuthProviderRef = serde_json::from_str(&serialized).unwrap();
+    assert_eq!(revived.cached_token(), None);
+    assert_eq!(
+        revived.ensure_fresh_token(None).await,
+        ProviderRefreshOutcome::Unusable
+    );
+
+    std::fs::write(&file, "[invalid").unwrap();
+    assert!(xai_grok_config::LoadedConfig::load().is_err());
+    assert_eq!(original.cached_token(), None);
+    assert_eq!(
+        original.ensure_fresh_token(None).await,
+        ProviderRefreshOutcome::Unusable
+    );
+    std::fs::write(&file, src).unwrap();
+    let reloaded = load();
+    assert_eq!(
+        reloaded
+            .get("chat")
+            .unwrap()
+            .effective_auth_provider()
+            .unwrap()
+            .cached_token(),
+        None
+    );
+
+    std::fs::remove_file(&file).unwrap();
+    let pending = reloaded
+        .get("chat")
+        .unwrap()
+        .effective_auth_provider()
+        .unwrap();
+    assert_eq!(
+        pending.ensure_fresh_token(None).await,
+        ProviderRefreshOutcome::Unusable
+    );
+    std::fs::write(home.path().join("managed.toml"), src).unwrap();
+    assert_blocked(load().get("chat").unwrap()).await;
+    std::fs::remove_file(home.path().join("managed.toml")).unwrap();
+    for (model, input) in [
+        (
+            "chat",
+            src.replace(
+                "echo named >> count; printf named",
+                "$GROK_AUTH_PROVIDER_COMMAND",
+            ),
+        ),
+        (
+            "chat",
+            src.replace(
+                "command = \"echo named >> count; printf named\"",
+                "command = \"\"",
+            ),
+        ),
+        (
+            "inline",
+            format!(
+                "{src}\n[auth_provider.\"model_provider:gateway\"]\ncommand='echo collision >> count'"
+            ),
+        ),
+    ] {
+        std::fs::write(&file, input).unwrap();
+        assert_blocked(load().get(model).unwrap()).await;
+    }
+    std::fs::write(&file, src).unwrap();
+    crate::test_support::set_unix_mode(&file, 0o660);
+    assert_blocked(load().get("chat").unwrap()).await;
+    crate::test_support::set_unix_mode(&file, 0o600);
+    std::fs::rename(&file, home.path().join("other.toml")).unwrap();
+    std::os::unix::fs::symlink("other.toml", &file).unwrap();
+    assert_blocked(load().get("chat").unwrap()).await;
+    std::fs::remove_file(&file).unwrap();
+    std::fs::rename(home.path().join("other.toml"), &file).unwrap();
+    std::fs::create_dir(home.path().join(".git")).unwrap();
+    assert_blocked(load().get("chat").unwrap()).await;
+    assert_eq!(std::fs::read_to_string(counter).unwrap(), "named\ninline\n");
 }

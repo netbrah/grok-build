@@ -736,6 +736,7 @@ pub(crate) const DEFAULT_CONTEXT_WINDOW: u64 = 256_000;
 /// contributes nothing and the pre-cut last resort stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BakedCapRow {
+    pub tool_search: Option<xai_grok_sampling_types::ToolSearchMode>,
     pub supports_search_tool: Option<bool>,
     pub context_window: Option<std::num::NonZeroU64>,
     pub max_completion_tokens: Option<u32>,
@@ -745,6 +746,7 @@ pub struct BakedCapRow {
 /// generated proxy-named aliases). No fold may enter the table.
 pub(crate) fn baked_cap_row_from_entry(row: &crate::models::DefaultModelEntry) -> BakedCapRow {
     BakedCapRow {
+        tool_search: row.tool_search,
         supports_search_tool: row.supports_search_tool,
         context_window: row
             .context_window
@@ -829,7 +831,8 @@ pub(crate) fn parse_remote_model_value(
     let model_family = get_string(obj, "modelFamily")
         .or_else(|| get_string(obj, "model_family"))
         .or_else(|| meta.and_then(|m| get_string(m, "modelFamily")))
-        .or_else(|| meta.and_then(|m| get_string(m, "model_family")));
+        .or_else(|| meta.and_then(|m| get_string(m, "model_family")))
+        .map(xai_grok_sampling_types::ModelFamily::from);
     // MA-3 (spec Q1.2/F-b): the proxy catalog carries no capability field
     // today, so this stays None in practice; the parse seam is in place for
     // a future catalog `multiAgentV2`, mirroring the `modelFamily` read.
@@ -849,11 +852,19 @@ pub(crate) fn parse_remote_model_value(
         .get("supportsSearchTool")
         .or_else(|| obj.get("supports_search_tool"))
         .and_then(|v| v.as_bool());
-    let use_responses_lite = obj
-        .get("useResponsesLite")
-        .or_else(|| obj.get("use_responses_lite"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
+    if obj.contains_key("useResponsesLite") || obj.contains_key("use_responses_lite") {
+        tracing::warn!("ignoring retired use_responses_lite field in model feed");
+    }
+    let wire_capabilities = match obj
+        .get("wireCapabilities")
+        .or_else(|| obj.get("wire_capabilities"))
+    {
+        Some(value) => Some(
+            serde_json::from_value::<xai_grok_sampling_types::WireCapabilities>(value.clone())
+                .ok()?,
+        ),
+        None => None,
+    };
     let base_url = get_string(obj, "baseUrl")
         .or_else(|| get_string(obj, "base_url"))
         .unwrap_or_else(|| default_base_url.to_owned());
@@ -931,6 +942,21 @@ pub(crate) fn parse_remote_model_value(
             "client" => Some(xai_grok_sampling_types::ToolSearchMode::Client),
             _ => None,
         });
+    if let (Some(wire), Some(backend)) = (&wire_capabilities, &feed_api_backend) {
+        wire.validate(backend).ok()?;
+    }
+    let explicit_tool_search = explicit_tool_search.or_else(|| {
+        if observed_search_tool.is_some() {
+            return None;
+        }
+        wire_capabilities
+            .as_ref()
+            .map(|w| w.tool_search)
+            .or_else(|| baked_row.and_then(|row| row.tool_search))
+    });
+    let backend_search = wire_capabilities
+        .as_ref()
+        .is_some_and(|w| w.hosted_tools.backend_search);
     let tool_search = explicit_tool_search.unwrap_or_else(|| {
         xai_grok_sampling_types::ToolSearchMode::from_legacy_flag(
             supports_search_tool,
@@ -982,7 +1008,7 @@ pub(crate) fn parse_remote_model_value(
         strict_responses_input,
         supports_search_tool,
         tool_search,
-        use_responses_lite,
+        wire_capabilities,
         normalize_content_types: false,
         base_url,
         name,
@@ -1080,7 +1106,7 @@ pub(crate) fn parse_remote_model_value(
             .or_else(|| obj.get("supports_backend_search"))
             .or_else(|| meta.and_then(|m| m.get("supportsBackendSearch")))
             .and_then(|v| v.as_bool())
-            .unwrap_or(false),
+            .unwrap_or(backend_search),
         compactions_remaining: obj
             .get("compactionsRemaining")
             .or_else(|| obj.get("compactions_remaining"))

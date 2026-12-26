@@ -61,6 +61,11 @@ impl Middleware for AuthRetryMiddleware {
         extensions: &mut http::Extensions,
         next: Next<'_>,
     ) -> Result<Response, Error> {
+        if !self.credentials.permits_destination(req.url().as_str()) {
+            return Err(Error::middleware(std::io::Error::other(
+                "credential provider refused this destination",
+            )));
+        }
         if let Some(ref token) = self.credentials.snapshot().token {
             apply_auth_header(&mut req, token, extensions);
         }
@@ -87,6 +92,9 @@ impl Middleware for AuthRetryMiddleware {
             let Some(mut retry) = backup.try_clone() else {
                 break;
             };
+            if !self.credentials.permits_destination(retry.url().as_str()) {
+                break;
+            }
             apply_auth_header(&mut retry, token, extensions);
             last_resp = next.clone().run(retry, extensions).await?;
             if last_resp.status() != StatusCode::UNAUTHORIZED {
@@ -109,6 +117,7 @@ mod tests {
     struct MockProvider {
         token: Mutex<Option<String>>,
         refresh_result: bool,
+        permitted_refreshes: u32,
         refresh_count: Mutex<u32>,
     }
 
@@ -117,6 +126,7 @@ mod tests {
             Self {
                 token: Mutex::new(token.map(|s| s.to_owned())),
                 refresh_result,
+                permitted_refreshes: u32::MAX,
                 refresh_count: Mutex::new(0),
             }
         }
@@ -134,6 +144,10 @@ mod tests {
 
     #[async_trait::async_trait]
     impl AuthCredentialProvider for MockProvider {
+        fn permits_destination(&self, _url: &str) -> bool {
+            self.refresh_count() < self.permitted_refreshes
+        }
+
         fn snapshot(&self) -> CredentialSnapshot {
             CredentialSnapshot {
                 token: self.token.lock().unwrap().clone(),
@@ -154,6 +168,31 @@ mod tests {
         ClientBuilder::new(reqwest::Client::new())
             .with(AuthRetryMiddleware::new(provider, max_retries))
             .build()
+    }
+
+    #[tokio::test]
+    async fn provider_refusal_stops_initial_request_and_retry() {
+        for limit in [0, 1] {
+            let mut server = mockito::Server::new_async().await;
+            let route = server
+                .mock("GET", "/")
+                .with_status(401)
+                .expect(limit as usize)
+                .create_async()
+                .await;
+            let mut provider = MockProvider::new(Some("test"), true);
+            provider.permitted_refreshes = limit;
+            let provider = Arc::new(provider);
+            let client = build_client(provider.clone(), 1).await;
+            let response = client.get(server.url()).send().await;
+            if limit == 0 {
+                assert!(response.is_err());
+            } else {
+                assert_eq!(response.unwrap().status(), StatusCode::UNAUTHORIZED);
+            }
+            assert_eq!(provider.refresh_count(), limit);
+            route.assert_async().await;
+        }
     }
 
     #[tokio::test]

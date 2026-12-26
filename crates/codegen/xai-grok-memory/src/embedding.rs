@@ -26,6 +26,7 @@ pub trait EmbeddingProvider: Send + Sync {
 
 /// API-based embedding provider using an OpenAI-compatible embeddings endpoint.
 pub struct ApiEmbeddingProvider {
+    route: xai_grok_shell_base::provider::ProviderConfig,
     api_base: String,
     model: String,
     dimensions: usize,
@@ -41,6 +42,7 @@ impl ApiEmbeddingProvider {
         client: reqwest_middleware::ClientWithMiddleware,
     ) -> Self {
         Self {
+            route: xai_grok_shell_base::provider::ProviderConfig::utility(&api_base, false),
             api_base,
             model,
             dimensions,
@@ -58,6 +60,12 @@ impl ApiEmbeddingProvider {
         Some(Self::new(api_base, model, config.dimensions, client))
     }
 
+    pub(super) fn with_session_auth(mut self, session: bool) -> Self {
+        self.route =
+            xai_grok_shell_base::provider::ProviderConfig::utility(&self.api_base, session);
+        self
+    }
+
     pub fn from_session(
         config: &xai_grok_config_types::MemoryEmbeddingConfig,
         proxy_base_url: String,
@@ -71,7 +79,7 @@ impl ApiEmbeddingProvider {
 pub(super) fn build_middleware_client(
     credentials: std::sync::Arc<dyn xai_grok_auth::AuthCredentialProvider>,
 ) -> reqwest_middleware::ClientWithMiddleware {
-    xai_grok_http::with_auth_retry(xai_grok_http::shared_client(), credentials)
+    xai_grok_http::with_auth_retry(xai_grok_http::credentialed_client(), credentials)
 }
 
 fn build_static_middleware_client(
@@ -129,9 +137,20 @@ impl EmbeddingProvider for ApiEmbeddingProvider {
 
                 let request = xai_grok_http::shared_client()
                     .post(format!("{}/embeddings", self.api_base))
-                    .json(&body_json)
-                    .header("X-XAI-Token-Auth", "xai-grok-cli")
-                    .header("x-grok-client-version", xai_grok_version::VERSION);
+                    .json(&body_json);
+                let mut request = request;
+                if self
+                    .route
+                    .permits_header("x-xai-token-auth", &self.api_base)
+                {
+                    request = request.header("X-XAI-Token-Auth", "xai-grok-cli");
+                }
+                if self
+                    .route
+                    .permits_header("x-grok-client-version", &self.api_base)
+                {
+                    request = request.header("x-grok-client-version", xai_grok_version::VERSION);
+                }
 
                 let req = match request.build() {
                     Ok(r) => r,

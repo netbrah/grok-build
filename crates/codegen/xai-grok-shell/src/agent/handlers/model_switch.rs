@@ -62,10 +62,13 @@ pub(crate) async fn apply(
     let previous_model_id = handle.model_id.0.clone();
     let is_family_switch = {
         let models = agent.models_manager.models();
-        let old_family = config::find_model_by_id(&models, &previous_model_id)
-            .and_then(|e| e.info.model_family.as_deref());
+        let old_family = config::find_model_by_id(&models, &previous_model_id).and_then(|e| {
+            e.info
+                .model_family
+                .map(xai_grok_sampling_types::ModelFamily::as_str)
+        });
         matches!(
-            (old_family, model.info().model_family.as_deref()),
+            (old_family, model.info().model_family.map(xai_grok_sampling_types::ModelFamily::as_str)),
             (Some(a), Some(b)) if a != b
         )
     };

@@ -56,6 +56,9 @@ pub(super) async fn dispatch_observed(
         xai_tool_protocol::ToolCallId::new(prepared.tool_call_id.0.as_ref())
             .unwrap_or_else(|_| xai_tool_protocol::ToolCallId::new_v7()),
     );
+    if let Some(approval) = &prepared.approval {
+        ctx.insert(approval.clone());
+    }
     ctx.insert(origin);
     ctx.insert(slot);
     workspace_ops

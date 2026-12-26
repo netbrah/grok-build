@@ -19,6 +19,7 @@ use crate::util::config::RemoteSettings;
 pub struct MediaToolCredentials {
     /// `None`: the per-request provider is the only source, so a foreign login never reaches the client.
     pub static_bearer: Option<String>,
+    pub uses_session_token: bool,
     /// Always `false` for a foreign-issuer login: that account is metered by its own gate, not SuperGrok.
     pub tier_restricted: bool,
 }
@@ -58,8 +59,11 @@ pub fn load_media_tool_config(
 pub fn image_gen_config(cfg: &Config, credentials: &MediaToolCredentials) -> ImageGenConfig {
     let base_url = cfg.endpoints.xai_api_base_url.clone();
     ImageGenConfig::Enabled {
-        api_key: credentials.static_bearer.clone(),
-        extra_headers: media_headers(cfg, &base_url),
+        api_key: credentials
+            .static_bearer
+            .clone()
+            .filter(|_| crate::util::is_xai_api_bearer_url(&base_url)),
+        extra_headers: media_headers(cfg, &base_url, credentials.uses_session_token),
         base_url,
         image_gen_enabled: cfg.resolve_image_gen().value,
         image_edit_enabled: cfg.resolve_image_edit().value,
@@ -85,8 +89,11 @@ pub fn video_gen_config(cfg: &Config, credentials: &MediaToolCredentials) -> Vid
     }
     let base_url = cfg.endpoints.xai_api_base_url.clone();
     VideoGenConfig::Enabled {
-        api_key: credentials.static_bearer.clone(),
-        extra_headers: media_headers(cfg, &base_url),
+        api_key: credentials
+            .static_bearer
+            .clone()
+            .filter(|_| crate::util::is_xai_api_bearer_url(&base_url)),
+        extra_headers: media_headers(cfg, &base_url, credentials.uses_session_token),
         base_url,
         zdr_video_output_s3: zdr_video_output_s3.map(Box::new),
         tier_restricted: credentials.tier_restricted,
@@ -94,17 +101,21 @@ pub fn video_gen_config(cfg: &Config, credentials: &MediaToolCredentials) -> Vid
     }
 }
 
-fn media_headers(cfg: &Config, base_url: &str) -> indexmap::IndexMap<String, String> {
+fn media_headers(
+    cfg: &Config,
+    base_url: &str,
+    session: bool,
+) -> indexmap::IndexMap<String, String> {
     let version = cfg
         .client_version
-        .clone()
-        .unwrap_or_else(|| xai_grok_version::VERSION.to_owned());
+        .as_deref()
+        .unwrap_or(xai_grok_version::VERSION);
     let mut headers = indexmap::IndexMap::new();
     headers.insert("user-agent".to_owned(), format!("xai-grok-build/{version}"));
     inject_proxy_headers(
         &mut headers,
-        cfg.client_version.as_deref(),
-        cfg.endpoints.alpha_test_key.as_deref(),
+        Some(version),
+        &xai_grok_shell_base::provider::ProviderConfig::utility(base_url, session),
         base_url,
     );
     headers

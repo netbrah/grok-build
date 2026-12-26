@@ -29,10 +29,8 @@ impl AuthBackend for GrokAuthBackend {
         true
     }
 
-    /// Some customers run their own gateway and sign in there with the session xAI issued them, so a list of allowed hosts would lock them out.
-    /// The models cache stops one backend's models from being used by another: it remembers the URL each entry came from and ignores the rest.
-    fn may_receive_session(&self, _url: &str) -> bool {
-        true
+    fn may_receive_session(&self, url: &str) -> bool {
+        xai_grok_shell_base::util::is_xai_api_bearer_url(url)
     }
 
     fn login_host(&self, config: &GrokComConfig) -> String {
@@ -61,7 +59,7 @@ impl AuthBackend for GrokAuthBackend {
     fn refresher(
         &self,
         manager: Arc<AuthManager>,
-        auth_provider_command: Option<String>,
+        auth_provider_command: Option<crate::LoginCommand>,
         diagnostic_uploader: Option<DiagnosticUploader>,
     ) -> Arc<dyn TokenRefresher> {
         match auth_provider_command {

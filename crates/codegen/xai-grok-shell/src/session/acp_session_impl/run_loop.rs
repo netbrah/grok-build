@@ -12,24 +12,29 @@ pub(super) fn yolo_toggle_report(was: bool, actual: bool) -> Option<bool> {
 }
 
 impl SessionActor {
-    /// `SessionCommand::OverrideModelName`. Re-derives `responses_dialect` from the
-    /// new id's catalog family. Does not re-read `tool_search` (pre-existing, out of F2).
+    /// Rebind the endpoint, credential and provider policy in a single actor update.
     pub(super) async fn apply_override_model_name(
         &self,
         model_name: String,
         extra_headers: indexmap::IndexMap<String, String>,
         context_window: Option<std::num::NonZeroU64>,
     ) {
-        let Some(mut cfg) = self.chat_state_handle.get_sampling_config().await else {
+        let Some(captured) = self.chat_state_handle.capture_transport_binding().await else {
             return;
         };
+        let mut binding = match self.transport_for_model(&captured, &model_name) {
+            Ok(Some(binding)) => binding,
+            Ok(None) => captured.clone(),
+            Err(()) => return,
+        };
+        let cfg = &mut binding.config;
         tracing::info!(
             target: SESSION_LOG,
             session_id = %self.session_info.id,
-            old_model = %cfg.model,
+            old_model = %captured.config.model,
             new_model = %model_name,
             extra_header_count = extra_headers.len(),
-            old_context_window = cfg.context_window.get(),
+            old_context_window = captured.config.context_window.get(),
             new_context_window = ?context_window.map(|cw| cw.get()),
             "OVERRIDE_MODEL: changing model name in sampling config"
         );
@@ -40,32 +45,20 @@ impl SessionActor {
             .model_supports_search_tool(model_name.as_str());
         cfg.responses_dialect = Some(
             xai_grok_sampling_types::ResponsesReplayDialect::for_model_family(
-                self.models_manager
-                    .model_family(model_name.as_str())
-                    .as_deref(),
+                self.models_manager.model_family(model_name.as_str()),
             ),
         );
+        cfg.tool_search = self.models_manager.model_tool_search(&model_name);
+        cfg.tool_search_variants = self.models_manager.model_tool_search_variants(&model_name);
         cfg.extra_headers.extend(extra_headers);
         if let Some(cw) = context_window
             && self.compaction.context_window_override.is_none()
         {
             cfg.context_window = cw;
         }
-        self.chat_state_handle.update_sampling_config(cfg);
-
-        let existing = self.chat_state_handle.get_credentials().await;
-        if let Some(r) = crate::agent::config::try_resolve_model_credentials(
-            model_name.as_str(),
-            existing.api_key.as_deref(),
-        ) {
-            self.chat_state_handle
-                .update_credentials(xai_chat_state::Credentials {
-                    api_key: r.api_key,
-                    auth_type: r.auth_type,
-                    alpha_test_key: existing.alpha_test_key,
-                    client_version: existing.client_version,
-                });
-        }
+        self.chat_state_handle
+            .replace_expected_transport_binding(captured, binding)
+            .await;
         self.invalidate_model_auth_memo();
     }
 }

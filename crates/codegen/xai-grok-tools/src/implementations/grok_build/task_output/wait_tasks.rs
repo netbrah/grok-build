@@ -22,6 +22,16 @@ use xai_tool_types::{MultiTaskOutputResult, TaskOutputOutput, WaitMode, WaitTask
 pub struct WaitTasksTool;
 
 impl crate::types::tool_metadata::ToolMetadata for WaitTasksTool {
+    crate::tool_contract! {
+        input_schema: Self,
+        llm_input_schema: Versioned,
+        side_effects: Read,
+        replay_policy: Never,
+        turn_scope: OtherAgent,
+        concurrency: ReadShared,
+        surface_policy: Configured,
+    }
+
     fn kind(&self) -> ToolKind {
         ToolKind::WaitTasksAction
     }

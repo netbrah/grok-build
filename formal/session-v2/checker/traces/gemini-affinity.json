@@ -1,0 +1,14 @@
+{
+  "model": "BindingReplay",
+  "events": [
+    {"op": "gemini", "block_hash": "g", "sent": true,
+     "source_affinity": {"provider_id": "Google", "wire": "GenerateContent", "endpoint_origin": "public", "wire_model_id": "Pro", "account_scope": "team", "enc_affinity_pin": "key1", "responses_framing": "standard", "thinking_enabled": true, "replay_affecting_betas": []},
+     "target_affinity": {"provider_id": "Google", "wire": "GenerateContent", "endpoint_origin": "public", "wire_model_id": "Pro", "account_scope": "team", "enc_affinity_pin": "key1", "responses_framing": "standard", "thinking_enabled": true, "replay_affecting_betas": []}},
+    {"op": "gemini", "block_hash": "g", "sent": false,
+     "source_affinity": {"provider_id": "Google", "wire": "GenerateContent", "endpoint_origin": "public", "wire_model_id": "Pro", "account_scope": "team", "enc_affinity_pin": "key1", "responses_framing": "standard", "thinking_enabled": true, "replay_affecting_betas": []},
+     "target_affinity": {"provider_id": "Google", "wire": "GenerateContent", "endpoint_origin": "public", "wire_model_id": "Pro", "account_scope": "other", "enc_affinity_pin": "key1", "responses_framing": "standard", "thinking_enabled": true, "replay_affecting_betas": []}},
+    {"op": "gemini", "block_hash": "g", "sent": false,
+     "source_affinity": {"provider_id": "Google", "wire": "GenerateContent", "endpoint_origin": "public", "wire_model_id": "Pro", "account_scope": "team", "enc_affinity_pin": "key1", "responses_framing": "standard", "thinking_enabled": true, "replay_affecting_betas": []},
+     "target_affinity": {"provider_id": "Google", "wire": "GenerateContent", "endpoint_origin": "public", "wire_model_id": "Pro", "account_scope": "team", "enc_affinity_pin": "key2", "responses_framing": "standard", "thinking_enabled": true, "replay_affecting_betas": []}}
+  ]
+}

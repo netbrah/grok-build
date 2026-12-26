@@ -246,7 +246,7 @@ impl SessionTokenAuthGate {
             is_session_based: auth_method_id
                 .is_some_and(crate::agent::auth_method::is_session_based_method),
             model_byok,
-            endpoint_is_first_party: crate::util::is_xai_api_url(base_url),
+            endpoint_is_first_party: crate::util::is_xai_api_bearer_url(base_url),
         }
     }
 
@@ -783,7 +783,7 @@ impl SessionActor {
         let mut position = 0;
         let mut positions = Vec::new();
         request.tools.retain(|_| {
-            let bridge = is_bridge(selected[position]);
+            let bridge = is_bridge(*selected.get(position).expect("selected kind per tool"));
             position += 1;
             if !bridge {
                 positions.push(position - 1);
@@ -1255,11 +1255,23 @@ impl SessionActor {
         self.model_auth_state(model_id).0
     }
 
-    pub(super) fn model_auth_provider(
+    fn model_auth_provider(
         &self,
-        model_id: &str,
+        captured: &xai_chat_state::RequestTransportBinding,
     ) -> Option<xai_grok_login::AuthProviderRef> {
-        self.model_auth_state(model_id).1
+        if let Some(scope) = captured
+            .credentials
+            .route
+            .as_ref()
+            .and_then(|route| route.helper_scope.as_ref())
+        {
+            let (_, provider) =
+                crate::agent::config::resolve_model_auth_facts_and_provider(&scope.model_key);
+            return provider.filter(|p| p.scope().as_ref() == Some(scope));
+        }
+        self.model_auth_state(&captured.config.model)
+            .1
+            .filter(|p| !p.requires_reload())
     }
 
     /// Drop the memoized per-model auth state; see [`Self::model_auth_memo`] for why each model/credential chokepoint must call this.
@@ -1267,7 +1279,7 @@ impl SessionActor {
         self.model_auth_memo.replace(None);
     }
 
-    /// Reads and populates [`Self::model_auth_memo`]; a fresh `Unknown` falls back to the last definite entry (see the field's contract).
+    /// Retain definite non-command auth facts. A command binding always needs a fresh load.
     fn model_auth_state(
         &self,
         model_id: &str,
@@ -1280,6 +1292,7 @@ impl SessionActor {
         if let Some(memo) = self.model_auth_memo.borrow().as_ref()
             && memo.model_id == model_id
             && memo.facts.byok != ModelByok::Unknown
+            && memo.provider.as_ref().is_none_or(|p| !p.requires_reload())
         {
             return (memo.facts, memo.provider.clone());
         }
@@ -1288,9 +1301,11 @@ impl SessionActor {
         if fresh.byok == ModelByok::Unknown {
             if let Some(memo) = self.model_auth_memo.borrow().as_ref()
                 && memo.model_id == model_id
+                && memo.provider.is_none()
             {
-                return (memo.facts, memo.provider.clone());
+                return (memo.facts, None);
             }
+            self.invalidate_model_auth_memo();
             return (fresh, provider);
         }
         *self.model_auth_memo.borrow_mut() = Some(ModelAuthMemo {
@@ -1299,6 +1314,13 @@ impl SessionActor {
             provider: provider.clone(),
         });
         (fresh, provider)
+    }
+
+    fn uses_command(binding: &xai_chat_state::RequestTransportBinding) -> bool {
+        binding.credentials.route.as_ref().is_some_and(|route| {
+            route.provider.auth_method == xai_grok_shell_base::provider::AuthMethod::ExecCommand
+                && route.provider.matches_endpoint(&binding.config.base_url)
+        })
     }
 
     /// The single writer of a provider mint/rotation into chat-state credentials.
@@ -1321,6 +1343,9 @@ impl SessionActor {
         model_id: &str,
         captured: &xai_chat_state::RequestTransportBinding,
     ) -> Option<String> {
+        if !provider.permits(model_id, &captured.config.base_url) {
+            return None;
+        }
         match provider.ensure_fresh_token(current_key).await {
             xai_grok_login::ProviderRefreshOutcome::Rotated(new_key) => {
                 tracing::info!(
@@ -1365,6 +1390,11 @@ impl SessionActor {
         provider: &xai_grok_login::AuthProviderRef,
         captured: &mut xai_chat_state::RequestTransportBinding,
     ) -> bool {
+        if !provider.permits(&captured.config.model, &captured.config.base_url)
+            || (provider.requires_reload() && !Self::uses_command(captured))
+        {
+            return false;
+        }
         let rejected_key = captured.credentials.api_key.clone();
         let recovered = match rejected_key {
             Some(ref rejected_key) => provider.recover_rejected_token(rejected_key).await,
@@ -1468,6 +1498,11 @@ impl SessionActor {
         let gate = self.auth_gate(&cfg.model, &cfg.base_url);
         self.log_auth_gate_unknown("reconstruct_full_config", gate, &cfg.base_url);
         if gate.active()
+            && binding
+                .credentials
+                .route
+                .as_ref()
+                .is_none_or(|route| route.provider.allows_session(&cfg.base_url))
             && let Some(am) = self.auth_manager.as_ref()
         {
             #[cfg(test)]
@@ -1554,47 +1589,11 @@ impl SessionActor {
 
         let cfg = binding.config.clone();
         let creds = binding.credentials.clone();
-        let model_family = {
-            let models = self.models_manager.models();
-            crate::agent::remote_config::resolve_catalog_key(
-                &models,
-                &acp::ModelId::new(cfg.model.clone()),
-            )
-            .and_then(|catalog_id| {
-                models
-                    .get(catalog_id.0.as_ref())
-                    .and_then(|entry| entry.info.model_family.clone())
-            })
-        };
-        // REPLAY-1 gate: per-model strict-input-schema flag (same catalog read as the family above).
-        let strict_responses_input = {
-            let models = self.models_manager.models();
-            crate::agent::remote_config::resolve_catalog_key(
-                &models,
-                &acp::ModelId::new(cfg.model.clone()),
-            )
-            .and_then(|catalog_id| {
-                models
-                    .get(catalog_id.0.as_ref())
-                    .map(|entry| entry.info.strict_responses_input)
-            })
-            .unwrap_or(false)
-        };
-        // apex-ayl.77 E2 R-B: per-model named opt-in flag (same catalog read
-        // as the strict-input gate above; absent row = false = status quo).
-        let normalize_content_types = {
-            let models = self.models_manager.models();
-            crate::agent::remote_config::resolve_catalog_key(
-                &models,
-                &acp::ModelId::new(cfg.model.clone()),
-            )
-            .and_then(|catalog_id| {
-                models
-                    .get(catalog_id.0.as_ref())
-                    .map(|entry| entry.info.normalize_content_types)
-            })
-            .unwrap_or(false)
-        };
+        let route =
+            crate::agent::config::captured_route(&creds, &cfg, &self.models_manager.models());
+        let model_family = route.model_family;
+        let strict_responses_input = route.strict_responses_input;
+        let normalize_content_types = route.normalize_content_types;
         let model_facts = self.model_auth_facts(cfg.model.as_str());
         // Gate on the stable session classifier, not `creds.auth_type`; see `crate::agent::auth_method::session_token_auth_gate`
         // `cfg.base_url` keeps an `Unknown` BYOK status refreshable against first-party xAI hosts
@@ -1602,7 +1601,8 @@ impl SessionActor {
         let auth_method = self.auth_method_id.load();
         let gate =
             SessionTokenAuthGate::new(auth_method.as_deref(), model_facts.byok, &cfg.base_url);
-        let use_bearer_resolver = gate.active();
+        let session_allowed = route.provider.allows_session(&cfg.base_url);
+        let use_bearer_resolver = gate.active() && session_allowed;
         // Session path: only seed a wire-valid AT
         // Hard-expired keys must not land in default headers when the resolver has nothing to stamp
         let api_key = if use_bearer_resolver {
@@ -1613,13 +1613,15 @@ impl SessionActor {
                 .filter(|_| ActiveAuthBackend::default().is_xai_authority())
                 .and_then(|am| am.current_wire_valid().map(|a| a.key))
         } else {
-            creds.api_key
+            creds.api_key.filter(|_| {
+                creds.auth_type != xai_chat_state::AuthType::SessionToken || session_allowed
+            })
         };
-        let auth_scheme = model_facts.auth_scheme;
+        let auth_scheme = route.provider.auth_scheme;
         let mut extra_headers = cfg.extra_headers;
-        crate::agent::config::inject_url_derived_headers(
+        crate::agent::config::inject_route_headers(
             &mut extra_headers,
-            creds.alpha_test_key.as_deref(),
+            &route.provider,
             &cfg.base_url,
         );
         let compaction_at_tokens = self.compaction_at_tokens.get();
@@ -1648,12 +1650,13 @@ impl SessionActor {
             }
         }
         let extra_response_includes = crate::agent::config::response_include_extensions(
-            self.supports_backend_search.get(),
+            &route,
             &cfg.api_backend,
             &cfg.base_url,
         );
-        let request_compression = crate::util::config::request_compression_for_url(&cfg.base_url);
+        let request_compression = crate::util::config::resolve_compression(&route, &cfg.base_url);
         let sampler_config = SamplingConfig {
+            route: Some(route),
             api_key,
             base_url: cfg.base_url,
             mtls_cert_dir: cfg.mtls_cert_dir,
@@ -1663,7 +1666,7 @@ impl SessionActor {
             top_p: cfg.top_p,
             api_backend: cfg.api_backend,
             auth_scheme,
-            uses_session_token: use_bearer_resolver,
+            uses_session_token: session_allowed,
             request_compression,
             extra_headers,
             conversation_group_id: cfg.conversation_group_id,
@@ -2311,14 +2314,19 @@ impl SessionActor {
         // The provider is resolved before the eligibility check so its warnings stay quiet for a 401 that 4c handles
         let auth_provider =
             if matches!(error.kind, SamplingErrorKind::Auth) || error.status_code == Some(401) {
-                self.model_auth_provider(&failed_model_id)
+                self.model_auth_provider(request_binding)
             } else {
                 None
             };
 
         let auth_recovery_eligible = matches!(error.kind, SamplingErrorKind::Auth) && {
             let gate = self.auth_gate(&failed_model_id, &failed_base_url);
-            let eligible = gate.active();
+            let eligible = gate.active()
+                && request_binding
+                    .credentials
+                    .route
+                    .as_ref()
+                    .is_none_or(|route| route.provider.allows_session(&failed_base_url));
             // Log the Unknown-BYOK decision (eligible or not) so a session still 401ing shows whether refresh fired
             self.log_auth_gate_unknown("handle_sampling_failure", gate, &failed_base_url);
             if !eligible && auth_provider.is_none() {
@@ -3166,6 +3174,10 @@ impl SessionActor {
             );
             // Same condition as the seed guard above, so without this the re-seed puts the key back.
             if self.auth_gate(&model_id, &base_url).active()
+                && creds
+                    .route
+                    .as_ref()
+                    .is_none_or(|route| route.provider.allows_session(&base_url))
                 && ActiveAuthBackend::default().is_xai_authority()
             {
                 match am.get_valid_token().await {
@@ -3227,7 +3239,14 @@ impl SessionActor {
         let current_model_id = captured.config.model.clone();
 
         // Provider-backed models mint and refresh here so `resolve_credentials` stays cache-only
-        if let Some(provider) = self.model_auth_provider(&current_model_id) {
+        let provider = self.model_auth_provider(captured);
+        let command = captured.credentials.route.as_ref().is_some_and(|route| {
+            route.provider.auth_method == xai_grok_shell_base::provider::AuthMethod::ExecCommand
+        });
+        if let Some(provider) = provider
+            && (!provider.requires_reload() || Self::uses_command(captured))
+            && provider.permits(&current_model_id, &captured.config.base_url)
+        {
             if let Some(new_key) = self
                 .refresh_provider_token_pre_turn(
                     &provider,
@@ -3238,8 +3257,17 @@ impl SessionActor {
                 .await
             {
                 captured.credentials.api_key = Some(new_key);
+                return;
             }
-            // Provider models carry no session JWT, so skip the JWT refresh below.
+            if !command || provider.cached_token().is_some() {
+                return;
+            }
+        }
+        if command {
+            self.chat_state_handle
+                .patch_api_key(captured.clone(), None)
+                .await;
+            captured.credentials.api_key = None;
             return;
         }
 
@@ -3322,11 +3350,11 @@ impl SessionActor {
     }
 
     fn reload_api_key_from_config(&self, current_model_id: &str) -> Option<String> {
-        let raw_config = crate::config::load_effective_config()
+        let raw_config = crate::config::LoadedConfig::load()
             .map_err(|e| tracing::warn!(error = %e, "Failed to reload config"))
             .ok()?;
 
-        let config = crate::agent::config::Config::new_from_toml_cfg(&raw_config)
+        let config = crate::agent::config::Config::from_loaded_config(&raw_config)
             .map_err(|e| tracing::warn!(error = %e, "Failed to parse reloaded config.toml"))
             .ok()?;
 

@@ -27,6 +27,16 @@ fn terminal_command_output_requires_expr() -> Expr<ToolRequirement> {
 pub struct GetTerminalCommandOutputTool;
 
 impl crate::types::tool_metadata::ToolMetadata for GetTerminalCommandOutputTool {
+    crate::tool_contract! {
+        input_schema: Self,
+        llm_input_schema: Versioned,
+        side_effects: Read,
+        replay_policy: Never,
+        turn_scope: Owned,
+        concurrency: ReadShared,
+        surface_policy: Configured,
+    }
+
     fn kind(&self) -> ToolKind {
         ToolKind::BackgroundTaskAction
     }

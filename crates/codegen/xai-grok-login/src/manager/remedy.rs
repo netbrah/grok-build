@@ -207,7 +207,7 @@ mod tests {
     use chrono::{Duration, Utc};
     fn external_provider_config() -> GrokComConfig {
         GrokComConfig {
-            auth_provider_command: Some("acme-auth".to_owned()),
+            auth_provider_command: Some(crate::LoginCommand::for_test("acme-auth")),
             auth_provider_label: Some("Acme SSO".to_owned()),
             ..GrokComConfig::default()
         }

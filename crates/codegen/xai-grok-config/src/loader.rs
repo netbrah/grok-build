@@ -10,7 +10,7 @@ use crate::version_overrides::{self, apply_version_overrides};
 use xai_dirs::resolve_grok_home;
 
 /// Parse TOML source already read from `path` (which only labels the error). Empty source is an empty table.
-fn parse_toml_source(path: &Path, source: &str) -> std::io::Result<toml::Value> {
+pub(crate) fn parse_toml_source(path: &Path, source: &str) -> std::io::Result<toml::Value> {
     if source.trim().is_empty() {
         return Ok(toml::Value::Table(toml::map::Map::new()));
     }

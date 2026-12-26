@@ -11,6 +11,16 @@ use crate::types::tool::{ToolKind, ToolNamespace};
 pub struct MemorySearchImpl;
 
 impl crate::types::tool_metadata::ToolMetadata for MemorySearchImpl {
+    crate::tool_contract! {
+        input_schema: Self,
+        llm_input_schema: Versioned,
+        side_effects: Read,
+        replay_policy: Never,
+        turn_scope: Owned,
+        concurrency: ReadShared,
+        surface_policy: Configured,
+    }
+
     fn kind(&self) -> ToolKind {
         ToolKind::MemorySearch
     }

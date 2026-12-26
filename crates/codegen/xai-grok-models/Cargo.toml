@@ -9,6 +9,12 @@ description = "Default model IDs for the grok CLI, loaded from the embedded defa
 # ZC-PARAMSCHEMA-GATE-1 (apex-ayl.130): the build-time param gate parses
 # config.schema.json.
 serde_json = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_path_to_error = { workspace = true }
+xai-grok-sampling-types = { path = "../xai-grok-sampling-types" }
+
+[dev-dependencies]
+serde_path_to_error = { workspace = true }
 
 [dependencies]
 serde = { workspace = true, features = ["derive"] }

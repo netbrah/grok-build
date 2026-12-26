@@ -22,7 +22,7 @@ const FIRST_PARTY_FAMILY: &str = "xai";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct EligibleTaskModel {
     pub id: String,
-    pub model_family: Option<String>,
+    pub model_family: Option<xai_grok_sampling_types::ModelFamily>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,7 +73,12 @@ fn classify(snapshot: &TaskModelCatalogSnapshot) -> TaskCatalogClassification {
     let families: Vec<Option<&str>> = snapshot
         .eligible
         .iter()
-        .map(|entry| entry.model_family.as_deref().map(str::trim))
+        .map(|entry| {
+            entry
+                .model_family
+                .map(xai_grok_sampling_types::ModelFamily::as_str)
+                .map(str::trim)
+        })
         .collect();
     if families
         .iter()

@@ -5,10 +5,6 @@
 //! 2. `ToolMetadata` — kind, namespace, description template, and optional
 //!    overrides for fingerprinting, reminders, etc.
 //!
-//! Only three methods are required (`kind`, `tool_namespace`,
-//! `description_template`); all others have sensible defaults derived
-//! from `kind()`.
-//!
 //! ## Context helpers
 //!
 //! Tools access session state through `xai_tool_runtime::ToolCallContext`
@@ -24,10 +20,10 @@ use crate::types::resources::SharedResources;
 use crate::types::template_renderer::TemplateRenderer;
 use crate::types::tool::{ToolKind, ToolNamespace};
 
-/// Grok-tools-specific metadata trait. Each tool struct implements this alongside `xai_tool_runtime::Tool`. Only `kind()`, `namespace()`, and
-/// `description_template()` are required; all other methods have defaults. The `ToolRegistry` stores a type-erased handle to each tool's
-/// `ToolMetadata` impl so it can call `versioned_definition()`, etc. after dispatch.
+/// Typed tools declare their contract before the registry erases their argument type.
 pub trait ToolMetadata: Send + Sync {
+    fn contract(&self) -> crate::contract::ContractDeclaration;
+
     /// High-level category (Read, Edit, Search, Execute, ...).
     /// Drives template rendering (`${{ tools.by_kind.search }}`) and the
     /// default `is_read_only()` derivation.
@@ -87,15 +83,13 @@ pub trait ToolMetadata: Send + Sync {
         crate::types::template_renderer::strip_template_markers(self.description_template())
     }
 
-    /// The input schema this tool advertises under `contract_version`, when it differs from `input_schema`.
-    /// The registry fills `${{ params.<kind>.* }}` from this schema.
-    fn advertised_input_schema(
+    /// Parameter names withheld from template resolution for this version.
+    fn hidden_input_params(
         &self,
         _contract_version: Option<&str>,
-        _input_schema: &serde_json::Value,
         _effective_params: &serde_json::Value,
-    ) -> Option<serde_json::Value> {
-        None
+    ) -> &'static [&'static str] {
+        &[]
     }
 
     /// Build the tool definition for a given contract version. Default: renders `description_template()` via the

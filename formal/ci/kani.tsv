@@ -12,3 +12,13 @@ K5	h1_n6	K5	CEX	fast
 K6	h2_recount_equals_records_for_any_prior_and_interleaving	K6	CEX	fast
 K7	h4_total_on_any_utf8	K7	CEX	fast
 h1_n10	h1_n10	-	VERIFIED	deep
+sealed_chain_fold_kani	sealed_chain_fold_kani	-	VERIFIED	fast
+cursor_retract_kani	cursor_retract_kani	-	VERIFIED	fast
+compaction_carry_kani	compaction_carry_kani	-	VERIFIED	fast
+K8	sealed_chain_fold_kani	K8	CEX	fast
+K9	cursor_retract_kani	K9	CEX	fast
+K10	compaction_carry_kani	K10	CEX	fast
+K11	sealed_chain_fold_kani	K11	CEX	fast
+K12	sealed_chain_fold_kani	K12	CEX	fast
+K13	sealed_chain_fold_kani	K13	CEX	fast
+K14	sealed_chain_fold_kani	K14	CEX	fast

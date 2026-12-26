@@ -1490,11 +1490,10 @@ impl ResponsesReplayDialect {
     /// xAI-native. Anything other than `codex` or `xai` is [`Self::Other`],
     /// which the sampler replays as Strict. Never inspect the model slug.
     #[must_use]
-    pub fn for_model_family(model_family: Option<&str>) -> Self {
+    pub fn for_model_family(model_family: Option<crate::ModelFamily>) -> Self {
         match model_family {
-            Some(family) if family.eq_ignore_ascii_case("codex") => Self::Codex,
-            Some(family) if family.eq_ignore_ascii_case("xai") => Self::Xai,
-            None => Self::Xai,
+            Some(crate::ModelFamily::Codex) => Self::Codex,
+            None | Some(crate::ModelFamily::Xai) => Self::Xai,
             Some(_) => Self::Other,
         }
     }

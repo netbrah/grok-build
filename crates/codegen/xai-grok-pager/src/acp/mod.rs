@@ -178,12 +178,12 @@ pub async fn connect(cancel: &CancellationToken, flags: ConnectFlags) -> Result<
     startup::enter(StartupPhase::ConfigLoad);
     let raw_config = {
         let _t = xai_grok_telemetry::instrumentation::timer("startup.config_load.merge_layers");
-        xai_grok_shell::config::load_effective_config()
+        xai_grok_shell::config::LoadedConfig::load()
             .map_err(|e| anyhow::anyhow!("Failed to load config: {}", e))?
     };
     let mut agent_config = {
         let _t = xai_grok_telemetry::instrumentation::timer("startup.config_load.parse");
-        AgentConfig::new_from_toml_cfg(&raw_config)
+        AgentConfig::from_loaded_config(&raw_config)
             .map_err(|e| anyhow::anyhow!("Failed to create agent config: {}", e))?
     };
     {
@@ -283,7 +283,7 @@ pub(in crate::acp) async fn initialize_connection(
 pub async fn connect_via_leader(
     cancel: &CancellationToken,
     flags: ConnectFlags,
-    raw_config: &toml::Value,
+    raw_config: &xai_grok_shell::config::LoadedConfig,
 ) -> Result<AcpConnection> {
     use xai_grok_shell::leader::{
         ClientCapabilities, ClientMode, LeaderReconnector, ReconnectPolicy, connect_or_spawn,
@@ -295,7 +295,7 @@ pub async fn connect_via_leader(
     apply_config_writes(&flags);
     startup::enter(StartupPhase::ConfigLoad);
     startup::set_auth_mode(xai_grok_cloud_config::managed_config::classify_auth_mode());
-    let mut agent_config = AgentConfig::new_from_toml_cfg(raw_config)
+    let mut agent_config = AgentConfig::from_loaded_config(raw_config)
         .map_err(|e| anyhow::anyhow!("Failed to create agent config: {e}"))?;
     agent_config.remote_settings = flags.remote_settings.clone();
     let client_type = flags

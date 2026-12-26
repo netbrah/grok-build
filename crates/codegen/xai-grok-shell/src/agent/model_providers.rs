@@ -6,7 +6,7 @@ use super::config::{ConfigModelOverride, EnvKeys};
 use super::config_model_override_parse::{ConfigWarning, ConfigWarningKind};
 use crate::sampling::ApiBackend;
 
-#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[derive(Clone, Debug, Default, serde::Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct ModelProviderConfig {
     pub base_url: Option<String>,
@@ -14,6 +14,14 @@ pub struct ModelProviderConfig {
     pub env_key: Option<EnvKeys>,
     pub api_key: Option<String>,
     pub api_backend: Option<ApiBackend>,
+    pub route_profile: Option<xai_grok_config::RouteProfile>,
+    pub auth_scheme: Option<xai_grok_sampling_types::AuthScheme>,
+    pub mtls_cert_dir: Option<std::path::PathBuf>,
+    pub compression: Option<xai_grok_config::RequestCompression>,
+    pub max_retries: Option<u32>,
+    pub rate_limit_retry_threshold: Option<u32>,
+    pub inference_idle_timeout_secs: Option<u64>,
+    pub subagent_rate_limit_max_attempts: Option<u32>,
     pub extra_headers: IndexMap<String, String>,
     /// Query parameters folded into every request URL; inherited by models.
     pub query_params: IndexMap<String, String>,
@@ -155,15 +163,12 @@ pub(crate) fn parse_model_providers(
                 }
                 providers.insert(id.clone(), provider);
             }
-            Err(error) => {
+            Err(_) => {
                 warnings.push(ConfigWarning::model_provider(
                     id,
                     None,
                     ConfigWarningKind::InvalidValue,
-                    format!(
-                        "failed to parse ({error}); provider skipped, inheriting models \
-                         resolve with defaults"
-                    ),
+                    "failed to parse provider, inheriting models resolve with defaults".to_owned(),
                 ));
             }
         }
@@ -183,6 +188,14 @@ impl ConfigModelOverride {
             env_key,
             api_key,
             api_backend,
+            route_profile,
+            auth_scheme,
+            mtls_cert_dir,
+            compression,
+            max_retries,
+            rate_limit_retry_threshold,
+            inference_idle_timeout_secs,
+            subagent_rate_limit_max_attempts,
             extra_headers,
             query_params,
             env_http_headers,
@@ -194,7 +207,24 @@ impl ConfigModelOverride {
         } = provider;
 
         let mut merged = self.clone();
+        merged.provider = xai_grok_shell_base::provider::ProviderSelection {
+            provider_id: Some(provider_id.to_owned()),
+            profile: *route_profile,
+            compression: *compression,
+        };
         merged.model_provider = None;
+        merged.auth_scheme = merged.auth_scheme.or(*auth_scheme);
+        merged.mtls_cert_dir = merged.mtls_cert_dir.or_else(|| mtls_cert_dir.clone());
+        merged.max_retries = merged.max_retries.or(*max_retries);
+        merged.rate_limit_retry_threshold = merged
+            .rate_limit_retry_threshold
+            .or(*rate_limit_retry_threshold);
+        merged.inference_idle_timeout_secs = merged
+            .inference_idle_timeout_secs
+            .or(*inference_idle_timeout_secs);
+        merged.subagent_rate_limit_max_attempts = merged
+            .subagent_rate_limit_max_attempts
+            .or(*subagent_rate_limit_max_attempts);
         merged.base_url = merged.base_url.or_else(|| base_url.clone());
         merged.api_base_url = merged.api_base_url.or_else(|| api_base_url.clone());
         merged.api_backend = merged.api_backend.or_else(|| api_backend.clone());
@@ -232,9 +262,171 @@ impl ConfigModelOverride {
 
     pub(crate) fn with_missing_provider(&self) -> Self {
         let mut merged = self.clone();
+        merged.provider.provider_id.clone_from(&self.model_provider);
+        merged.provider.profile = Some(xai_grok_config::RouteProfile::Custom);
         merged.model_provider = None;
         merged
     }
+}
+
+/// Credentials and their destinations must survive the same parse. Pruning a
+/// malformed selector could otherwise substitute an ambient credential.
+pub(crate) fn validate_route_inputs(raw: &toml::Value) -> Result<(), String> {
+    for (section, field) in [
+        ("models", "extra_headers"),
+        ("endpoints", "default_extra_headers"),
+    ] {
+        if raw
+            .get(section)
+            .and_then(|row| row.get(field))
+            .and_then(toml::Value::as_table)
+            .is_some_and(|headers| {
+                headers
+                    .keys()
+                    .any(|name| name.eq_ignore_ascii_case("anthropic-beta"))
+            })
+        {
+            return Err(format!(
+                "{section}.{field}: declare typed anthropic_betas on Messages models"
+            ));
+        }
+    }
+    for section in ["model", "model_providers"] {
+        let Some(rows) = raw.get(section).and_then(toml::Value::as_table) else {
+            continue;
+        };
+        for (id, row) in rows {
+            let Some(table) = row.as_table() else {
+                continue;
+            };
+            for (field, value) in table {
+                if !matches!(
+                    field.as_str(),
+                    "api_key"
+                        | "env_key"
+                        | "auth_provider"
+                        | "model_provider"
+                        | "auth_scheme"
+                        | "api_backend"
+                        | "base_url"
+                        | "api_base_url"
+                        | "mtls_cert_dir"
+                        | "route_profile"
+                        | "wire_capabilities"
+                        | "auth"
+                ) {
+                    continue;
+                }
+                let mut one = toml::Table::new();
+                one.insert(field.clone(), value.clone());
+                let item = toml::Value::Table(one);
+                let valid = if section == "model" {
+                    !matches!(field.as_str(), "auth" | "route_profile")
+                        && item.try_into::<ConfigModelOverride>().is_ok()
+                } else {
+                    item.try_into::<ModelProviderConfig>().is_ok()
+                };
+                if !valid {
+                    return Err(format!(
+                        "{section}.{id}.{field} has an invalid route or credential declaration"
+                    ));
+                }
+            }
+            for key in ["extra_headers", "env_http_headers"] {
+                if row
+                    .get(key)
+                    .and_then(toml::Value::as_table)
+                    .is_some_and(|headers| {
+                        headers
+                            .keys()
+                            .any(|name| name.eq_ignore_ascii_case("anthropic-beta"))
+                    })
+                {
+                    return Err(format!(
+                        "{section}.{id}.{key}: use wire_capabilities.anthropic_betas instead of anthropic-beta"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_provider_bindings(
+    models: &IndexMap<String, ConfigModelOverride>,
+    providers: &IndexMap<String, ModelProviderConfig>,
+) -> Result<(), String> {
+    use xai_grok_shell_base::provider::{AuthMethod, ProviderConfig, RouteProfile};
+    for (id, provider) in providers {
+        if let Some(dir) = &provider.mtls_cert_dir
+            && (dir.as_os_str().is_empty()
+                || provider.api_base_url.is_some()
+                || !provider
+                    .base_url
+                    .as_deref()
+                    .and_then(|s| url::Url::parse(s).ok())
+                    .is_some_and(|url| url.scheme() == "https" && url.host().is_some()))
+        {
+            return Err(format!(
+                "model_providers.{id}.mtls_cert_dir requires a nonempty directory and one HTTPS base_url"
+            ));
+        }
+    }
+    for (id, model) in models {
+        let provider = model
+            .model_provider
+            .as_deref()
+            .and_then(|name| providers.get(name).map(|p| (name, p)));
+        let effective = match provider {
+            Some((name, p)) => model.with_provider_defaults(p, name),
+            None => model.clone(),
+        };
+        if let Some((name, p)) = provider
+            && p.mtls_cert_dir.is_some()
+            && (effective.base_url != p.base_url || effective.api_base_url.is_some())
+        {
+            return Err(format!(
+                "model.{id} cannot redirect model_providers.{name}.mtls_cert_dir"
+            ));
+        }
+        let baked = crate::models::default_model_rows()
+            .iter()
+            .find(|row| row.id.as_deref().unwrap_or(&row.model) == id);
+        if let Some(wire) = &effective.wire_capabilities {
+            let backend = effective
+                .api_backend
+                .clone()
+                .or_else(|| baked.and_then(|row| row.api_backend.clone()))
+                .unwrap_or_default();
+            wire.validate(&backend)
+                .map_err(|err| format!("model.{id}.wire_capabilities: {err}"))?;
+        }
+        if let Some(profile) = effective.provider.profile
+            && profile != RouteProfile::Custom
+        {
+            let family = effective
+                .model_family
+                .or_else(|| baked.and_then(|row| row.model_family));
+            for endpoint in [effective.base_url.as_ref(), effective.api_base_url.as_ref()]
+                .into_iter()
+                .flatten()
+            {
+                let route = ProviderConfig::resolve(
+                    &effective.provider,
+                    endpoint,
+                    family,
+                    AuthMethod::Anonymous,
+                    effective.auth_scheme.unwrap_or_default(),
+                );
+                if route.profile != profile {
+                    return Err(format!(
+                        "model.{id}.route_profile conflicts with the provider or destination"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -397,7 +589,7 @@ mod tests {
             .as_ref()
             .expect("the model inherits the provider's auth");
         assert_eq!(provider.name, "model_provider:gateway");
-        assert_eq!(provider.config.command, "printf gw-token");
+        assert!(!provider.permits("m", "https://gateway.example/v1"));
         assert!(
             model.has_own_credentials(),
             "a provider-backed model is BYOK (session token must not leak)"
@@ -705,8 +897,8 @@ mod tests {
             cfg.auth_providers
                 .get("model_provider:gateway")
                 .map(|c| c.command.as_str()),
-            Some("printf inline"),
-            "inline auth wins the reserved name"
+            None,
+            "neither conflicting command can be selected"
         );
     }
 
@@ -737,7 +929,7 @@ mod tests {
             .as_ref()
             .expect("the model inherits the provider's named auth_provider");
         assert_eq!(provider.name, "corp");
-        assert_eq!(provider.config.command, "printf corp-token");
+        assert!(!provider.permits("m", "https://gateway.example/v1"));
         assert!(model.has_own_credentials());
     }
 
@@ -853,7 +1045,7 @@ mod tests {
             effective.name
         );
         assert!(
-            effective.config.command.is_empty(),
+            effective.is_fail_closed(),
             "the fail-closed ref is unusable"
         );
         assert_eq!(
@@ -896,7 +1088,7 @@ mod tests {
             .effective_auth_provider()
             .expect("fails closed via a provider ref");
         assert!(
-            effective.config.command.is_empty(),
+            effective.is_fail_closed(),
             "the fail-closed ref stays unusable despite the name collision"
         );
     }
@@ -1083,5 +1275,93 @@ mod tests {
             Some("model"),
             "a model that sets its own query params inherits none of the provider's"
         );
+    }
+
+    #[test]
+    fn bound_provider_preserves_id_and_effective_transport() {
+        let raw: toml::Value = toml::from_str(
+            r#"
+            [model_providers.production]
+            route_profile = "open_ai_public_api"
+            base_url = "https://api.openai.com/v1"
+            api_backend = "responses"
+            api_key = "endpoint-owned"
+            compression = "none"
+            max_retries = 3
+            rate_limit_retry_threshold = 7
+            inference_idle_timeout_secs = 35
+            subagent_rate_limit_max_attempts = 4
+            [model.test]
+            model_provider = "production"
+            model_family = "openai"
+            max_retries = 2
+            "#,
+        )
+        .unwrap();
+        let cfg = Config::new_from_toml_cfg(&raw).unwrap();
+        let models = resolve_model_list(&cfg, None);
+        let entry = models.get("test").unwrap();
+        let creds = resolve_credentials(entry, Some("account"));
+        let sampler = sampling_config_for_model(entry, creds, None, None, None, None);
+        let binding = sampler.route.unwrap();
+        assert_eq!(binding.provider.provider_id, "production");
+        assert_eq!(
+            binding.provider.profile,
+            xai_grok_config::RouteProfile::OpenAiPublicApi
+        );
+        assert!(!binding.provider.quirks.sends_x_grok_headers);
+        assert_eq!(
+            binding.wire_capabilities.responses_framing,
+            xai_grok_sampling_types::ResponsesFraming::Standard
+        );
+        assert_eq!(
+            binding.compression,
+            Some(xai_grok_config::RequestCompression::None)
+        );
+        assert_eq!(sampler.max_retries, Some(2));
+        assert_eq!(sampler.rate_limit_retry_threshold, Some(7));
+        assert_eq!(sampler.idle_timeout_secs, Some(35));
+        assert_eq!(entry.info.subagent_rate_limit_max_attempts, Some(4));
+    }
+
+    #[test]
+    fn bad_authority_fields_cannot_be_pruned_to_an_ambient_route() {
+        for body in [
+            "[model.test]
+model_provider=42",
+            "[model.test]
+api_backend='unknown_wire'",
+            "[model_providers.named]
+api_backend=17",
+            "[model.test]
+auth_scheme='typo'",
+            "[model.test]
+base_url=false",
+            "[model.test]
+api_key=123",
+            "[model.test.wire_capabilities]
+anthropic_betas=['unknown']",
+            "[model.test.extra_headers]
+ANTHROPIC-BETA='raw'",
+            "[models.extra_headers]
+Anthropic-Beta='raw'",
+            "[model_providers.openai]
+route_profile='open_ai_proxy'
+base_url='https://api.openai.com/v1'
+[model.test]
+model_provider='openai'",
+            "[model_providers.gateway]
+base_url='https://gateway.example/v1'
+mtls_cert_dir='client'
+[model.test]
+model_provider='gateway'
+base_url='https://elsewhere.example/v1'",
+            "[model_providers.gateway]
+base_url='http://gateway.example/v1'
+mtls_cert_dir='client'",
+        ] {
+            let raw: toml::Value = toml::from_str(body).unwrap();
+            assert!(Config::new_from_toml_cfg(&raw).is_err(), "accepted {body}");
+        }
     }
 }

@@ -3618,7 +3618,10 @@ impl SessionActor {
             if native_requirement == xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Selected
             && let Err(block) = xai_grok_sampling_types::conversation::local_tool_search_guard::local_tool_search_guard_with_live_pending(
                 &request,
-                crate::util::is_xai_api_url(&binding.config.base_url),
+                binding.credentials.route.as_ref().is_none_or(|route| {
+                    !route.provider.quirks.accepts_client_tool_search
+                        || route.wire_capabilities.tool_search != xai_grok_sampling_types::ToolSearchMode::Client
+                }),
                 &self.live_pending_server_search_ids().await,
             ) {
                 return Err(crate::sampling::error::local_error(
@@ -4405,9 +4408,10 @@ impl SessionActor {
                 };
                 let result_count = answer.tools().len();
                 let tools_dropped = results.len() - result_count;
-                let mut raw_output = tool_search_answer_display(&results[..result_count]);
-                if tools_dropped > 0 {
-                    raw_output["tools_dropped"] = serde_json::json!(tools_dropped);
+                let (kept, _) = results.split_at(result_count);
+                let mut raw_output = tool_search_answer_display(kept);
+                if tools_dropped > 0 && let Some(fields) = raw_output.as_object_mut() {
+                    fields.insert("tools_dropped".into(), serde_json::json!(tools_dropped));
                 }
                 // Harness-authored definitions are not included in provider token usage.
                 self.chat_state_handle

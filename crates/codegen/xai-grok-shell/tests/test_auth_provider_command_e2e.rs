@@ -44,10 +44,13 @@ fn seed_expired_credential(home: &Path, scope: &str) {
 
 /// Run one provider command through the real auth path and return the token.
 async fn mint_with_provider(home: &Path, command: &str) -> String {
-    let config = GrokComConfig {
-        auth_provider_command: Some(command.to_owned()),
-        ..GrokComConfig::default()
-    };
+    std::fs::write(
+        home.join("config.toml"),
+        format!("[auth]\nauth_provider_command = {:?}\n", command),
+    )
+    .unwrap();
+    let loaded = xai_grok_config::LoadedConfig::load().unwrap();
+    let config = GrokComConfig::from_loaded_config(&loaded).unwrap();
     seed_expired_credential(home, &config.auth_scope());
 
     let auth = try_ensure_fresh_auth(
@@ -55,9 +58,7 @@ async fn mint_with_provider(home: &Path, command: &str) -> String {
         xai_grok_shell::agent::config::CLI_CHAT_PROXY_BASE_URL_DEFAULT.to_string(),
     )
     .await
-    .unwrap_or_else(|| {
-        panic!("auth_provider_command `{command}` was configured but no credential was minted")
-    });
+    .unwrap_or_else(|| panic!("authorized login command did not mint a credential"));
     assert_eq!(
         auth.auth_mode,
         AuthMode::External,

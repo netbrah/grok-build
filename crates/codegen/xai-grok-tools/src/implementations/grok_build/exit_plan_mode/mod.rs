@@ -42,6 +42,16 @@ pub struct ExitPlanModeInput {}
 pub struct ExitPlanModeTool;
 
 impl crate::types::tool_metadata::ToolMetadata for ExitPlanModeTool {
+    crate::tool_contract! {
+        input_schema: Self,
+        llm_input_schema: Versioned,
+        side_effects: SessionMutation,
+        replay_policy: Never,
+        turn_scope: UserDialog,
+        concurrency: WriteExclusive,
+        surface_policy: Configured,
+    }
+
     fn kind(&self) -> ToolKind {
         ToolKind::ExitPlan
     }

@@ -94,20 +94,34 @@ impl GrokAuthCredentials {
         }
     }
     pub fn apply(&self, builder: RequestBuilder, base_url: &str) -> RequestBuilder {
-        let builder = if let Some(ref key) = self.deployment_key {
+        let route = xai_grok_shell_base::provider::ProviderConfig::utility(base_url, true);
+        let Some(request) = builder.try_clone().and_then(|copy| copy.build().ok()) else {
+            return builder;
+        };
+        if !route.allows_session(base_url)
+            || !xai_grok_shell_base::util::matches_trusted_base_url(
+                request.url().as_str(),
+                base_url,
+            )
+            || !xai_grok_shell_base::util::is_xai_api_bearer_url(request.url().as_str())
+        {
+            return builder;
+        }
+        if let Some(ref key) = self.deployment_key {
             builder.header("Authorization", format!("Bearer {}", key))
         } else if let Some(ref token) = self.user_token {
-            builder
-                .header("Authorization", format!("Bearer {}", token))
-                .header(
+            let builder = builder.header("Authorization", format!("Bearer {}", token));
+            if route.permits_header("x-xai-token-auth", request.url().as_str()) {
+                builder.header(
                     obfstr::obfstr!("X-XAI-Token-Auth"),
                     obfstr::obfstr!("xai-grok-cli"),
                 )
+            } else {
+                builder
+            }
         } else {
             builder
-        };
-        let _ = base_url;
-        builder
+        }
     }
 }
 impl xai_grok_auth::HttpAuth for GrokAuthCredentials {
@@ -165,5 +179,22 @@ mod tests {
         let mgr = Arc::new(AuthManager::new(dir.path(), GrokComConfig::default()));
         let creds = GrokAuthCredentials::new(None).with_auth_manager(mgr);
         assert!(creds.resolve().user_token.is_none());
+    }
+
+    #[test]
+    fn session_bearer_checks_builder_destination_as_well_as_declared_base() {
+        let creds = GrokAuthCredentials::new(Some("test".to_owned()));
+        let client = xai_grok_http::credentialed_client();
+        let base = "https://api.x.ai/v1";
+        for (url, allowed) in [
+            ("https://api.x.ai/v1/models", true),
+            ("http://api.x.ai/v1/models", false),
+            ("https://api.x.ai/v11/models", false),
+            ("https://api.x.ai.example.org/v1", false),
+            ("https://api.x.ai:8443/v1", false),
+        ] {
+            let request = creds.apply(client.get(url), base).build().unwrap();
+            assert_eq!(request.headers().contains_key("authorization"), allowed);
+        }
     }
 }

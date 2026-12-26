@@ -636,6 +636,7 @@ mod managed_gateway_error_tests {
 /// Data carried from prepare_tool_call through dispatch_tool to finalize.
 #[derive(Debug, Clone)]
 pub(crate) struct PreparedToolCall {
+    approval: Option<xai_grok_tools::registry::types::ToolApproval>,
     /// The model's tool call ID (for tool_result matching).
     call_id: String,
     /// ACP-internal tool call ID.
@@ -1598,6 +1599,16 @@ mod managed_gateway_descriptor_tests {
     #[derive(Debug, Default)]
     struct FixtureMcpTool;
     impl xai_grok_tools::types::tool_metadata::ToolMetadata for FixtureMcpTool {
+        xai_grok_tools::tool_contract! {
+            input_schema: Self,
+            llm_input_schema: Remote,
+            side_effects: Unknown,
+            replay_policy: Never,
+            turn_scope: Owned,
+            concurrency: WriteExclusive,
+            surface_policy: Dynamic,
+        }
+
         fn kind(&self) -> ToolKind {
             ToolKind::Other
         }
@@ -2188,6 +2199,16 @@ mod managed_gateway_tool_tests {
     #[derive(Debug)]
     struct FixtureMcpTool;
     impl ToolMetadata for FixtureMcpTool {
+        xai_grok_tools::tool_contract! {
+            input_schema: Self,
+            llm_input_schema: Remote,
+            side_effects: Unknown,
+            replay_policy: Never,
+            turn_scope: Owned,
+            concurrency: WriteExclusive,
+            surface_policy: Dynamic,
+        }
+
         fn kind(&self) -> ToolKind {
             ToolKind::Other
         }

@@ -40,34 +40,6 @@ pub(super) fn build_initial_injection_backend_params(
 }
 
 impl SessionActor {
-    /// Re-register `memory_search` and `memory_get` tools on the tool bridge.
-    /// The dynamic `register_mcp_tools` path puts the tools in the `LocalRegistry` for dispatch.
-    /// The memory backend itself is already in `Resources`, inserted by the caller before this method.
-    pub(super) async fn register_memory_tools(
-        &self,
-        bridge: &xai_grok_tools::bridge::ToolBridge,
-    ) -> Result<(), String> {
-        use xai_grok_tools::implementations::memory::{
-            MEMORY_GET_TOOL_NAME, MEMORY_SEARCH_TOOL_NAME,
-        };
-
-        bridge
-            .register_mcp_tools(
-                MEMORY_SEARCH_TOOL_NAME.to_owned(),
-                xai_grok_tools::implementations::memory::search_tool::MemorySearchImpl,
-                None,
-            )
-            .map_err(|e| format!("failed to register memory_search: {e}"))?;
-        bridge
-            .register_mcp_tools(
-                MEMORY_GET_TOOL_NAME.to_owned(),
-                xai_grok_tools::implementations::memory::get_tool::MemoryGetImpl,
-                None,
-            )
-            .map_err(|e| format!("failed to register memory_get: {e}"))?;
-        Ok(())
-    }
-
     pub(super) fn emit_memory_session_summary(
         &self,
         telem: &super::memory_state::MemoryTelemetry,

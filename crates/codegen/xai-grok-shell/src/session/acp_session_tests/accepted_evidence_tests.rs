@@ -1478,6 +1478,16 @@ struct K2InvoiceTool {
 }
 
 impl xai_grok_tools::types::tool_metadata::ToolMetadata for K2InvoiceTool {
+    xai_grok_tools::tool_contract! {
+        input_schema: Self,
+        llm_input_schema: Remote,
+        side_effects: Unknown,
+        replay_policy: Never,
+        turn_scope: Owned,
+        concurrency: WriteExclusive,
+        surface_policy: Dynamic,
+    }
+
     fn kind(&self) -> xai_grok_tools::types::tool::ToolKind {
         xai_grok_tools::types::tool::ToolKind::Other
     }

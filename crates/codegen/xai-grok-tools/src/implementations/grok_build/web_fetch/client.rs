@@ -181,13 +181,30 @@ impl WebFetchClient {
 
         let remote_http = match &remote_route {
             Some(route) => {
+                let provider = xai_grok_shell_base::provider::ProviderConfig::utility(
+                    &route.base_url,
+                    route.use_session_provider,
+                );
+                if route.use_session_provider
+                    && (!provider.allows_session(&route.base_url)
+                        || route.auth_scheme
+                            != crate::implementations::web_search::UtilityAuthScheme::Bearer)
+                {
+                    return Err(WebFetchError::ProxyConfigError(
+                        "untrusted web fetch session destination".into(),
+                    ));
+                }
                 let mut headers = HeaderMap::new();
                 headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
                 insert_utility_auth_header(&mut headers, route.auth_scheme, &route.api_key)
                     .map_err(|e| {
                         WebFetchError::ProxyConfigError(format!("invalid remote API key header: {e}"))
                     })?;
-                for (key, value) in &route.extra_headers {
+                for (key, value) in route
+                    .extra_headers
+                    .iter()
+                    .filter(|(key, _)| provider.permits_header(key, &route.base_url))
+                {
                     let header_name = HeaderName::from_bytes(key.as_bytes()).map_err(|e| {
                         WebFetchError::ProxyConfigError(format!(
                             "invalid remote header name '{key}': {e}"
@@ -202,6 +219,7 @@ impl WebFetchClient {
                 }
                 let client = xai_grok_extra_ca::build_reqwest_client(|builder| {
                     builder
+                        .redirect(reqwest::redirect::Policy::none())
                         .default_headers(headers.clone())
                         .connect_timeout(Duration::from_secs(gemini::CONNECT_TIMEOUT_SECS))
                 })

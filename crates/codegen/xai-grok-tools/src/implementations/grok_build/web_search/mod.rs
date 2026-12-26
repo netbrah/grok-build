@@ -29,6 +29,16 @@ pub struct WebSearchInput {
 pub struct WebSearchTool;
 
 impl crate::types::tool_metadata::ToolMetadata for WebSearchTool {
+    crate::tool_contract! {
+        input_schema: Self,
+        llm_input_schema: Versioned,
+        side_effects: Network,
+        replay_policy: Never,
+        turn_scope: Owned,
+        concurrency: WriteExclusive,
+        surface_policy: Configured,
+    }
+
     fn kind(&self) -> ToolKind {
         ToolKind::WebSearch
     }

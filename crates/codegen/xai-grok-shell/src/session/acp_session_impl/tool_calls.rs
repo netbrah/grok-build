@@ -168,7 +168,6 @@ pub(super) enum PlanEditGate {
 }
 /// Compat-toolset `Delete` is not on the markdown carve-out: it maps to `AccessKind::Edit` and is plan-file-only (same as grok edits).
 /// `apply_patch` is `AccessKind::Tool` (its files are named inside the patch text) and is always rejected: it could touch anything.
-/// `enter_plan_mode` / `exit_plan_mode` map to `AccessKind::Read` and are likewise never gated.
 fn access_kind_for_resolved_tool(tool_name: &str, tool_input: &ToolInput) -> AccessKind {
     if tool_name == xai_grok_tools::implementations::grok_build::SEND_FEEDBACK_TOOL_NAME {
         return match tool_input {
@@ -467,13 +466,15 @@ impl SessionActor {
         }
         let mut final_result: Option<ToolLoop> = None;
         let mut deferred_followups: Vec<ConversationItem> = Vec::new();
+        let inventory = self.tool_bridge_handle().inventory();
         let tool_calls = self.reject_excess_media_gen_calls(tool_calls).await?;
         if !tool_calls.is_empty() {
             if tool_calls.len() > 1 {
-                let kind_of = |name: &str| self.agent.borrow().tool_bridge().tool_kind(name);
+                let kind_of = |name: &str| inventory.tool_kind(name);
                 let (body, tail) = split_exit_plan_tail(tool_calls, kind_of);
                 if !body.is_empty() {
                     self.execute_tool_calls_batch(
+                        &inventory,
                         body,
                         &mut deferred_followups,
                         &mut final_result,
@@ -484,6 +485,7 @@ impl SessionActor {
                 }
                 if !tail.is_empty() {
                     self.execute_tool_calls_batch(
+                        &inventory,
                         tail,
                         &mut deferred_followups,
                         &mut final_result,
@@ -494,6 +496,7 @@ impl SessionActor {
                 }
             } else {
                 self.execute_tool_calls_batch(
+                    &inventory,
                     tool_calls,
                     &mut deferred_followups,
                     &mut final_result,
@@ -658,6 +661,7 @@ impl SessionActor {
     /// Caller owns the outer tail flush.
     async fn execute_tool_calls_batch(
         &self,
+        inventory: &Arc<xai_grok_tools::contract::ToolInventory>,
         tool_calls: Vec<crate::sampling::types::ToolCallResponse>,
         deferred_followups: &mut Vec<ConversationItem>,
         final_result: &mut Option<ToolLoop>,
@@ -722,8 +726,13 @@ impl SessionActor {
                 )
                 .await;
             let call_name = call.function.name.clone();
-            match Box::pin(self.prepare_tool_call(call, deferred_followups, requested_model))
-                .await?
+            match Box::pin(self.prepare_tool_call_in(
+                inventory,
+                call,
+                deferred_followups,
+                requested_model,
+            ))
+            .await?
             {
                 Ok(prepared) => {
                     if let Err(error) = mcp_file_budget.admit(&prepared) {
@@ -1628,8 +1637,25 @@ impl SessionActor {
             hook_name: rewrite.hook_name,
         }))
     }
+    #[cfg(test)]
     pub(crate) async fn prepare_tool_call(
         &self,
+        call: crate::sampling::types::ToolCallResponse,
+        deferred_followups: &mut Vec<ConversationItem>,
+        requested_model: Option<&str>,
+    ) -> Result<Result<PreparedToolCall, ToolLoop>, acp::Error> {
+        self.prepare_tool_call_in(
+            &self.tool_bridge_handle().inventory(),
+            call,
+            deferred_followups,
+            requested_model,
+        )
+        .await
+    }
+
+    async fn prepare_tool_call_in(
+        &self,
+        inventory: &Arc<xai_grok_tools::contract::ToolInventory>,
         call: crate::sampling::types::ToolCallResponse,
         deferred_followups: &mut Vec<ConversationItem>,
         requested_model: Option<&str>,
@@ -1642,13 +1668,9 @@ impl SessionActor {
             call.function.name,
             call.id,
         );
-        let wrapper_parse = (self.tool_bridge_handle().tool_kind(&call.function.name)
+        let wrapper_parse = (inventory.tool_kind(&call.function.name)
             == Some(xai_grok_tools::types::tool::ToolKind::UseTool))
-        .then(|| {
-            self.tool_bridge_handle()
-                .toolset()
-                .parse_mcp_wrapper_json(&call.function.name, &call.function.arguments)
-        });
+        .then(|| inventory.parse_mcp_wrapper_json(&call.function.name, &call.function.arguments));
         {
             let _span = tracing::info_span!("tool.register").entered();
             let early_raw_input =
@@ -1723,12 +1745,8 @@ impl SessionActor {
                             });
                         let mut selected_index = 0;
                         let mut matched_tool = false;
-                        let bridge = self.agent.borrow().tool_bridge().clone();
                         for (idx, obj) in objects.iter().enumerate() {
-                            if bridge
-                                .try_parse(&call.function.name, obj.clone())
-                                .await
-                                .is_ok()
+                            if inventory.try_parse(&call.function.name, obj).is_ok()
                             {
                                 selected_index = idx;
                                 matched_tool = true;
@@ -1769,11 +1787,7 @@ impl SessionActor {
                 .map(ToolInput::UseTool)
             }
             Some(parsed) => parsed.map(ToolInput::UseTool),
-            None => {
-                bridge
-                    .try_parse(&call.function.name, raw_input.clone())
-                    .await
-            }
+            None => inventory.parse_before_coercion(&call.function.name, &raw_input),
         };
         let mut tool_input = match parsed {
             Ok(input) => input,
@@ -1896,7 +1910,27 @@ impl SessionActor {
                 }
             }
         }
-        let access_kind = access_kind_for_resolved_tool(&resolved_tool_name, &tool_input);
+        // Coercion, file resolution and hook rewrites must finish before a prompt binds its arguments.
+        let validated = match inventory.validate_call(&call.function.name, &raw_input) {
+            Ok(validated) => validated,
+            Err(error) => {
+                self.handle_tool_parse_error(
+                    &tool_call_id,
+                    &call.id,
+                    &call.function.name,
+                    error,
+                    &call.function.arguments,
+                    model_id_str,
+                )
+                .await?;
+                return Ok(Err(ToolLoop::ToolParsingError));
+            }
+        };
+        let require_prompt = validated.requires_prompt();
+        let mut user_approved = false;
+        let access_kind = validated
+            .declared_access()
+            .unwrap_or_else(|| access_kind_for_resolved_tool(&resolved_tool_name, &tool_input));
         let plan_gate = plan_mode_edit_gate(&self.plan_mode.lock(), &tool_input, &access_kind);
         if plan_gate != PlanEditGate::Allow {
             xai_grok_telemetry::event_span!(
@@ -1924,7 +1958,7 @@ impl SessionActor {
             return Ok(Err(ToolLoop::Continue));
         }
         let plan_file_auto_approve = match &access_kind {
-            AccessKind::Edit(path) if hook_ask.is_none() => self
+            AccessKind::Edit(path) if hook_ask.is_none() && !require_prompt => self
                 .plan_mode
                 .lock()
                 .should_auto_approve_edit(std::path::Path::new(path)),
@@ -2049,6 +2083,7 @@ impl SessionActor {
                             .as_ref()
                             .map(|a| a.subagent_description.clone()),
                         hook_ask,
+                        require_prompt,
                         ..PermissionRequest::new(access_kind.clone(), tool_call_update)
                     })
                     .await
@@ -2059,7 +2094,18 @@ impl SessionActor {
                 .record("wait_ms", perm_wait_start.elapsed().as_millis() as i64);
             perm_wait_span.close();
             let manager_event = resolution.event;
-            let decision = resolution.decision;
+            user_approved = matches!(resolution.decision, Decision::Allow)
+                && manager_event
+                    .as_ref()
+                    .is_some_and(|event| event.user_prompted && !event.auto_approved);
+            let decision = if require_prompt
+                && !user_approved
+                && matches!(resolution.decision, Decision::Allow | Decision::Ask)
+            {
+                Decision::PolicyDeny("Explicit user approval is required".to_owned())
+            } else {
+                resolution.decision
+            };
             self.events.permission_resolved(
                 &call.function.name,
                 match &decision {
@@ -2300,10 +2346,7 @@ impl SessionActor {
                 "[exit_plan_mode] cursor SwitchMode(agent) with empty plan — skipping intercept"
             );
         }
-        let is_read_only = self
-            .agent
-            .borrow()
-            .tool_bridge()
+        let is_read_only = inventory
             .tool_kind(&call.function.name)
             .map(|k| {
                 use xai_grok_tools::types::tool::ToolKind;
@@ -2337,7 +2380,11 @@ impl SessionActor {
             crate::session::telemetry::tool_identity(&toolset, &call.function.name)
         };
         let invocation_id = xai_grok_telemetry::events::InvocationId::generate();
+        let approval = validated
+            .approve(user_approved)
+            .map_err(|error| acp::Error::internal_error().data(error.to_string()))?;
         let prepared = PreparedToolCall {
+            approval: Some(approval),
             call_id: call.id.clone(),
             tool_call_id,
             tool_name: call.function.name.clone(),

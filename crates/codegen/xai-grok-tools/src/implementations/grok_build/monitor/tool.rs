@@ -18,6 +18,16 @@ use super::types::{MonitorInput, MonitorOutput, RATE_LIMIT_CAPACITY, RATE_LIMIT_
 pub struct MonitorTool;
 
 impl crate::types::tool_metadata::ToolMetadata for MonitorTool {
+    crate::tool_contract! {
+        input_schema: Self,
+        llm_input_schema: Versioned,
+        side_effects: Process,
+        replay_policy: Never,
+        turn_scope: LaterTurn,
+        concurrency: WriteExclusive,
+        surface_policy: Configured,
+    }
+
     fn kind(&self) -> ToolKind {
         ToolKind::Monitor
     }

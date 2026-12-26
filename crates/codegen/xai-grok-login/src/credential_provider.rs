@@ -47,6 +47,9 @@ fn pre_send_refresh_budget(remaining_wire_life: std::time::Duration) -> std::tim
 }
 
 impl xai_grok_sampler::BearerResolver for WireValidBearerResolver {
+    fn is_session_token(&self) -> bool {
+        true
+    }
     fn current_bearer(&self) -> Option<String> {
         // The samplers attach this resolver whenever the endpoint is a first-party xAI URL.
         // A session minted by another authority would send its token there on every chat call.
@@ -163,6 +166,10 @@ impl HttpAuth for ShellAuthCredentialProvider {
 
 #[async_trait::async_trait]
 impl AuthCredentialProvider for ShellAuthCredentialProvider {
+    fn permits_destination(&self, url: &str) -> bool {
+        xai_grok_shell_base::util::is_xai_api_bearer_url(url)
+    }
+
     fn snapshot(&self) -> CredentialSnapshot {
         // The token must match what `HttpAuth::apply` puts on the wire (wire-valid only)
         // Identity fields may still come from a soft-expired cache
@@ -212,13 +219,14 @@ pub fn embedding_session_credentials(
     auth_manager: Option<&Arc<AuthManager>>,
     api_key_provider: Option<xai_grok_tools::types::SharedApiKeyProvider>,
 ) -> xai_grok_memory::EndpointScopedCredentials {
+    let route = xai_grok_shell_base::provider::ProviderConfig::utility(embed_base_url, true);
     let auth_credentials = auth_manager.map(|am| {
         Arc::new(ShellAuthCredentialProvider::new(am.clone(), None, None))
             as Arc<dyn AuthCredentialProvider>
     });
     xai_grok_memory::EndpointScopedCredentials::for_endpoint(
         embed_base_url,
-        xai_grok_shell_base::util::is_xai_api_bearer_url,
+        |url| route.allows_session(url),
         auth_credentials,
         api_key_provider,
     )
@@ -386,6 +394,10 @@ impl OtelAuthCredentialProvider {
 
 #[async_trait::async_trait]
 impl AuthCredentialProvider for OtelAuthCredentialProvider {
+    fn permits_destination(&self, url: &str) -> bool {
+        xai_grok_shell_base::util::is_xai_api_bearer_url(url)
+    }
+
     fn snapshot(&self) -> CredentialSnapshot {
         // The exporter reads the token from here rather than through `apply`, so both need the guard.
         // A deployment key is configured locally, so it still applies.

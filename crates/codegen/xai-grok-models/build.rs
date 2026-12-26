@@ -13,8 +13,7 @@
 //!     reads the same schema; no hardcoded copies in this crate).
 //!
 //! The gate logic lives in `src/param_gate_check.rs` — the same file the
-//! `#[cfg(test)]` selftest runs against mutated schemas (std + serde_json
-//! only, so both contexts compile it).
+//! `#[cfg(test)]` selftest runs against mutated schemas and catalogs.
 //!
 //! `GROK_MODELS_PARAMGATE_SCHEMA` overrides the schema path — a test hook so
 //! the gate can be exercised end-to-end against a mutated temp schema
@@ -59,7 +58,10 @@ fn main() {
         }
     };
     println!("cargo:rerun-if-changed=src/lib.rs");
+    println!("cargo:rerun-if-changed=src/param_gate_check.rs");
     println!("cargo:rerun-if-changed=default_models.json");
+    println!("cargo:rerun-if-changed=catalog_overlay.json");
+    println!("cargo:rerun-if-changed=catalog_generated.json");
 
     let schema_text = read_or_die(&schema_path, "config.schema.json");
     let lib_text = read_or_die(&manifest_dir.join("src/lib.rs"), "src/lib.rs");
@@ -68,7 +70,16 @@ fn main() {
         "default_models.json",
     );
 
-    let report = gate::run_gate(&schema_text, &lib_text, &baked_text);
+    let overlay_text = read_or_die(
+        &manifest_dir.join("catalog_overlay.json"),
+        "catalog_overlay.json",
+    );
+    let generated_text = read_or_die(
+        &manifest_dir.join("catalog_generated.json"),
+        "catalog_generated.json",
+    );
+    let mut report = gate::run_gate(&schema_text, &lib_text, &baked_text);
+    report.check_catalog(&baked_text, &overlay_text, &generated_text);
     if !report.errors.is_empty() {
         eprintln!(
             "xai-grok-models param-gate: {} param drift error(s) — \
@@ -99,31 +110,25 @@ or classify it in src/param_gate_check.rs with a reason."
     generated.push_str(
         "// Derived at build time from crates/codegen/xai-grok-shell/config.schema.json\n",
     );
-    generated.push_str("// (single source of truth; the sibling Python gate reads the same schema).\n");
-    generated.push_str(
-        "/// `ConfigModelOverride` properties, sorted. The full config-row surface.\n",
-    );
+    generated
+        .push_str("// (single source of truth; the sibling Python gate reads the same schema).\n");
+    generated
+        .push_str("/// `ConfigModelOverride` properties, sorted. The full config-row surface.\n");
     generated.push_str("pub const SCHEMA_PROPERTIES: &[&str] = ");
     generated.push_str(&const_list(&report.schema_properties));
     generated.push_str(";\n\n");
-    generated.push_str(
-        "/// `DefaultModelEntry` fields, declaration order. The row surface.\n",
-    );
+    generated.push_str("/// `DefaultModelEntry` fields, declaration order. The row surface.\n");
     generated.push_str("pub const STRUCT_FIELDS: &[&str] = ");
     generated.push_str(&const_list(&report.struct_fields));
     generated.push_str(";\n\n");
-    generated.push_str(
-        "/// Curation-required fields: (DefaultModelEntry ∩ schema) minus the\n",
-    );
+    generated.push_str("/// Curation-required fields: (DefaultModelEntry ∩ schema) minus the\n");
     generated.push_str(
         "/// documented excludes (row identity, free-form prose, C-class generated caps).\n",
     );
     generated.push_str("pub const REQUIRED_FIELDS: &[&str] = ");
     generated.push_str(&const_list(&report.required_fields));
     generated.push_str(";\n\n");
-    generated.push_str(
-        "/// Canonical effort values (`#/definitions/ReasoningEffort.enum`).\n",
-    );
+    generated.push_str("/// Canonical effort values (`#/definitions/ReasoningEffort.enum`).\n");
     generated.push_str("pub const EFFORT_VALUES: &[&str] = ");
     generated.push_str(&const_list(&report.effort_values));
     generated.push_str(";\n");

@@ -1,38 +1,14 @@
-//! CATALOG-BAKE-1 (apex-071): baked catalog (generated + curated overlay)
-//! parse + Layer-1 seam tests.
-//!
-//! v2 (operator-adjudicated 3-delta, 2026-09-19):
-//! - D1: the merged catalog bakes IN PLACE into `default_models.json`
-//!   (upstream shape: role pins + models array). There is no separate
-//!   baked layer anymore — the bundled seed IS the catalog.
-//! - D2: the seed path consumes the enriched `xai-grok-models` rows
-//!   (rich O/H fields + the generated cap aliases), so the offline
-//!   fallback carries the whole curated catalog.
-//! - D3: the gate is fail-closed on overlay completeness (python side);
-//!   the overlay is the single curated place for wire semantics.
-//!
-//! What these tests pin:
-//! - overlay (O/H) values ride the bundled rows (overlay wins over
-//!   generated; the pre-bake seed rows migrate byte-for-value into the
-//!   overlay, so the merged pre-bake rows differ from the old seed ONLY
-//!   where the operator curation says so);
-//! - generated (C) caps survive the merge (generated wins over defaults,
-//!   curated overlay beats generated on collision);
-//! - donor contract: the PRE_BAKE_SEED_KEYS rows are the ONLY donors for
-//!   prefetched (live) rows — the generated additions ride the fallback
-//!   but never donate (live fetch still wins when present);
-//! - the row-aware seams run at resolution on ALL bundled rows
-//!   (ZC-PREBAKE-SEAM-1 / apex-b0f: the pre-bake seam exemption is
-//!   retired — the mechanism is taken wholesale upon the feature gate;
-//!   the PRE_BAKE_SEED_KEYS DONOR contract stays pre-bake-only);
-//! - role pins ride the baked file (crate accessors read them);
-//! - the 11-row apex-93d frontier fixture (generated naming:
-//!   `max_input_tokens`/`max_output_tokens`) parses through the same
-//!   enriched crate struct with the ceiling values surviving the fold.
+//! The baked catalog supplies the offline rows and role defaults. Each bundled
+//! key also supplies defaults for missing fields on a matching live row.
+//! Cover both paths and the generated frontier fixture's ceiling aliases.
 
 use std::num::NonZeroU64;
 
 use indexmap::IndexMap;
+use xai_grok_sampling_types::{
+    Embeddings, InputModality, ModelFamily, ResponsesFraming, ToolSearchMode,
+};
+use xai_grok_shell_base::provider::AuthMethod;
 
 use crate::agent::config::{
     default_model_entries, entry_config_from_default_row, resolve_model_list, Config, EnvKeys,
@@ -144,7 +120,7 @@ fn bundled_catalog_parses_rich_rows() {
     assert_eq!(
         entries.len(),
         BUNDLED_ROW_COUNT,
-        "one bundled row per generated model + the bake-listed seed row"
+        "one bundled row per approved model"
     );
 
     // Overlay (O/H) values ride the rows — overlay wins over generated.
@@ -152,7 +128,7 @@ fn bundled_catalog_parses_rich_rows() {
     assert_eq!(sol.api_backend, ApiBackend::Responses);
     assert!(sol.strict_responses_input, "sol: strict responses pin from the overlay");
     assert_eq!(sol.multi_agent_v2, Some(true), "sol: v2 multi-agent gate");
-    assert_eq!(sol.model_family.as_deref(), Some("codex"));
+    assert_eq!(sol.model_family, Some(ModelFamily::Codex));
     assert_eq!(
         sol.extra_headers.get("x-litellm-tags"),
         None,
@@ -224,8 +200,8 @@ fn bundled_catalog_parses_rich_rows() {
                 "{key}: every claude row in the catalog is messages-pinned"
             );
             assert_eq!(
-                entry.info.model_family.as_deref(),
-                Some("anthropic"),
+                entry.info.model_family,
+                Some(ModelFamily::Anthropic),
                 "{key}: claude rows carry the anthropic family (D3 required field)"
             );
         }
@@ -238,10 +214,7 @@ fn bundled_catalog_parses_rich_rows() {
     // "explicit pin + generated caps" shape.
     let gem = &entries["gemini-3.8-flash"].info;
     assert_eq!(gem.api_backend, ApiBackend::Interactions);
-    assert_eq!(
-        gem.tool_search,
-        xai_grok_sampling_types::ToolSearchMode::Client
-    );
+    assert_eq!(gem.tool_search, ToolSearchMode::Client);
     assert_eq!(
         gem.auth_scheme,
         xai_grok_sampling_types::AuthScheme::XGoogApiKey
@@ -251,16 +224,13 @@ fn bundled_catalog_parses_rich_rows() {
         "https://generativelanguage.googleapis.com/v1beta"
     );
     assert_eq!(gem.server_tools.as_deref(), Some("code_execution"));
-    assert_eq!(gem.model_family.as_deref(), Some("google"));
+    assert_eq!(gem.model_family, Some(ModelFamily::Google));
     assert_eq!(gem.context_window, NonZeroU64::new(1_048_576).unwrap());
     assert_eq!(gem.max_completion_tokens, Some(65_536));
 
     let helium = &entries["gemini-helium"].info;
     assert_eq!(helium.api_backend, ApiBackend::Interactions);
-    assert_eq!(
-        helium.tool_search,
-        xai_grok_sampling_types::ToolSearchMode::Client
-    );
+    assert_eq!(helium.tool_search, ToolSearchMode::Client);
     assert_eq!(
         helium.auth_scheme,
         xai_grok_sampling_types::AuthScheme::XGoogApiKey
@@ -279,6 +249,164 @@ fn bundled_catalog_parses_rich_rows() {
             xai_grok_sampling_types::ReasoningEffort::High,
             xai_grok_sampling_types::ReasoningEffort::Xhigh,
         ]
+    );
+}
+
+#[test]
+fn bundled_rows_bind_typed_capabilities_and_limits() {
+    use std::collections::BTreeSet;
+
+    let rows = resolve_model_list(&Config::default(), None);
+    assert_eq!(rows.len(), BUNDLED_ROW_COUNT);
+    for (key, row) in rows {
+        let info = &row.info;
+        let (family, backend, search, embeddings, context, output) = match key.as_str() {
+            "claude-opus-5.5" | "claude-sonnet-5.5" => (
+                ModelFamily::Anthropic,
+                ApiBackend::Messages,
+                ToolSearchMode::Server,
+                Embeddings::None,
+                1_000_000,
+                128_000,
+            ),
+            "gemini-3.1-pro-preview" | "gemini-4-argon" => (
+                ModelFamily::Google,
+                ApiBackend::Interactions,
+                ToolSearchMode::Off,
+                Embeddings::GoogleEmbedContent,
+                1_048_576,
+                65_536,
+            ),
+            "gemini-3.8-flash" | "gemini-4-carbon" | "gemini-helium" => (
+                ModelFamily::Google,
+                ApiBackend::Interactions,
+                ToolSearchMode::Client,
+                Embeddings::GoogleEmbedContent,
+                1_048_576,
+                65_536,
+            ),
+            "gpt-6-luna" | "gpt-6.1-sol" | "gpt-6.1-terra" => (
+                ModelFamily::Codex,
+                ApiBackend::Responses,
+                ToolSearchMode::Client,
+                Embeddings::OpenAiCompatible,
+                922_000,
+                128_000,
+            ),
+            "grok-4.7" => (
+                ModelFamily::Xai,
+                ApiBackend::Responses,
+                ToolSearchMode::Off,
+                Embeddings::OpenAiCompatible,
+                524_288,
+                524_288,
+            ),
+            _ => panic!("unexpected bundled model {key}"),
+        };
+        let route = info.bind(&info.base_url, AuthMethod::ApiKey);
+        let wire = &route.wire_capabilities;
+        assert_eq!(route.model_family, Some(family), "{key}");
+        assert_eq!(info.api_backend, backend, "{key}");
+        assert_eq!(
+            info.multi_agent_v2,
+            Some(family == ModelFamily::Codex),
+            "{key}"
+        );
+        assert_eq!(wire.tool_search, search, "{key}");
+        assert_eq!(
+            info.supports_search_tool,
+            search.legacy_admission_bit(backend.clone()),
+            "{key}"
+        );
+        assert_eq!(wire.embeddings, embeddings, "{key}");
+        assert_eq!(wire.responses_framing, ResponsesFraming::Standard, "{key}");
+        assert_eq!(
+            wire.hosted_tools.code_execution,
+            family == ModelFamily::Google,
+            "{key}"
+        );
+        assert_eq!(
+            wire.input_modalities,
+            BTreeSet::from([InputModality::Text, InputModality::Image]),
+            "{key}"
+        );
+        assert_eq!(wire.context_window, NonZeroU64::new(context), "{key}");
+        assert_eq!(
+            wire.max_output_tokens.map(|cap| cap.get()),
+            Some(output),
+            "{key}"
+        );
+        assert_eq!(
+            wire.max_request_bytes,
+            Some(backend.default_max_request_bytes()),
+            "{key}"
+        );
+        assert_eq!(
+            wire.context_management.clear_thinking_20251015,
+            family == ModelFamily::Anthropic,
+            "{key}"
+        );
+        assert_eq!(
+            wire.context_management.clear_tool_uses_20250919,
+            family == ModelFamily::Anthropic,
+            "{key}"
+        );
+    }
+}
+
+#[test]
+fn request_budget_and_beta_override_preserve_the_tighter_output_ceiling() {
+    let key = "claude-sonnet-5.5";
+    let raw = toml::from_str(
+        r#"
+        [model."claude-sonnet-5.5"]
+        max_completion_tokens = 8000
+        wire_capabilities = { anthropic_betas = [] }
+    "#,
+    )
+    .unwrap();
+    let cfg = Config::new_from_toml_cfg(&raw).unwrap();
+    for (feed, expected) in [
+        (None, 128_000),
+        (Some(64_000), 64_000),
+        (Some(200_000), 128_000),
+    ] {
+        let prefetched = feed.map(|limit| {
+            let mut row = live_row(key);
+            row.info.feed_max_output_tokens = Some(limit);
+            IndexMap::from([(key.to_owned(), row)])
+        });
+        let resolved = resolve_model_list(&cfg, prefetched);
+        let info = &resolved[key].info;
+        let route = info.bind(&info.base_url, AuthMethod::ApiKey);
+        assert_eq!(info.max_completion_tokens, Some(8_000));
+        assert!(route.wire_capabilities.anthropic_betas.is_empty());
+        assert_eq!(
+            route.wire_capabilities.max_output_tokens.map(|n| n.get()),
+            Some(expected),
+            "feed limit {feed:?}"
+        );
+    }
+}
+
+#[test]
+fn changed_feed_backend_does_not_inherit_messages_features() {
+    let key = "claude-sonnet-5.5";
+    let mut row = live_row(key);
+    row.info.api_backend = ApiBackend::Responses;
+    row.info.feed_api_backend = Some(ApiBackend::Responses);
+    let resolved = resolve_model_list(
+        &Config::default(),
+        Some(IndexMap::from([(key.to_owned(), row)])),
+    );
+    let info = &resolved[key].info;
+    assert_eq!(info.api_backend, ApiBackend::Responses);
+    assert!(info.wire_capabilities.is_none());
+    let route = info.bind(&info.base_url, AuthMethod::ApiKey);
+    assert!(route.wire_capabilities.anthropic_betas.is_empty());
+    assert_eq!(
+        route.wire_capabilities.context_management,
+        Default::default()
     );
 }
 
@@ -339,7 +467,7 @@ fn donor_map_is_pre_bake_seed_keys_only() {
     );
     for key in ["grok-4.6", "grok-4.7"] {
         assert_eq!(resolved[key].info.api_backend, ApiBackend::Responses);
-        assert_eq!(resolved[key].info.model_family.as_deref(), Some("xai"));
+        assert_eq!(resolved[key].info.model_family, Some(ModelFamily::Xai));
     }
     let claude = &resolved["claude-sonnet-5.5"];
     assert_eq!(
@@ -358,7 +486,7 @@ fn donor_map_is_pre_bake_seed_keys_only() {
 fn non_seed_claude_with_xai_family_does_not_inherit_bundled_messages() {
     let bundled = default_model_entries(&EndpointsConfig::default());
     let mut row = live_row("claude-sonnet-5.5");
-    row.info.model_family = Some("xai".to_string());
+    row.info.model_family = Some(ModelFamily::Xai);
     let prefetched = IndexMap::from([("claude-sonnet-5.5".to_string(), row)]);
     let resolved = resolve_model_list(&Config::default(), Some(prefetched));
     let claude = &resolved["claude-sonnet-5.5"];
@@ -367,7 +495,7 @@ fn non_seed_claude_with_xai_family_does_not_inherit_bundled_messages() {
         bundled["claude-sonnet-5.5"].info.context_window,
         "the same-key bundled row donates the window"
     );
-    assert_eq!(claude.info.model_family.as_deref(), Some("xai"));
+    assert_eq!(claude.info.model_family, Some(ModelFamily::Xai));
     assert_eq!(claude.info.feed_api_backend, None);
     assert_eq!(
         claude.info.api_backend,
@@ -393,7 +521,7 @@ fn fallback_path_seams_run_on_all_bundled_rows() {
         ApiBackend::Responses,
         "curated responses pin survives the seams"
     );
-    assert_eq!(g5c.info.model_family.as_deref(), Some("codex"));
+    assert_eq!(g5c.info.model_family, Some(ModelFamily::Codex));
     let gpt4 = resolved
         .get("claude-sonnet-5.5")
         .expect("claude-sonnet-5.5 rides the fallback");
@@ -437,7 +565,7 @@ fn fallback_path_seams_run_on_all_bundled_rows() {
 /// pair) silently skipped the pre-bake seed rows, so `gpt-5.6-sol`
 /// failed closed on model switch in the no-endpoint baked-catalog
 /// situation while `gpt-5.6-sol-1m` (non-pre-bake, fill-receiving)
-/// worked. The donor contract stays pre-bake-only (separate pin).
+/// worked.
 #[test]
 fn fallback_path_seams_run_on_pre_bake_rows_too() {
     let historical = grok_bake_is_historical();
@@ -564,7 +692,7 @@ fn role_pins_come_from_the_baked_file() {
     );
 }
 
-fn grok_bake_is_historical() -> bool {
+pub(super) fn grok_bake_is_historical() -> bool {
     let entries = default_model_entries(&EndpointsConfig::default());
     let active: Vec<_> = PRE_BAKE_SEED_KEYS
         .into_iter()
@@ -575,7 +703,7 @@ fn grok_bake_is_historical() -> bool {
         [] => false,
         _ => panic!("unexpected embedded donor intersection: {active:?}"),
     };
-    let mut expected = vec![
+    let expected = [
         "claude-opus-5.5",
         "claude-sonnet-5.5",
         "gemini-3.1-pro-preview",
@@ -588,11 +716,10 @@ fn grok_bake_is_historical() -> bool {
         "gpt-6.1-terra",
         if historical { "grok-4.6" } else { "grok-4.7" },
     ];
-    expected.sort_unstable();
     assert_eq!(
         entries.keys().map(String::as_str).collect::<Vec<_>>(),
         expected,
-        "the folded ten-row catalogue retains the Grok donor contract"
+        "the catalog must contain the eleven approved model ids"
     );
     historical
 }

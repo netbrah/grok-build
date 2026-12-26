@@ -1146,6 +1146,16 @@ struct SnapshotRegisteredTool {
 }
 
 impl xai_grok_tools::types::tool_metadata::ToolMetadata for SnapshotRegisteredTool {
+    xai_grok_tools::tool_contract! {
+        input_schema: Self,
+        llm_input_schema: Remote,
+        side_effects: Unknown,
+        replay_policy: Never,
+        turn_scope: Owned,
+        concurrency: WriteExclusive,
+        surface_policy: Dynamic,
+    }
+
     fn kind(&self) -> xai_grok_tools::types::tool::ToolKind {
         self.kind
     }
@@ -1655,6 +1665,16 @@ struct ParentGoldenTool {
 }
 
 impl xai_grok_tools::types::tool_metadata::ToolMetadata for ParentGoldenTool {
+    xai_grok_tools::tool_contract! {
+        input_schema: Self,
+        llm_input_schema: Remote,
+        side_effects: Unknown,
+        replay_policy: Never,
+        turn_scope: Owned,
+        concurrency: WriteExclusive,
+        surface_policy: Dynamic,
+    }
+
     fn kind(&self) -> xai_grok_tools::types::tool::ToolKind {
         self.kind
     }
@@ -1818,6 +1838,7 @@ async fn parent_golden_fixture(
     binding.config.max_completion_tokens = Some(512);
     binding.config.extra_headers.clear();
     binding.credentials = xai_chat_state::Credentials {
+        route: None,
         api_key: Some("parent-capture-fixture".into()),
         auth_type: xai_chat_state::AuthType::ApiKey,
         alpha_test_key: None,

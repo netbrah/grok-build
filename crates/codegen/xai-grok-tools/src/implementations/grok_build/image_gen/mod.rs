@@ -104,21 +104,29 @@ impl ImageGenClient {
         let mut headers = reqwest::header::HeaderMap::new();
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
 
-        extra_headers.into_iter().try_for_each(|(key, value)| {
-            let header_name =
-                reqwest::header::HeaderName::from_bytes(key.as_bytes()).map_err(|e| {
+        let route = xai_grok_shell_base::provider::ProviderConfig::utility(
+            base_url,
+            api_key_provider.is_some(),
+        );
+        let api_key_provider = api_key_provider.filter(|_| route.allows_session(base_url));
+        extra_headers
+            .iter()
+            .filter(|(key, _)| route.permits_header(key, base_url))
+            .try_for_each(|(key, value)| {
+                let header_name =
+                    reqwest::header::HeaderName::from_bytes(key.as_bytes()).map_err(|e| {
+                        xai_tool_runtime::ToolError::invalid_arguments(format!(
+                            "Invalid header name '{key}': {e}"
+                        ))
+                    })?;
+                let header_value = HeaderValue::from_str(value).map_err(|e| {
                     xai_tool_runtime::ToolError::invalid_arguments(format!(
-                        "Invalid header name '{key}': {e}"
+                        "Invalid header value for '{key}': {e}"
                     ))
                 })?;
-            let header_value = HeaderValue::from_str(value).map_err(|e| {
-                xai_tool_runtime::ToolError::invalid_arguments(format!(
-                    "Invalid header value for '{key}': {e}"
-                ))
+                headers.insert(header_name, header_value);
+                Ok::<(), xai_tool_runtime::ToolError>(())
             })?;
-            headers.insert(header_name, header_value);
-            Ok::<(), xai_tool_runtime::ToolError>(())
-        })?;
 
         // Process-cached: timeouts are constants, so the headers key
         // suffices; the session id is attached per request, not here.
@@ -129,6 +137,7 @@ impl ImageGenClient {
                 builder
                     .timeout(std::time::Duration::from_secs(IMAGE_GEN_TIMEOUT_SECS))
                     .read_timeout(std::time::Duration::from_secs(IMAGE_GEN_READ_TIMEOUT_SECS))
+                    .redirect(reqwest::redirect::Policy::none())
                     .default_headers(headers.clone())
             })
         })
@@ -156,6 +165,7 @@ impl ImageGenClient {
     /// `extra_headers` value is never overridden.
     pub fn with_session_id(mut self, session_id: &str) -> Self {
         if !self.defaults_have_session_header
+            && xai_grok_shell_base::util::is_trusted_xai_https_url(&self.base_url)
             && let Ok(value) = HeaderValue::from_str(session_id)
         {
             self.session_header = Some(value);
@@ -399,6 +409,16 @@ struct ImageGenData {
 pub struct ImageGenTool;
 
 impl crate::types::tool_metadata::ToolMetadata for ImageGenTool {
+    crate::tool_contract! {
+        input_schema: Self,
+        llm_input_schema: Versioned,
+        side_effects: NetworkAndFiles,
+        replay_policy: Never,
+        turn_scope: Owned,
+        concurrency: WriteExclusive,
+        surface_policy: Configured,
+    }
+
     fn kind(&self) -> ToolKind {
         ToolKind::ImageGen
     }

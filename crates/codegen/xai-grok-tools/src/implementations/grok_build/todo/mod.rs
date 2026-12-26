@@ -253,6 +253,16 @@ pub struct TodoWriteInput {
 pub struct TodoWriteTool;
 
 impl crate::types::tool_metadata::ToolMetadata for TodoWriteTool {
+    crate::tool_contract! {
+        input_schema: Self,
+        llm_input_schema: Versioned,
+        side_effects: SessionMutation,
+        replay_policy: Never,
+        turn_scope: Owned,
+        concurrency: WriteExclusive,
+        surface_policy: Configured,
+    }
+
     fn kind(&self) -> ToolKind {
         ToolKind::Plan
     }

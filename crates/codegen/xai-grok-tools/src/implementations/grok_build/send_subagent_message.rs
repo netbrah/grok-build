@@ -197,6 +197,16 @@ impl xai_tool_runtime::ToolOutput for SendSubagentMessageOutput {}
 pub struct SendSubagentMessageTool;
 
 impl crate::types::tool_metadata::ToolMetadata for SendSubagentMessageTool {
+    crate::tool_contract! {
+        input_schema: Self,
+        llm_input_schema: Versioned,
+        side_effects: AgentMessage,
+        replay_policy: Never,
+        turn_scope: OtherAgent,
+        concurrency: WriteExclusive,
+        surface_policy: Configured,
+    }
+
     fn kind(&self) -> ToolKind {
         ToolKind::ActiveAgentMessage
     }

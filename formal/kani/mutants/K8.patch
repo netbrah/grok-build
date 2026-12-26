@@ -1,0 +1,7 @@
+--- a/crates/codegen/xai-grok-session-kernel/src/chain.rs
++++ b/crates/codegen/xai-grok-session-kernel/src/chain.rs
+@@ -41,3 +41,3 @@
+     }
+-    Some(index + 1)
++    Some(physical)
+ }

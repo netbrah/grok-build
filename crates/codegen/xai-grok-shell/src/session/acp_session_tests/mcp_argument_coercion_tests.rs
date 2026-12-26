@@ -8,7 +8,6 @@ use xai_grok_tools::types::output::{MCPOutput, ToolOutput, ToolRunResult};
 const SPLUNK: &str = "splunk__RunSearch";
 const COMPACT: &str = r#"{"SPL":"index=main"}"#;
 const SPLUNK_BODY: &str = "The requested tool `splunk__RunSearch` for this `use_tool` call required `input` to be a string, yet a JSON object was provided. The system coerced and sent your value as a JSON-encoded string. Please provide the correct schema next call.";
-const COULD_NOT: &str = "The requested tool `splunk__RunSearch` for this `use_tool` call required `input` to be an object, yet a string was provided. The system could not coerce this value. Please provide the correct schema next call.";
 
 fn wrapped(body: &str) -> String {
     format!("<system-reminder>\n{body}\n</system-reminder>")
@@ -26,7 +25,9 @@ async fn open_actor() -> (
         tokio::sync::mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
     let (persistence_tx, _persistence_rx) =
         tokio::sync::mpsc::unbounded_channel::<PersistenceMsg>();
-    let (actor, event_rx) = create_test_actor_ex(0, 256_000, 85, gateway_tx, persistence_tx).await;
+    let (mut actor, event_rx) =
+        create_test_actor_ex(0, 256_000, 85, gateway_tx, persistence_tx).await;
+    approve_permission_prompts(&mut actor);
     tokio::task::spawn_local(async move {
         while let Some(msg) = gateway_rx.recv().await {
             if let xai_acp_lib::AcpClientMessage::SessionNotification(args) = msg {
@@ -52,6 +53,14 @@ async fn use_tool_actor() -> (
 }
 
 fn seed(actor: &SessionActor, schema: serde_json::Value) {
+    actor
+        .tool_bridge_handle()
+        .register_mcp_tools(
+            SPLUNK.to_owned(),
+            RegisteredSplunkTool,
+            Some(schema.clone()),
+        )
+        .unwrap();
     actor.tool_metadata_snapshot.lock().unwrap().tools.push(
         crate::session::tool_index::ToolMetadata {
             qualified_name: SPLUNK.to_owned(),
@@ -76,7 +85,7 @@ async fn prepare(actor: &SessionActor, name: &str, arguments: &str) -> PreparedT
         actor.prepare_tool_call(call, &mut deferred, None),
     )
     .await
-    .expect("prepare_tool_call must not hang (a hang means a permission prompt was issued)")
+    .expect("prepare_tool_call must complete after the test client approves")
     .expect("prepare_tool_call must not error")
     {
         Ok(prepared) => prepared,
@@ -257,62 +266,30 @@ async fn use_tool_coerces_before_permission_and_appends_reminder() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn could_not_coerce_still_prepares_and_appends_reminder() {
+async fn invalid_or_unresolved_mcp_input_is_denied_before_dispatch() {
     tokio::task::LocalSet::new()
         .run_until(async {
             let (actor, _event_rx) = use_tool_actor().await;
+            let call = || ToolCallResponse {
+                id: "unresolved".into(),
+                kind: "function".into(),
+                function: crate::sampling::types::ToolCallFunction::new(
+                    "use_tool",
+                    r#"{"tool_name":"splunk__RunSearch","tool_input":{"input":"not json"}}"#,
+                ),
+            };
+            assert!(matches!(
+                prepare_call(&actor, call()).await,
+                Err(ToolLoop::ToolParsingError)
+            ));
             seed(
                 &actor,
                 serde_json::json!({"type": "object", "properties": {"input": {"type": "object"}}}),
             );
-            let arguments =
-                r#"{"tool_name":"splunk__RunSearch","tool_input":{"input":"not json"}}"#;
-            let prepared = prepare(&actor, "use_tool", arguments).await;
-            assert_eq!(
-                prepared
-                    .parsed_args
-                    .pointer("/tool_input/input")
-                    .and_then(|v| v.as_str()),
-                Some("not json")
-            );
-            let note = prepared.coercion_note.expect("could not coerce reminds");
-            assert_eq!(note, wrapped(COULD_NOT));
-            push_mcp(
-                &actor,
-                "call-bad",
-                Some(note.as_str()),
-                &prepared.parsed_args,
-                ToolOutput::MCP(MCPOutput::errored(
-                    SPLUNK.into(),
-                    "splunk".into(),
-                    "server said no".into(),
-                )),
-                "server said no",
-            )
-            .await;
-            let bad_history = chat_history(&actor, "call-bad").await;
-            assert!(bad_history.contains("server said no"), "{bad_history}");
-            assert!(bad_history.ends_with(note.as_str()), "{bad_history}");
-            let server_at = bad_history.find("server said no").expect("server text");
-            let reminder_at = bad_history.rfind("<system-reminder>").expect("reminder");
-            assert!(server_at < reminder_at, "{bad_history}");
-        })
-        .await;
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn missing_schema_row_leaves_arguments_unchanged() {
-    tokio::task::LocalSet::new()
-        .run_until(async {
-            let (actor, _event_rx) = use_tool_actor().await;
-            let arguments =
-                r#"{"tool_name":"splunk__RunSearch","tool_input":{"input":{"SPL":"index=main"}}}"#;
-            let prepared = prepare(&actor, "use_tool", arguments).await;
-            assert_eq!(
-                prepared.parsed_args,
-                serde_json::from_str::<serde_json::Value>(arguments).expect("arguments are json")
-            );
-            assert!(prepared.coercion_note.is_none());
+            assert!(matches!(
+                prepare_call(&actor, call()).await,
+                Err(ToolLoop::ToolParsingError)
+            ));
         })
         .await;
 }
@@ -321,6 +298,16 @@ async fn missing_schema_row_leaves_arguments_unchanged() {
 struct RegisteredSplunkTool;
 
 impl xai_grok_tools::types::tool_metadata::ToolMetadata for RegisteredSplunkTool {
+    xai_grok_tools::tool_contract! {
+        input_schema: Self,
+        llm_input_schema: Remote,
+        side_effects: Unknown,
+        replay_policy: Never,
+        turn_scope: Owned,
+        concurrency: WriteExclusive,
+        surface_policy: Dynamic,
+    }
+
     fn kind(&self) -> xai_grok_tools::types::tool::ToolKind {
         xai_grok_tools::types::tool::ToolKind::Other
     }
@@ -363,16 +350,6 @@ async fn direct_mcp_tool_coerces_from_snapshot_schema() {
     tokio::task::LocalSet::new()
         .run_until(async {
             let (actor, _event_rx) = open_actor().await;
-            actor
-                .agent
-                .borrow()
-                .tool_bridge()
-                .register_mcp_tools(
-                    SPLUNK.to_owned(),
-                    RegisteredSplunkTool,
-                    Some(serde_json::json!({"type": "object"})),
-                )
-                .expect("stub tool registration must succeed");
             actor
                 .mcp_state
                 .lock()

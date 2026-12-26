@@ -23,6 +23,58 @@ thread_local! {
     static EFFORT_PAIR_PROBE: std::cell::RefCell<Option<xai_chat_state::RequestTransportBinding>> = const { std::cell::RefCell::new(None) };
 }
 impl SessionActor {
+    /// Resolve the full row together. Only conversation identity and local
+    /// client metadata can cross endpoint boundaries.
+    pub(super) fn transport_for_model(
+        &self,
+        captured: &xai_chat_state::RequestTransportBinding,
+        model: &str,
+    ) -> Result<Option<xai_chat_state::RequestTransportBinding>, ()> {
+        let credentials = &captured.credentials;
+        let session = (credentials.auth_type == xai_chat_state::AuthType::SessionToken)
+            .then_some(credentials.api_key.as_deref())
+            .flatten();
+        let Some((entry, resolved)) = crate::agent::config::resolve_routed_model(
+            model,
+            session,
+            Some(&self.models_manager.models()),
+        )?
+        else {
+            return Ok(None);
+        };
+        let auth_type = resolved.auth_type;
+        let sampler = crate::agent::config::sampling_config_for_model(
+            &entry,
+            resolved,
+            credentials.alpha_test_key.clone(),
+            credentials.client_version.clone(),
+            None,
+            None,
+        );
+        let mut config = super::chat_state_sampling_config(
+            &sampler,
+            xai_grok_sampler::resolve_max_retries(sampler.max_retries),
+            self.compaction
+                .context_window_override
+                .unwrap_or(entry.info.context_window),
+            &self.models_manager,
+        );
+        config.model = model.to_owned();
+        config
+            .conversation_group_id
+            .clone_from(&captured.config.conversation_group_id);
+        Ok(Some(xai_chat_state::RequestTransportBinding {
+            config,
+            credentials: xai_chat_state::Credentials {
+                route: sampler.route,
+                api_key: sampler.api_key,
+                auth_type,
+                alpha_test_key: credentials.alpha_test_key.clone(),
+                client_version: credentials.client_version.clone(),
+            },
+        }))
+    }
+
     pub(super) async fn handle_set_session_model(
         self: &std::sync::Arc<Self>,
         switch: crate::session::SessionModelSwitch,
@@ -154,9 +206,7 @@ impl SessionActor {
             mcp_toolset_server: sampling_config.mcp_toolset_server.clone(),
             responses_dialect: Some(
                 xai_grok_sampling_types::ResponsesReplayDialect::for_model_family(
-                    self.models_manager
-                        .model_family(&sampling_config.model)
-                        .as_deref(),
+                    self.models_manager.model_family(&sampling_config.model),
                 ),
             ),
         };
@@ -166,6 +216,7 @@ impl SessionActor {
             .as_ref()
             .and_then(|am| am.current_or_expired().map(|a| a.key));
         let replacement_credentials = xai_chat_state::Credentials {
+            route: sampling_config.route.clone(),
             api_key: sampling_config.api_key.clone(),
             auth_type: crate::agent::config::resolve_chat_state_auth_type(
                 sampling_config.model.as_str(),
@@ -421,7 +472,7 @@ impl SessionActor {
             .model_supports_search_tool(cfg.model.as_str());
         cfg.responses_dialect = Some(
             xai_grok_sampling_types::ResponsesReplayDialect::for_model_family(
-                self.models_manager.model_family(cfg.model.as_str()).as_deref(),
+                self.models_manager.model_family(cfg.model.as_str()),
             ),
         );
         cfg.tool_search_variants = self.models_manager.model_tool_search_variants(&cfg.model);
@@ -434,42 +485,22 @@ impl SessionActor {
                     .await;
             }
         }
-        let routed = if cfg.model == captured.config.model {
+        let replacement = if cfg.model == captured.config.model {
             None
         } else {
-            let session_key =
-                if captured.credentials.auth_type == xai_chat_state::AuthType::SessionToken {
-                    captured.credentials.api_key.as_deref()
-                } else {
-                    None
-                };
-            crate::agent::config::resolve_routed_model_credentials(&cfg.model, session_key)
+            self.transport_for_model(&captured, &cfg.model)
                 .map_err(|()| {
                     acp::Error::internal_error().data("routed model credential resolution failed")
                 })?
         };
-        let replacement = routed.filter(|resolved| {
-            resolved.base_url != captured.config.base_url
-                || resolved.api_backend != captured.config.api_backend
-                || resolved.api_key != captured.credentials.api_key
-                || resolved.auth_type != captured.credentials.auth_type
-        });
-        if let Some(resolved) = replacement {
-            cfg.base_url = resolved.base_url;
-            cfg.api_backend = resolved.api_backend;
+        if let Some(mut binding) = replacement {
+            binding.config.reasoning_effort = cfg.reasoning_effort;
+            binding.config.ultra_wire_effort = cfg.ultra_wire_effort;
+            binding.config.supports_search_tool = cfg.supports_search_tool;
+            binding.config.responses_dialect = cfg.responses_dialect;
+            binding.config.tool_search_variants = cfg.tool_search_variants;
             self.chat_state_handle
-                .replace_expected_transport_binding(
-                    captured.clone(),
-                    xai_chat_state::RequestTransportBinding {
-                        config: cfg,
-                        credentials: xai_chat_state::Credentials {
-                            api_key: resolved.api_key,
-                            auth_type: resolved.auth_type,
-                            alpha_test_key: captured.credentials.alpha_test_key.clone(),
-                            client_version: captured.credentials.client_version.clone(),
-                        },
-                    },
-                )
+                .replace_expected_transport_binding(captured.clone(), binding)
                 .await;
         } else {
             self.chat_state_handle

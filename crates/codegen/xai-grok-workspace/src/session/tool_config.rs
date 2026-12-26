@@ -464,7 +464,10 @@ impl SessionContextFactory for WorkspaceSessionContextFactory {
             if let (Some(auth), Some(url)) = (&self.auth, &self.api_base_url) {
                 let cred = auth.current();
                 match cred {
-                    xai_computer_hub_sdk::AuthCredential::Bearer { token, .. } => {
+                    xai_computer_hub_sdk::AuthCredential::Bearer { token, .. }
+                        if xai_grok_shell_base::provider::ProviderConfig::utility(url, true)
+                            .allows_session(url) =>
+                    {
                         let headers = build_proxy_headers(url);
                         web_fetch_remote_creds =
                             Some((token.clone(), url.clone(), headers.clone()));
@@ -499,7 +502,11 @@ impl SessionContextFactory for WorkspaceSessionContextFactory {
                                 model: ws_model,
                                 api_backend: ws_backend,
                                 auth_scheme: UtilityAuthScheme::Bearer,
-                                use_session_provider: true,
+                                use_session_provider:
+                                    xai_grok_shell_base::provider::ProviderConfig::utility(
+                                        url, true,
+                                    )
+                                    .allows_session(url),
                                 extra_headers: headers,
                                 alpha_test_key: None,
                                 allowed_domains: None,
@@ -578,12 +585,16 @@ fn build_proxy_headers(base_url: &str) -> indexmap::IndexMap<String, String> {
         "user-agent".to_string(),
         format!("xai-grok-workspace/{version}"),
     );
+    let route = xai_grok_shell_base::provider::ProviderConfig::utility(base_url, true);
+    if !route.permits_header("x-grok-client-version", base_url) {
+        return headers;
+    }
     headers.insert("x-grok-client-version".to_string(), version.to_string());
     headers.insert(
         "x-grok-client-identifier".to_string(),
         std::env::var("GROK_CLIENT_NAME").unwrap_or_else(|_| "grok-shell".to_string()),
     );
-    if base_url.contains("cli-chat-proxy") || base_url.contains("chat-proxy") {
+    if route.permits_header("x-xai-token-auth", base_url) {
         headers.insert("X-XAI-Token-Auth".to_string(), "xai-grok-cli".to_string());
         headers.insert(
             "x-authenticateresponse".to_string(),
@@ -619,7 +630,7 @@ fn build_web_fetch_config(
         .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("local"))
         .filter(|m| m.to_ascii_lowercase().starts_with("gemini"))
         .and_then(|model| {
-            remote_creds.map(|(api_key, base_url, extra_headers)| WebFetchRemoteRoute {
+            remote_creds.filter(|(_, url, _)| xai_grok_shell_base::provider::ProviderConfig::utility(url, true).allows_session(url)).map(|(api_key, base_url, extra_headers)| WebFetchRemoteRoute {
                 api_key,
                 base_url,
                 model,

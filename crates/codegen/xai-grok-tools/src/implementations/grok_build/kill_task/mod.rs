@@ -64,6 +64,16 @@ async fn not_found_response(
 }
 
 impl crate::types::tool_metadata::ToolMetadata for KillTaskTool {
+    crate::tool_contract! {
+        input_schema: Self,
+        llm_input_schema: Versioned,
+        side_effects: TaskControl,
+        replay_policy: Never,
+        turn_scope: OtherAgent,
+        concurrency: WriteExclusive,
+        surface_policy: Configured,
+    }
+
     fn kind(&self) -> ToolKind {
         ToolKind::KillTaskAction
     }

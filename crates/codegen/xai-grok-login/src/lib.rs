@@ -46,9 +46,9 @@ pub use auth_provider::{
 pub use auth_provider::{test_backdate_provider_mint, test_counting_provider};
 pub use config::LEGACY_AUTH_SCOPE;
 pub use config::{
-    CLI_CHAT_PROXY_BASE_URL_DEFAULT, ForceLoginTeam, GrokComConfig, OAuth2ProviderConfig,
-    OidcAuthConfig, PreferredAuthMethod, XAI_OAUTH2_ISSUER, expand_auth_alias,
-    is_xai_oauth2_issuer, xai_oauth2_issuer,
+    CLI_CHAT_PROXY_BASE_URL_DEFAULT, ForceLoginTeam, GrokComConfig, LoginCommand,
+    OAuth2ProviderConfig, OidcAuthConfig, PreferredAuthMethod, XAI_OAUTH2_ISSUER,
+    expand_auth_alias, is_xai_oauth2_issuer, xai_oauth2_issuer,
 };
 pub use config::{
     force_login_team_from_env, force_login_team_from_requirements,
@@ -80,3 +80,11 @@ pub use refresh::DiagnosticUploader;
 pub use side_call_bearer::{SharedAuthKeyProvider, shared_api_key_provider};
 pub use storage::auth_json_path;
 pub use storage::{clear_api_key, read_api_key, read_auth_json, store_api_key};
+
+// Workspace test builds can enable both JWT providers. Select one before
+// any concurrent test first asks jsonwebtoken for the process default.
+#[cfg(test)]
+#[ctor::ctor]
+fn install_jwt_crypto_provider_for_tests() {
+    let _ = jsonwebtoken::crypto::rust_crypto::DEFAULT_PROVIDER.install_default();
+}

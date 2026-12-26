@@ -5,4 +5,5 @@
 
 pub mod cpu_profile;
 pub mod env;
+pub mod provider;
 pub mod util;

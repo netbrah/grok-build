@@ -202,7 +202,7 @@ impl ToolSpecBundle {
             let mut survivor = vec![spec.clone()];
             filter(&mut survivor);
             if !survivor.is_empty() {
-                valid &= survivor.len() == 1 && same_spec(&survivor[0], &spec);
+                valid &= matches!(survivor.as_slice(), [only] if same_spec(only, &spec));
                 positions.push(position);
                 self.specs.extend(survivor);
             }
@@ -230,11 +230,11 @@ impl ToolSpecBundle {
             if let Some(companion) = &mut self.companion {
                 let coordinates = positions
                     .iter()
-                    .map(|position| companion.coordinates[*position])
+                    .map(|position| *companion.coordinates.get(*position).expect("validated coordinate"))
                     .collect();
                 let expected_specs = positions
                     .into_iter()
-                    .map(|position| companion.expected_specs[position].clone())
+                    .map(|position| companion.expected_specs.get(position).expect("validated spec").clone())
                     .collect();
                 companion.coordinates = coordinates;
                 companion.expected_specs = expected_specs;
@@ -269,14 +269,13 @@ impl ToolSpecBundle {
             Some(companion) => companion
                 .coordinates
                 .iter()
-                .map(|coordinate| Some(companion.inventory[*coordinate].2))
+                .map(|coordinate| companion.inventory.get(*coordinate).map(|entry| entry.2))
                 .collect(),
             None => vec![None; self.specs.len()],
         };
-        let mut position = 0;
+        let mut kinds = kinds.into_iter();
         self.filter_specs(|specs| {
-            let kind = kinds[position];
-            position += 1;
+            let kind = kinds.next().flatten();
             *specs =
                 child_safe_tool_specs(std::mem::take(specs), projection, messaging_grant, |_| kind);
         })

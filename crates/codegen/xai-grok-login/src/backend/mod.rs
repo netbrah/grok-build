@@ -45,7 +45,7 @@ pub trait AuthBackend {
     fn refresher(
         &self,
         manager: Arc<AuthManager>,
-        auth_provider_command: Option<String>,
+        auth_provider_command: Option<crate::LoginCommand>,
         diagnostic_uploader: Option<DiagnosticUploader>,
     ) -> Arc<dyn TokenRefresher>;
 }

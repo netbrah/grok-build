@@ -81,8 +81,7 @@ fn offline_bundled_row_fields_are_bundled_row_authority() {
         view.context_window.source
     );
     assert_eq!(
-        view.model_family.value.as_deref(),
-        oracle.info.model_family.as_deref(),
+        view.model_family.value, oracle.info.model_family,
         "gpt-5.6-terra model_family value (STOP-4)"
     );
     assert!(

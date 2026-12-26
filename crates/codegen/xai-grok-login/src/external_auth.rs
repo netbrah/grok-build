@@ -6,7 +6,6 @@ use xai_grok_shell_base::util::subprocess::CommandLog;
 use xai_grok_shell_base::util::subprocess::RunError;
 use xai_grok_shell_base::util::subprocess::RunOptions;
 use xai_grok_shell_base::util::subprocess::run_detached_with_timeout;
-use xai_grok_shell_base::util::subprocess::shell_c;
 
 /// Parse stdout into a session-credential `GrokAuth`.
 pub fn parse_output(output: &std::process::Output) -> anyhow::Result<GrokAuth> {
@@ -59,10 +58,17 @@ pub enum ExternalRefreshError {
 /// Runs the external auth binary for a headless mid-session refresh.
 /// Initial, interactive sign-in takes a separate path (`flow::run_external_auth_provider`, which bridges the provider's stderr link).
 /// This handles refresh only.
-pub async fn run_external_refresh(command: &str) -> Result<GrokAuth, ExternalRefreshError> {
-    tracing::info!(cmd = %command, timeout_secs = EXTERNAL_AUTH_REFRESH_TIMEOUT.as_secs(), "auth: running external auth provider (headless refresh)");
+pub async fn run_external_refresh(
+    command: &crate::LoginCommand,
+) -> Result<GrokAuth, ExternalRefreshError> {
+    tracing::info!(
+        timeout_secs = EXTERNAL_AUTH_REFRESH_TIMEOUT.as_secs(),
+        "auth: running external auth provider (headless refresh)"
+    );
 
-    let mut cmd = shell_c(command);
+    let mut cmd = command
+        .spawn_command()
+        .map_err(|_| ExternalRefreshError::Failed("external login authorization expired".into()))?;
     cmd.env("GROK_AUTH_EXPIRED", "1");
     // Route through the group-killing runner so a provider that spawns helpers is torn down as a unit on timeout
     let output = match run_detached_with_timeout(
@@ -70,30 +76,37 @@ pub async fn run_external_refresh(command: &str) -> Result<GrokAuth, ExternalRef
         EXTERNAL_AUTH_REFRESH_TIMEOUT,
         RunOptions {
             label: "external auth provider",
-            command_log: CommandLog::Shown(command),
+            command_log: CommandLog::Redacted,
         },
     )
     .await
     {
         Ok(output) => output,
         Err(RunError::TimedOut) => {
-            tracing::warn!(cmd = %command, "auth: external auth provider timed out (a timeout usually means it needs interactive sign-in)");
+            tracing::warn!(
+                "auth: external auth provider timed out (a timeout usually means it needs interactive sign-in)"
+            );
             return Err(ExternalRefreshError::TimedOut);
         }
         Err(RunError::SpawnFailed) => {
-            tracing::warn!(cmd = %command, "auth: external auth provider failed to start");
+            tracing::warn!("auth: external auth provider failed to start");
             return Err(ExternalRefreshError::Failed(
                 "external auth provider failed to start".into(),
             ));
         }
         Err(RunError::WaitFailed) => {
-            tracing::warn!(cmd = %command, "auth: external auth provider errored while running");
+            tracing::warn!("auth: external auth provider errored while running");
             return Err(ExternalRefreshError::Failed(
                 "external auth provider errored while running".into(),
             ));
         }
     };
 
+    if !command.is_current() {
+        return Err(ExternalRefreshError::Failed(
+            "external login authorization expired".into(),
+        ));
+    }
     match parse_output(&output) {
         Ok(auth) => {
             tracing::info!("auth: external auth provider returned fresh token");
@@ -110,7 +123,7 @@ pub async fn run_external_refresh(command: &str) -> Result<GrokAuth, ExternalRef
 
 /// Run external auth provider, carrying forward `/user`-derived fields from previous auth.
 pub async fn refresh_with_command(
-    command: &str,
+    command: &crate::LoginCommand,
     prev_auth: &GrokAuth,
 ) -> Result<GrokAuth, ExternalRefreshError> {
     let mut auth = run_external_refresh(command).await?;
@@ -121,6 +134,107 @@ pub async fn refresh_with_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn auth_provider_login_survives_disk_reads_and_unrelated_campaigns() {
+        use xai_grok_config::LoadedConfig;
+        use xai_grok_test_support::EnvGuard;
+
+        let home = tempfile::tempdir().unwrap();
+        let _home = EnvGuard::set("GROK_HOME", home.path());
+        let _managed = EnvGuard::set("GROK_MANAGED_CONFIG_PATH", home.path().join("managed.toml"));
+        let _campaign = EnvGuard::set(
+            "GROK_CAMPAIGNS_OVERRIDE",
+            r#"[{"id":"test","model":{"other":{"context_window":12345}}}]"#,
+        );
+        let path = home.path().join("config.toml");
+        let src = "[auth]\nauth_provider_command = 'printf login'\n";
+        std::fs::write(&path, src).unwrap();
+        let login = |config: &LoadedConfig| {
+            crate::GrokComConfig::from_loaded_config(config)
+                .unwrap()
+                .auth_provider_command
+                .unwrap()
+        };
+        let effective = LoadedConfig::load().unwrap();
+        let active = login(&effective);
+        let disk = LoadedConfig::load_disk_only().unwrap();
+        assert_ne!(effective.get("model"), disk.get("model"));
+        assert_eq!(run_external_refresh(&active).await.unwrap().key, "login");
+        let startup = login(&disk);
+        std::fs::write(&path, format!("{src}[model.chat]\nauth_provider = 'other'")).unwrap();
+        assert_eq!(run_external_refresh(&startup).await.unwrap().key, "login");
+        assert_eq!(run_external_refresh(&active).await.unwrap().key, "login");
+        std::fs::write(
+            &path,
+            format!("{src}[endpoints]\nmodels_base_url = 'https://other.example'"),
+        )
+        .unwrap();
+        assert!(run_external_refresh(&active).await.is_err());
+        std::fs::write(&path, src).unwrap();
+        assert!(run_external_refresh(&startup).await.is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn auth_provider_command_requires_current_global_authority() {
+        use crate::GrokComConfig;
+        use xai_grok_test_support::EnvGuard;
+        let home = tempfile::tempdir().unwrap();
+        let _home = EnvGuard::set("GROK_HOME", home.path());
+        let _env = EnvGuard::set("GROK_AUTH_PROVIDER_COMMAND", "printf env");
+        let _managed = EnvGuard::set("GROK_MANAGED_CONFIG_PATH", home.path().join("managed.toml"));
+        let path = home.path().join("config.toml");
+        let login = || {
+            let loaded = xai_grok_config::LoadedConfig::load().unwrap();
+            GrokComConfig::from_loaded_config(&loaded).unwrap()
+        };
+        let raw = "[auth]\nauth_provider_command = 'echo alias >> count; printf alias'\n";
+        let explicit =
+            "[grok_com_config]\nauth_provider_command = 'echo direct >> count; printf direct'\n";
+        assert!(!GrokComConfig::default().has_external_provider());
+        let parsed = GrokComConfig::from_effective_config(&toml::from_str(raw).unwrap()).unwrap();
+        assert!(!parsed.has_external_provider());
+        std::fs::write(home.path().join("managed.toml"), raw).unwrap();
+        assert!(!login().has_external_provider());
+        std::fs::write(
+            &path,
+            "[auth]\nauth_provider_command = '$GROK_AUTH_PROVIDER_COMMAND'",
+        )
+        .unwrap();
+        assert!(!login().has_external_provider());
+
+        std::fs::write(&path, raw).unwrap();
+        let alias = login();
+        let alias_command = alias.auth_provider_command.as_ref().unwrap();
+        assert_eq!(
+            run_external_refresh(alias_command).await.unwrap().key,
+            "alias"
+        );
+        let json = serde_json::to_string(&alias).unwrap();
+        assert!(!json.contains("echo alias"));
+        assert!(!format!("{alias:?}").contains("echo alias"));
+        assert!(
+            !serde_json::from_str::<GrokComConfig>(&json)
+                .unwrap()
+                .has_external_provider()
+        );
+
+        std::fs::write(&path, format!("{raw}{explicit}")).unwrap();
+        assert!(run_external_refresh(alias_command).await.is_err());
+        let login = login();
+        let cmd = login.auth_provider_command.as_ref().unwrap();
+        assert_eq!(run_external_refresh(cmd).await.unwrap().key, "direct");
+        std::fs::remove_file(&path).unwrap();
+        assert!(run_external_refresh(cmd).await.is_err());
+        assert_eq!(
+            std::fs::read_to_string(home.path().join("count")).unwrap(),
+            "alias\ndirect\n"
+        );
+    }
 
     #[test]
     fn parse_output_nonzero_exit_is_err() {
@@ -196,7 +310,7 @@ mod tests {
     async fn spawn_failure_is_a_non_timeout_failure() {
         // `sh -c` on a missing path is a fast non-zero exit, not a hang, so it
         // must classify as `Failed` (retryable), never `TimedOut`.
-        match run_external_refresh("/nonexistent/binary").await {
+        match run_external_refresh(&crate::LoginCommand::for_test("/nonexistent/binary")).await {
             Err(ExternalRefreshError::Failed(_)) => {}
             other => panic!("expected Failed, got {other:?}"),
         }
@@ -204,7 +318,7 @@ mod tests {
 
     #[tokio::test]
     async fn sets_grok_auth_expired_env_on_refresh() {
-        let auth = run_external_refresh("echo $GROK_AUTH_EXPIRED")
+        let auth = run_external_refresh(&crate::LoginCommand::for_test("echo $GROK_AUTH_EXPIRED"))
             .await
             .unwrap();
         assert_eq!(auth.key, "1");
@@ -219,7 +333,7 @@ mod tests {
             organization_id: Some("org-1".into()),
             ..GrokAuth::test_default()
         };
-        let auth = refresh_with_command("echo fresh-token", &prev)
+        let auth = refresh_with_command(&crate::LoginCommand::for_test("echo fresh-token"), &prev)
             .await
             .unwrap();
         assert_eq!(auth.key, "fresh-token");
@@ -238,7 +352,7 @@ mod tests {
         // Binary writes a link to stderr then blocks; the 5s refresh timeout kills it.
         let cmd = r#"echo 'Visit http://example.com/auth' >&2; sleep 20; echo token"#;
         let start = std::time::Instant::now();
-        let result = run_external_refresh(cmd).await;
+        let result = run_external_refresh(&crate::LoginCommand::for_test(cmd)).await;
         let elapsed = start.elapsed();
         assert!(
             matches!(result, Err(ExternalRefreshError::TimedOut)),

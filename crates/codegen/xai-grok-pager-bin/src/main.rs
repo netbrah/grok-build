@@ -693,9 +693,9 @@ async fn spawn_and_connect_leader(
 ) -> Result<LeaderClient> {
     use xai_grok_login::ensure_authenticated;
     xai_grok_shell::util::config::set_remote_campaigns_from_settings(remote_settings);
-    let raw_config = xai_grok_shell::config::load_effective_config()
+    let raw_config = xai_grok_shell::config::LoadedConfig::load()
         .map_err(|e| anyhow::anyhow!("Failed to load config: {e}"))?;
-    let agent_config = AgentConfig::new_from_toml_cfg(&raw_config)
+    let agent_config = AgentConfig::from_loaded_config(&raw_config)
         .map_err(|e| anyhow::anyhow!("Failed to create agent config: {e}"))?;
     let (use_leader, _) = resolve_use_leader(
         leader,
@@ -1304,9 +1304,9 @@ async fn run_agent_command(
         None
     };
     xai_grok_shell::util::config::set_remote_campaigns_from_settings(remote_settings.as_ref());
-    let raw_config = xai_grok_shell::config::load_effective_config()
+    let raw_config = xai_grok_shell::config::LoadedConfig::load()
         .map_err(|e| anyhow::anyhow!("Failed to load config: {}", e))?;
-    let mut agent_config = AgentConfig::new_from_toml_cfg(&raw_config)
+    let mut agent_config = AgentConfig::from_loaded_config(&raw_config)
         .map_err(|e| anyhow::anyhow!("Failed to create agent config: {}", e))?;
     agent_config.default_model_override = agent_args.model.clone();
     agent_config.reasoning_effort_override = agent_args

@@ -77,7 +77,7 @@ impl StrikeLadder {
 pub struct ExternalBinaryRefresher {
     runner: Arc<dyn ExternalCommandRunner>,
     snapshot: Arc<dyn AuthSnapshot>,
-    command: String,
+    command: crate::LoginCommand,
     ladder: Mutex<StrikeLadder>,
 }
 
@@ -85,7 +85,7 @@ impl ExternalBinaryRefresher {
     pub fn new(
         runner: Arc<dyn ExternalCommandRunner>,
         snapshot: Arc<dyn AuthSnapshot>,
-        command: String,
+        command: crate::LoginCommand,
     ) -> Self {
         Self {
             runner,
@@ -235,7 +235,7 @@ mod tests {
     impl ExternalCommandRunner for FakeRunner {
         async fn run_external_command(
             &self,
-            _command: &str,
+            _command: &crate::LoginCommand,
         ) -> Result<GrokAuth, ExternalRefreshError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             let mut results = self.results.lock().unwrap();
@@ -291,7 +291,11 @@ mod tests {
         runner: &Arc<FakeRunner>,
         snapshot: &Arc<FakeSnapshot>,
     ) -> ExternalBinaryRefresher {
-        ExternalBinaryRefresher::new(runner.clone(), snapshot.clone(), "auth-binary".into())
+        ExternalBinaryRefresher::new(
+            runner.clone(),
+            snapshot.clone(),
+            crate::LoginCommand::for_test("auth-binary"),
+        )
     }
 
     fn failed() -> Result<GrokAuth, ExternalRefreshError> {

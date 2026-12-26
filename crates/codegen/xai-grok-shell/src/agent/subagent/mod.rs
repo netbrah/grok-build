@@ -784,7 +784,7 @@ fn session_bearer_resolver(
     auth_method::session_token_auth_gate(
         auth_method::is_session_based_method(&ctx.auth_method_id),
         byok,
-        crate::util::is_xai_api_url(base_url),
+        crate::util::is_xai_api_bearer_url(base_url),
     )
     .then(|| {
         xai_grok_login::credential_provider::WireValidBearerResolver::shared(
@@ -832,48 +832,34 @@ async fn read_parent_sampling_config(
             let creds = binding.credentials;
             #[cfg(test)]
             parent_pair_probe().await;
+            let route =
+                crate::agent::config::captured_route(&creds, &cfg, &ctx.models_manager.models());
             let mut extra_headers = cfg.extra_headers;
-            crate::agent::config::inject_url_derived_headers(
+            crate::agent::config::inject_route_headers(
                 &mut extra_headers,
-                creds.alpha_test_key.as_deref(),
+                &route.provider,
                 &cfg.base_url,
             );
-            let auth_scheme = crate::agent::config::try_resolve_model_credentials(&cfg.model, None)
-                .map(|r| r.auth_scheme)
-                .unwrap_or_default();
+            let auth_scheme = route.provider.auth_scheme;
             let inherited_base_url = cfg.base_url.clone();
-            let strip_guard = ctx.would_strip_fallback_key(creds.api_key.as_deref());
+            let session_allowed = route.provider.allows_session(&cfg.base_url);
+            let strip_guard =
+                ctx.would_strip_fallback_key(creds.api_key.as_deref()) || !session_allowed;
             let catalog_model_id = parent_catalog_model_id(ctx, &cfg.model);
-            let model_family = ctx
-                .models_manager
-                .models()
-                .get(catalog_model_id.0.as_ref())
-                .map(|entry| entry.info.model_family.clone())
-                .unwrap_or_else(|| ctx.sampling_config.model_family.clone());
-            let strict_responses_input = ctx
-                .models_manager
-                .models()
-                .get(catalog_model_id.0.as_ref())
-                .map(|entry| entry.info.strict_responses_input)
-                .unwrap_or(ctx.sampling_config.strict_responses_input);
-            // apex-ayl.77 E2 R-B: per-model named opt-in flag (same catalog
-            // read as the strict-input gate above).
-            let normalize_content_types = ctx
-                .models_manager
-                .models()
-                .get(catalog_model_id.0.as_ref())
-                .map(|entry| entry.info.normalize_content_types)
-                .unwrap_or(ctx.sampling_config.normalize_content_types);
-            let supports_backend_search = ctx
-                .models_manager
-                .model_supports_backend_search(catalog_model_id.0.as_ref());
+            let model_family = route.model_family;
+            let strict_responses_input = route.strict_responses_input;
+            let normalize_content_types = route.normalize_content_types;
+            let supports_backend_search = route.wire_capabilities.hosted_tools.backend_search;
             let extra_response_includes = crate::agent::config::response_include_extensions(
-                supports_backend_search,
+                &route,
                 &cfg.api_backend,
                 &cfg.base_url,
             );
             let inherited = xai_grok_sampler::SamplerConfig {
-                api_key: creds.api_key,
+                route: Some(route.clone()),
+                api_key: creds.api_key.filter(|_| {
+                    creds.auth_type != xai_chat_state::AuthType::SessionToken || session_allowed
+                }),
                 base_url: cfg.base_url,
                 mtls_cert_dir: cfg.mtls_cert_dir,
                 model: cfg.model.clone(),
@@ -882,8 +868,9 @@ async fn read_parent_sampling_config(
                 top_p: cfg.top_p,
                 api_backend: cfg.api_backend,
                 auth_scheme,
-                uses_session_token: !strip_guard && ctx.sampling_config.uses_session_token,
-                request_compression: crate::util::config::request_compression_for_url(
+                uses_session_token: session_allowed,
+                request_compression: crate::util::config::resolve_compression(
+                    &route,
                     &inherited_base_url,
                 ),
                 extra_headers,
@@ -973,20 +960,24 @@ async fn read_parent_sampling_config(
         })),
     );
     let mut fallback = ctx.sampling_config.clone();
-    fallback.bearer_resolver = if ctx.would_strip_fallback_key(fallback.api_key.as_deref()) {
-        None
-    } else {
-        inherited_bearer_resolver(ctx, &fallback.model, &fallback.base_url)
-    };
     let catalog_model_id = parent_catalog_model_id(ctx, &fallback.model);
-    fallback.supports_backend_search = ctx
-        .models_manager
-        .model_supports_backend_search(catalog_model_id.0.as_ref());
-    fallback.extra_response_includes = crate::agent::config::response_include_extensions(
-        fallback.supports_backend_search,
-        &fallback.api_backend,
-        &fallback.base_url,
-    );
+    if let Some(route) = &fallback.route {
+        let session = route.provider.allows_session(&fallback.base_url);
+        fallback.bearer_resolver =
+            if !session || ctx.would_strip_fallback_key(fallback.api_key.as_deref()) {
+                None
+            } else {
+                inherited_bearer_resolver(ctx, &fallback.model, &fallback.base_url)
+            };
+        fallback.supports_backend_search = route.wire_capabilities.hosted_tools.backend_search;
+        fallback.extra_response_includes = crate::agent::config::response_include_extensions(
+            route,
+            &fallback.api_backend,
+            &fallback.base_url,
+        );
+        fallback.request_compression =
+            crate::util::config::resolve_compression(route, &fallback.base_url);
+    }
     fallback.compactions_remaining = ctx
         .models_manager
         .model_compactions_remaining(catalog_model_id.0.as_ref());
@@ -1043,7 +1034,10 @@ fn resolve_model_override_to_config(
     let session_key = ctx.auth.as_ref().map(|a| a.key.as_str());
     let has_session_key = session_key.is_some();
     let mut credentials = resolve_credentials(&entry, session_key);
-    credentials.auth_type = subagent_auth_type(Some(&entry), &ctx.auth_method_id);
+    // An ambient key retains the API-key binding even during a session login.
+    if credentials.api_key.is_none() {
+        credentials.auth_type = subagent_auth_type(Some(&entry), &ctx.auth_method_id);
+    }
     let resolved_auth_type = credentials.auth_type;
     let mut config = sampling_config_for_model(
         &entry,
@@ -1055,6 +1049,7 @@ fn resolve_model_override_to_config(
     );
     config.bearer_resolver = if !ctx.would_strip_fallback_key(config.api_key.as_deref())
         && resolved_auth_type == xai_chat_state::AuthType::SessionToken
+        && config.uses_session_token
     {
         session_bearer_resolver(
             ctx,
@@ -1223,12 +1218,12 @@ fn clean_fork_prefix_len(
         }
         dangling.is_empty()
     }
-    let mut len = items.len();
-    while len > 0 {
-        if prefix_is_clean(&items[..len]) {
-            return len;
+    let mut prefix = items;
+    while let Some((_, shorter)) = prefix.split_last() {
+        if prefix_is_clean(prefix) {
+            return prefix.len();
         }
-        len -= 1;
+        prefix = shorter;
     }
     0
 }
@@ -1531,6 +1526,7 @@ enum BootstrapInitialContext {
 }
 /// Phase 3: resume (fail-closed on copy error) > fork (live then disk, fail-open) > New.
 /// Unresolved non-empty resume is aborted by the caller before this runs.
+#[expect(clippy::too_many_arguments, reason = "keep the resume and fork inputs explicit")]
 #[tracing::instrument(skip_all)]
 async fn bootstrap_initial_context(
     request: &SubagentRequest,

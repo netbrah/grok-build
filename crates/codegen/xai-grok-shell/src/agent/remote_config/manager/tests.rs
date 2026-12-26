@@ -515,7 +515,16 @@ fn stale_fetch_result_is_discarded_after_identity_change() {
     assert!(mgr.models().contains_key("new-model"));
 }
 fn config_from_toml(toml: &str) -> config::Config {
-    config::Config::new_from_toml_cfg(&toml::from_str(toml).unwrap()).unwrap()
+    let raw = toml::from_str(toml).unwrap();
+    let config = config::Config::new_from_toml_cfg(&raw).unwrap();
+    match raw
+        .get("auth")
+        .and_then(|a| a.get("auth_provider_command"))
+        .and_then(toml::Value::as_str)
+    {
+        Some(cmd) => config.with_test_login(cmd),
+        None => config,
+    }
 }
 #[test]
 fn model_show_model_fingerprint_reads_catalog_flag() {
@@ -2019,25 +2028,43 @@ fn custom_endpoint_scope_ignores_session_identity() {
 }
 #[test]
 #[serial]
-fn custom_endpoint_scope_keys_on_the_third_party_provider_login() {
+fn custom_endpoint_scope_requires_a_verified_login_for_the_same_principal() {
     let _no_key = EnvGuard::unset("XAI_API_KEY");
     let _no_legacy = EnvGuard::unset("GROK_CODE_XAI_API_KEY");
-    let endpoints = config::EndpointsConfig::default();
+    let home = tempfile::TempDir::new().unwrap();
+    let _home = EnvGuard::set("GROK_HOME", home.path().to_str().unwrap());
+    std::fs::write(
+        home.path().join("config.toml"),
+        format!("{EXTERNAL_AUTH}{PROXY_MODELS_BASE_URL}"),
+    )
+    .unwrap();
+    let loaded = xai_grok_config::LoadedConfig::load().unwrap();
+    let config = config::Config::from_loaded_config(&loaded).unwrap();
     let identity_for = |auth: Option<&GrokAuth>| {
-        resolve_models_cache_scope(&endpoints, ModelFetchAuth::CustomEndpoint, auth).identity
+        resolve_models_cache_scope(&config.endpoints, ModelFetchAuth::CustomEndpoint, auth).identity
     };
-    let provider_login = |key: &str| GrokAuth {
-        key: key.to_owned(),
-        user_id: String::new(),
+    let mut login = GrokAuth {
+        key: "provider-token-a".into(),
+        user_id: "user-a".into(),
         auth_mode: xai_grok_login::AuthMode::External,
         ..GrokAuth::test_default()
     };
-    let login_a = identity_for(Some(&provider_login("provider-token-a")));
-    assert_ne!(identity_for(None), login_a);
-    assert_ne!(
-        identity_for(Some(&provider_login("provider-token-b"))),
-        login_a
-    );
+    assert_eq!(identity_for(None), identity_for(Some(&login)));
+    let scope = config.grok_com_config.auth_scope();
+    let store = std::collections::BTreeMap::from([(scope, login.clone())]);
+    std::fs::write(
+        home.path().join("auth.json"),
+        serde_json::to_vec(&store).unwrap(),
+    )
+    .unwrap();
+    assert_ne!(identity_for(None), identity_for(Some(&login)));
+    let redirected = config::EndpointsConfig {
+        models_list_url: Some("https://other.example/v1/models".into()),
+        ..config.endpoints.clone()
+    };
+    assert!(super::super::external_provider_auth(&redirected, Some(&login)).is_none());
+    login.user_id = "other-user".into();
+    assert_eq!(identity_for(None), identity_for(Some(&login)));
 }
 #[test]
 #[cfg_attr(
@@ -2383,7 +2410,7 @@ fn prefetch_env_resolves_when_remote_fetch_enabled() {
 }
 #[test]
 #[serial]
-fn external_provider_login_fetches_models_with_remote_fetch_off() {
+fn external_provider_login_alone_cannot_override_remote_fetch_off() {
     let home = tempfile::TempDir::new().expect("tempdir");
     std::fs::write(
         home.path().join("config.toml"),
@@ -2405,7 +2432,7 @@ fn external_provider_login_fetches_models_with_remote_fetch_off() {
         &endpoints,
         Some(&GrokAuth::test_default())
     ));
-    assert!(models_fetch_enabled(&endpoints, Some(&provider_login)));
+    assert!(!models_fetch_enabled(&endpoints, Some(&provider_login)));
 }
 #[tokio::test]
 async fn fetch_and_apply_degrades_offline_when_remote_fetch_disabled() {
@@ -2464,7 +2491,6 @@ fn make_entry_config_with_id(
 ) -> config::ModelEntryConfig {
     config::ModelEntryConfig {
         supports_search_tool: false,
-        use_responses_lite: false,
         multi_agent_v2: None,
         id: id.map(|s| s.to_owned()),
         model: model.to_owned(),
@@ -2714,6 +2740,29 @@ fn personal_offline_boot_does_not_emit_a_managed_degraded_warn() {
 const EXTERNAL_AUTH: &str = "[auth]\nauth_provider_command = \"/usr/local/bin/my-auth-provider\"\n";
 const PROXY_MODELS_BASE_URL: &str =
     "[endpoints]\nmodels_base_url = \"https://proxy.example.com/v1\"\n";
+
+fn verified_external_login(
+    home: &std::path::Path,
+    endpoint_config: &str,
+) -> (config::Config, GrokAuth) {
+    std::fs::write(
+        home.join("config.toml"),
+        format!("{EXTERNAL_AUTH}{endpoint_config}"),
+    )
+    .unwrap();
+    let loaded = xai_grok_config::LoadedConfig::load().unwrap();
+    let config = config::Config::from_loaded_config(&loaded).unwrap();
+    assert!(config.grok_com_config.has_external_provider());
+    let auth = GrokAuth {
+        key: "external-provider-token".to_owned(),
+        auth_mode: xai_grok_login::AuthMode::External,
+        ..GrokAuth::default()
+    };
+    let scope = config.grok_com_config.auth_scope();
+    let store = std::collections::BTreeMap::from([(scope, auth.clone())]);
+    std::fs::write(home.join("auth.json"), serde_json::to_vec(&store).unwrap()).unwrap();
+    (config, auth)
+}
 
 // ── EFFORT-SEAM-1 (apex-ayl.59) — SDD §3.1/§3.2: `project_effort` + `LEGACY_REASONING_EFFORTS` ──
 
@@ -3149,15 +3198,17 @@ fn fallback_model_id_ignores_a_remote_settings_default_under_external_auth() {
 #[serial]
 async fn empty_models_reply_is_a_failed_refresh_that_keeps_the_last_list() {
     use xai_grok_test_support::MockInferenceServer;
+    let home = tempfile::tempdir().unwrap();
+    let _home = EnvGuard::set("GROK_HOME", home.path());
     let _no_key = EnvGuard::unset("XAI_API_KEY");
     let _no_legacy_key = EnvGuard::unset("GROK_CODE_XAI_API_KEY");
     let server = MockInferenceServer::start_with_models(vec![])
         .await
         .expect("mock models endpoint starts");
-    let cfg = config_from_toml(&format!(
-        "{EXTERNAL_AUTH}[endpoints]\nmodels_base_url = \"{}\"\n",
-        server.url()
-    ));
+    let (cfg, auth) = verified_external_login(
+        home.path(),
+        &format!("[endpoints]\nmodels_base_url = \"{}\"\n", server.url()),
+    );
     let mgr = cold_manager(cfg.clone(), Arc::new(FailingEndpoint));
     assert!(mgr.apply_refresh_result(
         &cfg,
@@ -3168,11 +3219,6 @@ async fn empty_models_reply_is_a_failed_refresh_that_keeps_the_last_list() {
         None
     ));
     let endpoints = cfg.endpoints.clone();
-    let auth = GrokAuth {
-        key: "external-provider-token".to_owned(),
-        auth_mode: xai_grok_login::AuthMode::External,
-        ..GrokAuth::default()
-    };
     let reply = tokio::task::spawn_blocking(move || {
         match super::super::fetch_models_uncommitted(
             &endpoints,
@@ -3438,6 +3484,8 @@ async fn failed_models_endpoint_refresh_keeps_the_listed_models_and_prompts_unbl
 async fn picker_lists_exactly_the_mocked_models_endpoint_under_external_auth() {
     use crate::remote::ModelSource;
     use xai_grok_test_support::{MockInferenceServer, MockModelEntry};
+    let home = tempfile::tempdir().unwrap();
+    let _home = EnvGuard::set("GROK_HOME", home.path());
     let _no_key = EnvGuard::unset("XAI_API_KEY");
     let _no_legacy_key = EnvGuard::unset("GROK_CODE_XAI_API_KEY");
     let server = MockInferenceServer::start_with_models(vec![
@@ -3450,14 +3498,9 @@ async fn picker_lists_exactly_the_mocked_models_endpoint_under_external_auth() {
         "[endpoints]\nmodels_base_url = \"{}\"\n[model.config-only]\nmodel = \"config-only\"\n",
         server.url()
     );
-    let external = config_from_toml(&format!("{EXTERNAL_AUTH}{endpoint_and_table}"));
+    let (external, auth) = verified_external_login(home.path(), &endpoint_and_table);
     let standard = config_from_toml(&endpoint_and_table);
     let endpoints = external.endpoints.clone();
-    let auth = GrokAuth {
-        key: "external-provider-token".to_owned(),
-        auth_mode: xai_grok_login::AuthMode::External,
-        ..GrokAuth::default()
-    };
     let fetched = tokio::task::spawn_blocking(move || {
         crate::remote::active_model_source(&endpoints, ModelFetchAuth::CustomEndpoint)
             .fetch(Some(&auth))

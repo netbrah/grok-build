@@ -12,8 +12,8 @@ use std::num::NonZeroU64;
 use std::sync::LazyLock;
 
 use xai_grok_sampling_types::{
-    ApiBackend, AuthScheme, CompactionAtTokens, CompactionsRemaining, ReasoningEffort,
-    ReasoningEffortOption, ToolSearchMode,
+    ApiBackend, AuthScheme, CompactionAtTokens, CompactionsRemaining, ModelFamily, ReasoningEffort,
+    ReasoningEffortOption, ToolSearchMode, WireCapabilities,
 };
 
 /// The raw JSON, embedded at compile time.
@@ -69,7 +69,7 @@ struct DefaultModels {
 pub struct DefaultModelEntry {
     pub id: Option<String>,
     pub model: String,
-    pub model_family: Option<String>,
+    pub model_family: Option<ModelFamily>,
     pub name: Option<String>,
     pub description: Option<String>,
     pub context_window: Option<NonZeroU64>,
@@ -106,9 +106,7 @@ pub struct DefaultModelEntry {
     /// baked grok rows leave this unset and ship [`ToolSearchMode::Off`].
     pub tool_search: Option<ToolSearchMode>,
     pub tool_search_variants: Option<xai_grok_sampling_types::ToolSearchVariants>,
-    /// Responses-lite declaration placement (tools ride a leading
-    /// `additional_tools` input item, not top-level `tools`). Additive; absent = off.
-    pub use_responses_lite: Option<bool>,
+    pub wire_capabilities: Option<WireCapabilities>,
     pub cache_ttl: Option<String>,
     pub extra_headers: Option<BTreeMap<String, String>>,
 }
@@ -223,10 +221,20 @@ mod tests {
                 "gpt-6.1-terra",
             ]
         );
-        assert_eq!(
-            ids_on(|e| e.use_responses_lite),
-            ["gpt-6-luna", "gpt-6.1-sol", "gpt-6.1-terra"]
-        );
+        for row in &m.models {
+            let caps = row.wire_capabilities.as_ref().expect("curated wire policy");
+            assert_eq!(
+                caps.responses_framing,
+                xai_grok_sampling_types::ResponsesFraming::Standard
+            );
+            assert_eq!(caps.tool_search, row.resolved_tool_search());
+            if row.api_backend == Some(ApiBackend::Messages) {
+                assert_eq!(caps.anthropic_betas.len(), 10);
+                assert_eq!(caps.embeddings, xai_grok_sampling_types::Embeddings::None);
+            } else {
+                assert!(caps.anthropic_betas.is_empty());
+            }
+        }
         for id in [
             "gemini-3.1-pro-preview",
             "gemini-3.8-flash",
@@ -280,7 +288,7 @@ mod tests {
         assert_eq!(
             (
                 absent_row.supports_search_tool,
-                absent_row.use_responses_lite
+                absent_row.wire_capabilities
             ),
             (None, None)
         );
@@ -464,7 +472,7 @@ mod tests {
         );
         for row in &m.models {
             if row.api_backend == Some(ApiBackend::Messages)
-                || row.model_family.as_deref() == Some("anthropic")
+                || row.model_family == Some(ModelFamily::Anthropic)
             {
                 assert_ne!(
                     row.multi_agent_v2,

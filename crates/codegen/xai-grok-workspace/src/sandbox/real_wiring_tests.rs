@@ -264,6 +264,9 @@ async fn run_tool_as(
     .expect("tool id");
     let mut ctx = ToolCallContext::new(call_id);
     ctx.insert(SessionContext("main".to_owned()));
+    if matches!(tool, "held_shell" | "held_read") {
+        crate::handle::tests::approve_fixture(handle, "main", tool, &args, &mut ctx);
+    }
     terminal_of(handler.handle_call(ctx, args).await).await
 }
 
@@ -498,6 +501,16 @@ impl std::fmt::Debug for SpawningShellTool {
 }
 
 impl xai_grok_tools::types::tool_metadata::ToolMetadata for SpawningShellTool {
+    xai_grok_tools::tool_contract! {
+        input_schema: Self,
+        llm_input_schema: Remote,
+        side_effects: Unknown,
+        replay_policy: Never,
+        turn_scope: Owned,
+        concurrency: WriteExclusive,
+        surface_policy: Dynamic,
+    }
+
     fn kind(&self) -> ToolKind {
         ToolKind::Execute
     }
@@ -599,12 +612,9 @@ async fn an_unpinned_shell_call_spawns_no_weaker_than_its_dispatch_mode_after_a_
         let call = CallId::tool(call_id.to_string());
         let mut ctx = ToolCallContext::new(call_id);
         ctx.insert(SessionContext("main".to_owned()));
-        let stream = handler
-            .handle_call(
-                ctx,
-                json!({ "command": format!("touch {}", marker.display()) }),
-            )
-            .await;
+        let args = json!({ "command": format!("touch {}", marker.display()) });
+        crate::handle::tests::approve_fixture(&handle, "main", SPAWNING_SHELL, &args, &mut ctx);
+        let stream = handler.handle_call(ctx, args).await;
         assert_eq!(None, sandbox.held_mode(&call), "{flip:?}: no room to pin");
         assert_eq!(
             Some(SandboxMode::Enforce),
@@ -1188,6 +1198,16 @@ struct HeldTool {
 }
 
 impl xai_grok_tools::types::tool_metadata::ToolMetadata for HeldTool {
+    xai_grok_tools::tool_contract! {
+        input_schema: Self,
+        llm_input_schema: Remote,
+        side_effects: Unknown,
+        replay_policy: Never,
+        turn_scope: Owned,
+        concurrency: WriteExclusive,
+        surface_policy: Dynamic,
+    }
+
     fn kind(&self) -> ToolKind {
         self.kind
     }

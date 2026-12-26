@@ -24,13 +24,15 @@ pub(crate) const GROUP_INFO_FETCH_BUDGET: std::time::Duration = std::time::Durat
 /// A base carrying any other path segment (e.g. `/v2`) was never observed;
 /// deriving from it would invent a shape, so it yields `None` (no call).
 pub(crate) fn group_info_url(models_list_url: &str) -> Option<String> {
-    let without_models = models_list_url.strip_suffix("/models")?;
-    let base = without_models.strip_suffix("/v1").unwrap_or(without_models);
-    let host_and_path = base.split_once("://")?.1;
-    if host_and_path.contains('/') {
+    let mut url = url::Url::parse(models_list_url).ok()?;
+    if !matches!(url.path(), "/models" | "/v1/models")
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
         return None;
     }
-    Some(format!("{base}/model_group/info"))
+    url.set_path("/model_group/info");
+    Some(url.into())
 }
 #[derive(Debug, Deserialize)]
 struct ModelsResponse {
@@ -39,6 +41,8 @@ struct ModelsResponse {
 /// Reads `/v1/models` from whichever host the endpoint config resolved to.
 pub(crate) struct OaiModelSource {
     endpoint: ListModelsEndpoint,
+    endpoints: EndpointsConfig,
+    group_info_url: Option<String>,
     inference_base_url: String,
     /// CATALOG-LIVEHYDRATE-1 (apex-8jo, R2): the baked-cap table for the
     /// null/absent live-cap backfill at parse time. Built once per source.
@@ -46,8 +50,11 @@ pub(crate) struct OaiModelSource {
 }
 impl OaiModelSource {
     pub(crate) fn new(endpoints: &EndpointsConfig, fetch_auth: ModelFetchAuth) -> Self {
+        let endpoint = ListModelsEndpoint::from_endpoints(endpoints, fetch_auth);
         Self {
-            endpoint: ListModelsEndpoint::from_endpoints(endpoints, fetch_auth),
+            group_info_url: group_info_url(&endpoint.url),
+            endpoints: endpoints.clone(),
+            endpoint,
             inference_base_url: endpoints.resolve_inference_base_url(),
             baked: baked_cap_rows(),
         }
@@ -60,35 +67,47 @@ impl OaiModelSource {
         request: reqwest::blocking::RequestBuilder,
         auth: Option<&GrokAuth>,
     ) -> Result<reqwest::blocking::RequestBuilder, BackendError> {
+        let actual = request
+            .try_clone()
+            .and_then(|copy| copy.build().ok())
+            .ok_or_else(|| BackendError::Auth("Invalid discovery request".into()))?;
+        let bound = url::Url::parse(&self.endpoint.url)
+            .map_err(|_| BackendError::Auth("Invalid models endpoint".into()))?;
+        if bound.origin() != actual.url().origin() {
+            return Err(BackendError::Auth(
+                "Discovery request left the configured origin".into(),
+            ));
+        }
         match self.endpoint.auth {
             EndpointAuth::ApiKey => {
-                let api_key = crate::agent::auth_method::read_xai_api_key_env()
-                    .or_else(|_| {
-                        auth.map(|a| a.key.clone())
-                            .ok_or(std::env::VarError::NotPresent)
-                    })
-                    .map_err(|_| {
-                        BackendError::Auth(
-                            "No API key for custom models endpoint. Set XAI_API_KEY.".into(),
-                        )
-                    })?;
+                let api_key = list_fetch_api_key(&self.endpoints, auth)?;
                 Ok(request.header("Authorization", format!("Bearer {}", api_key)))
             }
             EndpointAuth::Session => {
+                let route = xai_grok_shell_base::provider::ProviderConfig::utility(
+                    actual.url().as_str(),
+                    true,
+                );
                 let auth = auth
-                    .filter(|_| ActiveAuthBackend::default().is_xai_authority())
+                    .filter(|_| {
+                        ActiveAuthBackend::default().is_xai_authority()
+                            && route.allows_session(actual.url().as_str())
+                            && crate::util::is_xai_api_bearer_url(&self.endpoint.url)
+                    })
                     .ok_or_else(|| {
                         BackendError::Auth("No auth credentials for cli-chat-proxy".into())
                     })?;
                 let mut request = request
                     .header("Authorization", format!("Bearer {}", &auth.key))
-                    .header("X-XAI-Token-Auth", "xai-grok-cli")
                     .header("x-userid", &auth.user_id)
                     .header("x-grok-client-version", xai_grok_version::VERSION)
                     .header(
                         crate::http::CLIENT_MODE_HEADER,
                         crate::http::process_client_mode(),
                     );
+                if route.permits_header("X-XAI-Token-Auth", actual.url().as_str()) {
+                    request = request.header("X-XAI-Token-Auth", "xai-grok-cli");
+                }
                 if let Some(email) = &auth.email {
                     request = request.header("x-email", email);
                 }
@@ -104,32 +123,7 @@ impl ModelSource for OaiModelSource {
     fn fetch(&self, auth: Option<&GrokAuth>) -> Result<FetchModelsResult, BackendError> {
         let client = crate::http::shared_startup_blocking_client();
         tracing::info!("Fetching models from {}", self.endpoint.url);
-        let mut request = client.get(&self.endpoint.url);
-        match self.endpoint.auth {
-            EndpointAuth::ApiKey => {
-                let api_key = list_fetch_api_key(auth)?;
-                request = request.header("Authorization", format!("Bearer {}", api_key));
-            }
-            EndpointAuth::Session => {
-                let auth = auth
-                    .filter(|_| ActiveAuthBackend::default().is_xai_authority())
-                    .ok_or_else(|| {
-                        BackendError::Auth("No auth credentials for cli-chat-proxy".into())
-                    })?;
-                request = request
-                    .header("Authorization", format!("Bearer {}", &auth.key))
-                    .header("X-XAI-Token-Auth", "xai-grok-cli")
-                    .header("x-userid", &auth.user_id)
-                    .header("x-grok-client-version", xai_grok_version::VERSION)
-                    .header(
-                        crate::http::CLIENT_MODE_HEADER,
-                        crate::http::process_client_mode(),
-                    );
-                if let Some(email) = &auth.email {
-                    request = request.header("x-email", email);
-                }
-            }
-        }
+        let request = self.with_auth(client.get(&self.endpoint.url), auth)?;
         let response = request.send()?;
         if !response.status().is_success() {
             let status = response.status().as_u16();
@@ -167,12 +161,12 @@ impl ModelSource for OaiModelSource {
         &self,
         auth: Option<&GrokAuth>,
     ) -> Result<Option<indexmap::IndexMap<String, serde_json::Value>>, BackendError> {
-        let Some(url) = group_info_url(&self.endpoint.url) else {
+        let Some(url) = self.group_info_url.as_deref() else {
             // Unobserved list-URL shape: no call, no assumption (R1).
             return Ok(None);
         };
         let client = crate::http::shared_startup_blocking_client();
-        let request = self.with_auth(client.get(&url), auth)?;
+        let request = self.with_auth(client.get(url), auth)?;
         let response = request.timeout(GROUP_INFO_FETCH_BUDGET).send()?;
         if !response.status().is_success() {
             let status = response.status().as_u16();
@@ -198,16 +192,35 @@ impl ModelSource for OaiModelSource {
     }
 }
 /// A grok login session token must not reach a custom models endpoint.
-fn list_fetch_api_key(auth: Option<&GrokAuth>) -> Result<String, BackendError> {
-    crate::agent::auth_method::read_xai_api_key_env()
-        .or_else(|_| {
-            external_provider_auth(auth)
-                .map(|provider| provider.key.clone())
-                .ok_or(std::env::VarError::NotPresent)
-        })
-        .map_err(|_| {
-            BackendError::Auth("No API key for custom models endpoint. Set XAI_API_KEY.".into())
-        })
+fn list_fetch_api_key(
+    endpoints: &EndpointsConfig,
+    auth: Option<&GrokAuth>,
+) -> Result<String, BackendError> {
+    if let Some(keys) = endpoints
+        .default_env_key
+        .as_ref()
+        .filter(|keys| !keys.is_empty())
+    {
+        return keys.resolve_value().ok_or_else(|| {
+            BackendError::Auth("No credential available from endpoints.default_env_key".into())
+        });
+    }
+    if let Some(provider) = external_provider_auth(endpoints, auth) {
+        return Ok(provider.key.clone());
+    }
+    let destination = if endpoints.has_custom_endpoint() {
+        endpoints.resolve_models_list_url()
+    } else {
+        endpoints.xai_api_base_url.clone()
+    };
+    if crate::util::is_xai_api_bearer_url(&destination)
+        && let Ok(key) = crate::agent::auth_method::read_xai_api_key_env()
+    {
+        return Ok(key);
+    }
+    Err(BackendError::Auth(
+        "Set endpoints.default_env_key for a custom models endpoint".into(),
+    ))
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EndpointAuth {
@@ -291,7 +304,7 @@ mod tests {
     #[serial_test::serial]
     fn custom_endpoint_list_fetch_never_sends_the_session_token() {
         use xai_grok_test_support::EnvGuard;
-        let _no_key = EnvGuard::unset("XAI_API_KEY");
+        let _ambient = EnvGuard::set("XAI_API_KEY", "ambient");
         let _no_legacy = EnvGuard::unset("GROK_CODE_XAI_API_KEY");
         let cfg = EndpointsConfig::from_config_value(
             &toml::from_str(
@@ -302,17 +315,17 @@ mod tests {
         );
         let source = OaiModelSource::new(&cfg, ModelFetchAuth::CustomEndpoint);
         let err = match source.fetch(Some(&GrokAuth::test_default())) {
-            Ok(_) => panic!("fetch must fail when no XAI_API_KEY is set"),
+            Ok(_) => panic!("a custom destination must not use an ambient credential"),
             Err(err) => err,
         };
         assert!(
-            matches!(&err, BackendError::Auth(msg) if msg.contains("Set XAI_API_KEY")),
-            "expected the Set XAI_API_KEY auth error, got: {err:?}",
+            matches!(&err, BackendError::Auth(msg) if msg.contains("Set endpoints.default_env_key")),
+            "expected the Set endpoints.default_env_key auth error, got: {err:?}",
         );
     }
     #[test]
     #[serial_test::serial]
-    fn custom_endpoint_list_fetch_sends_an_external_provider_token_with_any_issuer() {
+    fn custom_endpoint_list_fetch_refuses_unbound_external_provider_token() {
         use xai_grok_test_support::EnvGuard;
         let _no_key = EnvGuard::unset("XAI_API_KEY");
         let _no_legacy = EnvGuard::unset("GROK_CODE_XAI_API_KEY");
@@ -322,8 +335,8 @@ mod tests {
             oidc_issuer: Some(xai_grok_login::xai_oauth2_issuer().to_owned()),
             ..GrokAuth::test_default()
         };
-        let bearer = list_fetch_api_key(Some(&xai_issued_external))
-            .expect("an external provider token authenticates the list fetch");
-        assert_eq!("provider-token", bearer);
+        assert!(
+            list_fetch_api_key(&EndpointsConfig::default(), Some(&xai_issued_external)).is_err()
+        );
     }
 }

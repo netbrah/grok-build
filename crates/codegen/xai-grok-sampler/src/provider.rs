@@ -96,7 +96,7 @@ pub(crate) enum ResponsesWireDialect {
 }
 
 pub(crate) fn responses_wire_dialect_for_model_family(
-    model_family: Option<&str>,
+    model_family: Option<xai_grok_sampling_types::ModelFamily>,
 ) -> ResponsesWireDialect {
     match xai_grok_sampling_types::ResponsesReplayDialect::for_model_family(model_family) {
         xai_grok_sampling_types::ResponsesReplayDialect::Codex => ResponsesWireDialect::Codex,
@@ -167,7 +167,7 @@ pub fn responses_body_has_delegation_tool(request_body: &Value) -> bool {
 
 pub fn patch_responses_request(
     request_body: &mut Value,
-    model_family: Option<&str>,
+    model_family: Option<xai_grok_sampling_types::ModelFamily>,
     reasoning_effort: Option<ReasoningEffort>,
     normalize_content_types: bool,
     ultra_wire_effort: Option<ReasoningEffort>,
@@ -190,16 +190,14 @@ pub fn patch_responses_request(
 /// Returns `true` iff a `<multi_agent_mode>` item was injected into `input`.
 pub fn patch_responses_request_with_policy(
     request_body: &mut Value,
-    model_family: Option<&str>,
+    model_family: Option<xai_grok_sampling_types::ModelFamily>,
     reasoning_effort: Option<ReasoningEffort>,
     normalize_content_types: bool,
     ultra_wire_effort: Option<ReasoningEffort>,
     d_anchor: &mut DAnchorState,
     inject_multi_agent_mode: bool,
 ) -> bool {
-    let family = model_family.unwrap_or_default();
-
-    let is_codex = family.eq_ignore_ascii_case("codex");
+    let is_codex = model_family == Some(xai_grok_sampling_types::ModelFamily::Codex);
     let is_ultra = reasoning_effort == Some(ReasoningEffort::Ultra);
 
     if is_codex {
@@ -565,11 +563,11 @@ mod tests {
     #[test]
     fn responses_wire_dialect_comes_from_provider_family_metadata() {
         assert_eq!(
-            responses_wire_dialect_for_model_family(Some("codex")),
+            responses_wire_dialect_for_model_family(Some("codex".into())),
             ResponsesWireDialect::Codex
         );
         assert_eq!(
-            responses_wire_dialect_for_model_family(Some("xai")),
+            responses_wire_dialect_for_model_family(Some("xai".into())),
             ResponsesWireDialect::Xai
         );
         assert_eq!(
@@ -577,7 +575,7 @@ mod tests {
             ResponsesWireDialect::Xai
         );
         assert_eq!(
-            responses_wire_dialect_for_model_family(Some("glm")),
+            responses_wire_dialect_for_model_family(Some("glm".into())),
             ResponsesWireDialect::Strict
         );
     }
@@ -612,7 +610,14 @@ mod tests {
         });
         // apex-ayl.86: the item block moved to the unified path — the test
         // now drives the public entry (assertions unchanged).
-        patch_responses_request(&mut body, Some("codex"), Some(ReasoningEffort::Ultra), false, None, &mut DAnchorState::default());
+        patch_responses_request(
+            &mut body,
+            Some("codex".into()),
+            Some(ReasoningEffort::Ultra),
+            false,
+            None,
+            &mut DAnchorState::default(),
+        );
         let input = body["input"].as_array().unwrap();
         // developer item inserted before the user message
         assert_eq!(input.len(), 2);
@@ -633,7 +638,14 @@ mod tests {
             ]
         });
         // apex-ayl.86: the item block moved to the unified path (assertions unchanged).
-        patch_responses_request(&mut body, Some("codex"), Some(ReasoningEffort::Max), false, None, &mut DAnchorState::default());
+        patch_responses_request(
+            &mut body,
+            Some("codex".into()),
+            Some(ReasoningEffort::Max),
+            false,
+            None,
+            &mut DAnchorState::default(),
+        );
         let input = body["input"].as_array().unwrap();
         assert_eq!(input[0]["role"], "developer");
         assert!(
@@ -653,7 +665,14 @@ mod tests {
             ]
         });
         // apex-ayl.86: the item block moved to the unified path (assertions unchanged).
-        patch_responses_request(&mut body, Some("codex"), Some(ReasoningEffort::Ultra), false, None, &mut DAnchorState::default());
+        patch_responses_request(
+            &mut body,
+            Some("codex".into()),
+            Some(ReasoningEffort::Ultra),
+            false,
+            None,
+            &mut DAnchorState::default(),
+        );
         let input = body["input"].as_array().unwrap();
         assert_eq!(input.len(), 2);
         assert!(
@@ -721,7 +740,14 @@ mod tests {
         // apex-ayl.86: the wire-seam `multi_agent_v2` argument is deleted —
         // item injection is unconditional; `ultra_wire_effort` is None (codex
         // arm ignores it — T7).
-        patch_responses_request(&mut body, Some("codex"), Some(ReasoningEffort::Ultra), false, None, &mut DAnchorState::default());
+        patch_responses_request(
+            &mut body,
+            Some("codex".into()),
+            Some(ReasoningEffort::Ultra),
+            false,
+            None,
+            &mut DAnchorState::default(),
+        );
         // codex gets web_search access + ultra→max + v2 policy
         assert_eq!(body["tools"][0]["external_web_access"], true);
         assert_eq!(body["reasoning"]["effort"], "max");
@@ -735,7 +761,14 @@ mod tests {
         let mut body = serde_json::json!({
             "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}]
         });
-        patch_responses_request(&mut body, Some("glm"), None, false, None, &mut DAnchorState::default());
+        patch_responses_request(
+            &mut body,
+            Some("glm".into()),
+            None,
+            false,
+            None,
+            &mut DAnchorState::default(),
+        );
         // glm gets no codex patches and, without the row flag, keeps spec parts
         assert_eq!(body["input"][0]["content"][0]["type"], "input_text");
     }
@@ -754,7 +787,14 @@ mod tests {
         let mut body = serde_json::json!({
             "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}]
         });
-        patch_responses_request(&mut body, Some("xai"), None, false, None, &mut DAnchorState::default());
+        patch_responses_request(
+            &mut body,
+            Some("xai".into()),
+            None,
+            false,
+            None,
+            &mut DAnchorState::default(),
+        );
         // Wire effort untouched: no `reasoning` object minted for a
         // sub-ultra (None) effort.
         assert!(body.get("reasoning").is_none());
@@ -930,7 +970,14 @@ mod tests {
             // The unified item is a new byte below the user item (SDD §5
             // delta 1); the targeted assertions (user part un-normalized,
             // reasoning retained, no compaction_trigger) are unaffected.
-            patch_responses_request(&mut body, Some(family), None, false, None, &mut DAnchorState::default());
+            patch_responses_request(
+                &mut body,
+                Some(family.into()),
+                None,
+                false,
+                None,
+                &mut DAnchorState::default(),
+            );
             let input = body["input"].as_array().unwrap();
             let user = input
                 .iter()
@@ -981,7 +1028,14 @@ mod tests {
             })
         };
         let mut body = make_body();
-        patch_responses_request(&mut body, Some("codex"), Some(ReasoningEffort::Max), false, None, &mut DAnchorState::default());
+        patch_responses_request(
+            &mut body,
+            Some("codex".into()),
+            Some(ReasoningEffort::Max),
+            false,
+            None,
+            &mut DAnchorState::default(),
+        );
         assert!(
             body["input"]
                 .as_array()
@@ -992,7 +1046,14 @@ mod tests {
         );
         for family in ["qwen", "glm", "xai", "openai", ""] {
             let mut body = make_body();
-            patch_responses_request(&mut body, Some(family), Some(ReasoningEffort::Max), false, None, &mut DAnchorState::default());
+            patch_responses_request(
+                &mut body,
+                Some(family.into()),
+                Some(ReasoningEffort::Max),
+                false,
+                None,
+                &mut DAnchorState::default(),
+            );
             assert!(
                 body["input"].as_array().unwrap().iter().any(is_multi_agent_mode_item),
                 "family {family} must carry the unified <multi_agent_mode> developer item (R-UNIFIED-ITEM)"
@@ -1011,7 +1072,14 @@ mod tests {
                     {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "ok"}]}
                 ]
             });
-            patch_responses_request(&mut body, Some(family), None, true, None, &mut DAnchorState::default());
+            patch_responses_request(
+                &mut body,
+                Some(family.into()),
+                None,
+                true,
+                None,
+                &mut DAnchorState::default(),
+            );
             // apex-ayl.86: the unified item now lands before the last user
             // message, so look the user/assistant parts up by role instead
             // of index (the pin's intent is unchanged: shim normalization).
@@ -1055,7 +1123,14 @@ mod tests {
             });
             // The row opts in (`normalize_content_types = true`): the shim
             // rewrite is no longer a family default.
-            patch_responses_request(&mut body, Some(family), Some(ReasoningEffort::Max), true, None, &mut DAnchorState::default());
+            patch_responses_request(
+                &mut body,
+                Some(family.into()),
+                Some(ReasoningEffort::Max),
+                true,
+                None,
+                &mut DAnchorState::default(),
+            );
             let input = body["input"].as_array().unwrap();
             // (a) shim normalization
             let user_part = input
@@ -1114,7 +1189,14 @@ mod tests {
                     {"type": "reasoning", "id": "rs_7", "encrypted_content": "gAAA", "summary": [{"type": "summary_text", "text": "s"}]}
                 ]
             });
-            patch_responses_request(&mut body, Some(family), None, true, None, &mut DAnchorState::default());
+            patch_responses_request(
+                &mut body,
+                Some(family.into()),
+                None,
+                true,
+                None,
+                &mut DAnchorState::default(),
+            );
             let input = body["input"].as_array().unwrap();
             assert!(
                 input.iter().any(|item| item.get("encrypted_content") == Some(&serde_json::json!("gAAA"))),
@@ -1150,7 +1232,14 @@ mod tests {
             // Post-cut the unified item lands at input[0] for these families
             // and its part type is also `input_text` (normalization skipped),
             // so this status-quo assertion holds unchanged (SDD §3.7).
-            patch_responses_request(&mut body, Some(family), None, false, None, &mut DAnchorState::default());
+            patch_responses_request(
+                &mut body,
+                Some(family.into()),
+                None,
+                false,
+                None,
+                &mut DAnchorState::default(),
+            );
             assert_eq!(
                 body["input"][0]["content"][0]["type"], "input_text",
                 "family {family}: named OpenAI-native family must keep skipping normalization"
@@ -1176,7 +1265,14 @@ mod tests {
             // Post-cut the unified item lands at input[0]; for the empty
             // family its part type is also `input_text` (normalization
             // skipped), so the status-quo assertion holds unchanged (SDD §3.7).
-            patch_responses_request(&mut body, family.as_deref(), None, false, None, &mut DAnchorState::default());
+            patch_responses_request(
+                &mut body,
+                family.as_deref().map(Into::into),
+                None,
+                false,
+                None,
+                &mut DAnchorState::default(),
+            );
             assert_eq!(
                 body["input"][0]["content"][0]["type"], "input_text",
                 "family {family:?}: empty family currently skips normalization (status-quo pin)"
@@ -1207,14 +1303,28 @@ mod tests {
         // The unified item lands at input[0]; it is swept like the rest.
         for family in [None, Some(""), Some("qwen")] {
             let mut body = one_user_message();
-            patch_responses_request(&mut body, family, None, false, None, &mut DAnchorState::default());
+            patch_responses_request(
+                &mut body,
+                family.map(Into::into),
+                None,
+                false,
+                None,
+                &mut DAnchorState::default(),
+            );
             assert_eq!(
                 body["input"][0]["content"][0]["type"], "input_text",
                 "family {family:?} without the flag must keep spec parts"
             );
         }
         let mut body = one_user_message();
-        patch_responses_request(&mut body, Some("qwen"), None, true, None, &mut DAnchorState::default());
+        patch_responses_request(
+            &mut body,
+            Some("qwen".into()),
+            None,
+            true,
+            None,
+            &mut DAnchorState::default(),
+        );
         assert_eq!(
             body["input"][0]["content"][0]["type"], "text",
             "qwen row with normalize_content_types = true must still rewrite"
@@ -1281,7 +1391,7 @@ mod tests {
         let mut body = serde_json::json!({ "input": [user_item("hi")] });
         patch_responses_request(
             &mut body,
-            Some("qwen"),
+            Some("qwen".into()),
             Some(ReasoningEffort::Ultra),
             false,
             Some(ReasoningEffort::Xhigh),
@@ -1313,13 +1423,27 @@ mod tests {
                 assistant_item("a2")
             ]
         });
-        patch_responses_request(&mut body, Some("qwen"), Some(ReasoningEffort::Medium), false, None, &mut DAnchorState::default());
+        patch_responses_request(
+            &mut body,
+            Some("qwen".into()),
+            Some(ReasoningEffort::Medium),
+            false,
+            None,
+            &mut DAnchorState::default(),
+        );
         let input = body["input"].as_array().unwrap();
         assert_eq!(input.len(), 5);
         assert_eq!(input[4]["role"], "developer", "append at end when the last item is not a user message");
         // [assistant, user] -> index 1 (before the last user message).
         let mut body = serde_json::json!({ "input": [assistant_item("a1"), user_item("u1")] });
-        patch_responses_request(&mut body, Some("qwen"), Some(ReasoningEffort::Medium), false, None, &mut DAnchorState::default());
+        patch_responses_request(
+            &mut body,
+            Some("qwen".into()),
+            Some(ReasoningEffort::Medium),
+            false,
+            None,
+            &mut DAnchorState::default(),
+        );
         let input = body["input"].as_array().unwrap();
         assert_eq!(input.len(), 3);
         assert_eq!(input[1]["role"], "developer", "item lands before the last user message");
@@ -1331,7 +1455,14 @@ mod tests {
         // is rewritten input_text -> text (R5, pinned by T10), so the
         // injected literal form is only observable on a family the
         // normalize pass skips.
-        patch_responses_request(&mut body, Some("xai"), Some(ReasoningEffort::Medium), false, None, &mut DAnchorState::default());
+        patch_responses_request(
+            &mut body,
+            Some("xai".into()),
+            Some(ReasoningEffort::Medium),
+            false,
+            None,
+            &mut DAnchorState::default(),
+        );
         let input = body["input"].as_array().unwrap();
         assert_eq!(input.len(), 2);
         assert_eq!(input[1]["role"], "developer");
@@ -1367,7 +1498,7 @@ mod tests {
         let mut body = serde_json::json!({ "input": [stale_bare, user_item("hi"), stale_expanded] });
         patch_responses_request(
             &mut body,
-            Some("qwen"),
+            Some("qwen".into()),
             Some(ReasoningEffort::Ultra),
             false,
             Some(ReasoningEffort::Xhigh),
@@ -1384,8 +1515,18 @@ mod tests {
         // Mode change: re-patch the same body at max -> the proactive item is
         // replaced by the expanded explicit item (sub-ultra leaves the wire
         // effort untouched, so "xhigh" stays).
-        patch_responses_request(&mut body, Some("qwen"), Some(ReasoningEffort::Max), false, None, &mut DAnchorState::default());
-        assert_eq!(body["reasoning"]["effort"], "xhigh", "sub-ultra re-patch does not touch the wire effort");
+        patch_responses_request(
+            &mut body,
+            Some("qwen".into()),
+            Some(ReasoningEffort::Max),
+            false,
+            None,
+            &mut DAnchorState::default(),
+        );
+        assert_eq!(
+            body["reasoning"]["effort"], "xhigh",
+            "sub-ultra re-patch does not touch the wire effort"
+        );
         assert_eq!(
             mode_item_text(&body),
             format!(
@@ -1399,7 +1540,14 @@ mod tests {
     #[test]
     fn menuless_ultra_falls_back_to_max() {
         let mut body = serde_json::json!({ "input": [user_item("hi")] });
-        patch_responses_request(&mut body, Some("qwen"), Some(ReasoningEffort::Ultra), false, None, &mut DAnchorState::default());
+        patch_responses_request(
+            &mut body,
+            Some("qwen".into()),
+            Some(ReasoningEffort::Ultra),
+            false,
+            None,
+            &mut DAnchorState::default(),
+        );
         assert_eq!(body["reasoning"]["effort"], "max");
         assert_eq!(
             mode_item_text(&body),
@@ -1419,7 +1567,14 @@ mod tests {
             ReasoningEffort::Low,
         ] {
             let mut body = serde_json::json!({ "input": [user_item("hi")] });
-            patch_responses_request(&mut body, Some("qwen"), Some(effort), false, Some(ReasoningEffort::Xhigh), &mut DAnchorState::default());
+            patch_responses_request(
+                &mut body,
+                Some("qwen".into()),
+                Some(effort),
+                false,
+                Some(ReasoningEffort::Xhigh),
+                &mut DAnchorState::default(),
+            );
             assert!(
                 body.get("reasoning").is_none(),
                 "no reasoning object minted for sub-ultra {effort:?}"
@@ -1525,7 +1680,14 @@ mod tests {
                 .and_then(Value::as_str)
                 .unwrap_or_else(|| panic!("T6 golden key {key:?} missing or not a string"));
             let mut real_body = sol_body();
-            patch_responses_request(&mut real_body, Some("codex"), effort, false, None, &mut DAnchorState::default());
+            patch_responses_request(
+                &mut real_body,
+                Some("codex".into()),
+                effort,
+                false,
+                None,
+                &mut DAnchorState::default(),
+            );
             let mut replica_body = sol_body();
             legacy_codex_patch(&mut replica_body, effort);
             assert_eq!(
@@ -1552,7 +1714,7 @@ mod tests {
         let mut body = serde_json::json!({ "input": [user_item("hi")] });
         patch_responses_request(
             &mut body,
-            Some("codex"),
+            Some("codex".into()),
             Some(ReasoningEffort::Ultra),
             false,
             Some(ReasoningEffort::High),
@@ -1587,7 +1749,14 @@ mod tests {
             )
         );
         let mut body = serde_json::json!({ "input": [user_item("hi")] });
-        patch_responses_request(&mut body, Some("xai"), Some(ReasoningEffort::Low), false, None, &mut DAnchorState::default());
+        patch_responses_request(
+            &mut body,
+            Some("xai".into()),
+            Some(ReasoningEffort::Low),
+            false,
+            None,
+            &mut DAnchorState::default(),
+        );
         assert!(body.get("reasoning").is_none());
         assert_eq!(
             mode_item_text(&body),
@@ -1607,7 +1776,14 @@ mod tests {
             "Multi-agent mode: explicit_request_only — subagents may be spawned only when the user explicitly requests.";
         let read_mode_text = |family: Option<&str>, effort: Option<ReasoningEffort>| -> String {
             let mut body = serde_json::json!({ "input": [user_item("hi")] });
-            patch_responses_request(&mut body, family, effort, false, None, &mut DAnchorState::default());
+            patch_responses_request(
+                &mut body,
+                family.map(Into::into),
+                effort,
+                false,
+                None,
+                &mut DAnchorState::default(),
+            );
             let items = body["input"]
                 .as_array()
                 .unwrap()
@@ -1644,7 +1820,7 @@ mod tests {
         let mut body = serde_json::json!({ "input": [user_item("hi")] });
         patch_responses_request(
             &mut body,
-            Some("qwen"),
+            Some("qwen".into()),
             Some(ReasoningEffort::Ultra),
             true,
             Some(ReasoningEffort::Xhigh),
@@ -1656,7 +1832,14 @@ mod tests {
             "a flagged qwen row sweeps the fresh item input_text -> text"
         );
         let mut body = serde_json::json!({ "input": [user_item("hi")] });
-        patch_responses_request(&mut body, Some("codex"), Some(ReasoningEffort::Ultra), false, None, &mut DAnchorState::default());
+        patch_responses_request(
+            &mut body,
+            Some("codex".into()),
+            Some(ReasoningEffort::Ultra),
+            false,
+            None,
+            &mut DAnchorState::default(),
+        );
         assert_eq!(
             mode_items(&body)[0]["content"][0]["type"],
             "input_text",
@@ -1669,7 +1852,14 @@ mod tests {
     #[test]
     fn codex_none_effort_gets_explicit_bare_item() {
         let mut body = serde_json::json!({ "input": [user_item("hi")] });
-        patch_responses_request(&mut body, Some("codex"), None, false, None, &mut DAnchorState::default());
+        patch_responses_request(
+            &mut body,
+            Some("codex".into()),
+            None,
+            false,
+            None,
+            &mut DAnchorState::default(),
+        );
         assert_eq!(
             mode_item_text(&body),
             "<multi_agent_mode>explicit_request_only</multi_agent_mode>"
@@ -1684,7 +1874,7 @@ mod tests {
         let mut body = serde_json::json!({ "model": "qwen-test" });
         patch_responses_request(
             &mut body,
-            Some("qwen"),
+            Some("qwen".into()),
             Some(ReasoningEffort::Ultra),
             false,
             Some(ReasoningEffort::High),
@@ -1719,8 +1909,19 @@ mod tests {
             })
         };
         for (label, mut body) in [("subagent", subagent_body()), ("summary", summary_body())] {
-            patch_responses_request(&mut body, Some("qwen"), Some(ReasoningEffort::Medium), false, None, &mut DAnchorState::default());
-            assert_eq!(mode_items(&body).len(), 1, "{label} sub-ultra turn carries exactly one unified item");
+            patch_responses_request(
+                &mut body,
+                Some("qwen".into()),
+                Some(ReasoningEffort::Medium),
+                false,
+                None,
+                &mut DAnchorState::default(),
+            );
+            assert_eq!(
+                mode_items(&body).len(),
+                1,
+                "{label} sub-ultra turn carries exactly one unified item"
+            );
             assert_eq!(
                 mode_item_text(&body),
                 format!(
@@ -1731,7 +1932,7 @@ mod tests {
         for (label, mut body) in [("subagent", subagent_body()), ("summary", summary_body())] {
             patch_responses_request(
                 &mut body,
-                Some("qwen"),
+                Some("qwen".into()),
                 Some(ReasoningEffort::Ultra),
                 false,
                 Some(ReasoningEffort::Xhigh),
@@ -1759,7 +1960,7 @@ mod tests {
                 "model": "qwen3.8-27b",
                 "input": [user_item("Ship the menu rollout and verify the wire.")]
             });
-            patch_responses_request(&mut body, Some("qwen"), effort, false, ultra_wire, &mut DAnchorState::default());
+            patch_responses_request(&mut body, Some("qwen".into()), effort, false, ultra_wire, &mut DAnchorState::default());
             body
         };
         // Switch-driven state (apply_supported_effort, post-projection).
@@ -1795,7 +1996,7 @@ mod tests {
             let mut missing = serde_json::json!({ "input": [] });
             patch_responses_request(
                 &mut missing,
-                family,
+                family.map(Into::into),
                 Some(ReasoningEffort::Ultra),
                 false,
                 ultra_wire,
@@ -1812,7 +2013,7 @@ mod tests {
             let mut null_reasoning = serde_json::json!({ "input": [], "reasoning": null });
             patch_responses_request(
                 &mut null_reasoning,
-                family,
+                family.map(Into::into),
                 Some(ReasoningEffort::Ultra),
                 false,
                 ultra_wire,
@@ -1832,7 +2033,7 @@ mod tests {
             });
             patch_responses_request(
                 &mut existing,
-                family,
+                family.map(Into::into),
                 Some(ReasoningEffort::Ultra),
                 false,
                 ultra_wire,
@@ -1859,7 +2060,7 @@ mod tests {
         let mut body = serde_json::json!({ "input": [], "reasoning": "high" });
         patch_responses_request(
             &mut body,
-            Some("codex"),
+            Some("codex".into()),
             Some(ReasoningEffort::Ultra),
             false,
             None,
@@ -1873,7 +2074,7 @@ mod tests {
         let mut body = serde_json::json!({ "input": [], "reasoning": "high" });
         patch_responses_request(
             &mut body,
-            Some("qwen"),
+            Some("qwen".into()),
             Some(ReasoningEffort::Ultra),
             false,
             Some(ReasoningEffort::Xhigh),
@@ -1925,7 +2126,7 @@ mod tests {
         });
         let injected = patch_responses_request_with_policy(
             &mut body,
-            Some("codex"),
+            Some("codex".into()),
             Some(ReasoningEffort::Ultra),
             false,
             None,

@@ -1026,7 +1026,7 @@ impl AuthManager {
     /// Pure: no state mutation, no logging (refresher logs once on its arm).
     pub async fn run_external_refresh_command(
         &self,
-        command: &str,
+        command: &crate::LoginCommand,
     ) -> Result<GrokAuth, crate::ExternalRefreshError> {
         let prev = self.inner_auth_or_external_default();
         crate::refresh_with_command(command, &prev).await
@@ -1269,7 +1269,7 @@ impl AuthManager {
     /// Per-session call sites therefore don't reset refresher-internal state like `OidcRefresher::upload_in_flight`.
     pub fn configure_refresher(
         self: &Arc<Self>,
-        auth_provider_command: Option<String>,
+        auth_provider_command: Option<crate::LoginCommand>,
         diagnostic_uploader: Option<super::refresh::DiagnosticUploader>,
     ) -> bool {
         use std::sync::atomic::Ordering;
@@ -1661,7 +1661,7 @@ impl AuthManager {
         !(mem_refreshable || disk_refreshable)
     }
     fn is_external_provider_refresh_authority(&self) -> bool {
-        self.grok_com_config.auth_provider_command.is_some()
+        self.grok_com_config.has_external_provider()
             && self.token_type() == TokenType::ExternalBinary
     }
     /// `true` iff a [`TokenRefresher`] is wired in.

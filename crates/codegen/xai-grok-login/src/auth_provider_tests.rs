@@ -144,7 +144,7 @@ async fn provider_config_edit_invalidates_cached_token() {
     let edited = AuthProviderRef::new(
         "test-freshen".to_owned(),
         AuthProviderConfig {
-            command: "printf edited-token".to_owned(),
+            command: r#"test -z "$GROK_AUTH_PROVIDER_ACCESS_TOKEN$GROK_AUTH_PROVIDER_REFRESH_TOKEN" && printf edited-token"#.to_owned(),
             args: None,
             token_ttl_secs: Some(3600),
             timeout_secs: None,
@@ -240,7 +240,7 @@ async fn provider_cwd_edit_invalidates_cached_token() {
 }
 
 #[tokio::test]
-async fn attach_trusted_config_lets_a_revived_ref_mint() {
+async fn a_revived_ref_cannot_join_a_warm_slot_by_name() {
     let dir = tempfile::tempdir().unwrap();
     let template = counting_provider("test-attach", dir.path());
     let mut revived: AuthProviderRef = serde_json::from_str(r#"{"name": "test-attach"}"#).unwrap();
@@ -248,11 +248,12 @@ async fn attach_trusted_config_lets_a_revived_ref_mint() {
         revived.ensure_fresh_token(None).await,
         ProviderRefreshOutcome::Unusable
     );
-    revived.attach_trusted_config(Some(&template.config));
+    template.ensure_fresh_token(None).await.rotated().unwrap();
+    revived.attach_trusted_config(None);
+    assert_eq!(revived.cached_token(), None);
     assert_eq!(
-        revived.ensure_fresh_token(None).await.rotated().as_deref(),
-        Some("tok-1"),
-        "a re-attached ref must be able to mint"
+        revived.ensure_fresh_token(None).await,
+        ProviderRefreshOutcome::Unusable
     );
 }
 

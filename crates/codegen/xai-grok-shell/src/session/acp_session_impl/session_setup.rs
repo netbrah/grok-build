@@ -523,7 +523,14 @@ impl SessionActor {
         let current_config = &captured.config;
         let current_model = &current_config.model;
         let base_url = &current_config.base_url;
-        if !crate::util::is_cli_chat_proxy_url(base_url) {
+        let route = crate::agent::config::captured_route(
+            &captured.credentials,
+            current_config,
+            &self.models_manager.models(),
+        );
+        if route.provider.deployment != xai_grok_shell_base::provider::Deployment::ManagedProxy
+            || !route.provider.allows_session(base_url)
+        {
             return;
         }
         tracing::info!(
@@ -753,7 +760,7 @@ impl SessionActor {
                 // decodes as `None`. Re-derive from the catalog row, not the slug.
                 responses_dialect: Some(
                     xai_grok_sampling_types::ResponsesReplayDialect::for_model_family(
-                        self.models_manager.model_family(&cfg.model).as_deref(),
+                        self.models_manager.model_family(&cfg.model),
                     ),
                 ),
                 ..cfg

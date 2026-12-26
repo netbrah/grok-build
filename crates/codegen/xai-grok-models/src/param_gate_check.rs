@@ -5,7 +5,7 @@
 //   - the `#[cfg(test)]` selftest — runs the same logic against real and
 //     mutated schemas and asserts the expected failures.
 //
-// Depends on `std` + `serde_json` only, so both contexts compile it.
+// The host build and tests deserialize the same wire types as the sampler.
 //
 // Source of truth: `crates/codegen/xai-grok-shell/config.schema.json`
 // (the sibling Python gate, apex-ayl.128, reads the same schema).
@@ -323,5 +323,333 @@ pub fn run_gate(schema_text: &str, lib_text: &str, baked_text: &str) -> GateRepo
         schema_properties,
         required_fields,
         effort_values,
+    }
+}
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::num::{NonZeroU32, NonZeroU64};
+
+use serde::Deserialize;
+use serde_json::Map;
+use xai_grok_sampling_types::{
+    ApiBackend, ModelFamily, MultiAgentMode, ReasoningEffortOption, ResponsesFraming,
+    ToolSearchMode, WireCapabilities,
+};
+
+#[derive(Deserialize)]
+struct Overlay {
+    #[serde(deserialize_with = "unique_models")]
+    models: BTreeMap<String, Value>,
+    #[serde(default)]
+    bake: Vec<String>,
+    #[serde(flatten)]
+    pins: Map<String, Value>,
+}
+
+// Parsing directly into a JSON object would silently keep only the last
+// declaration of a repeated model id.
+fn unique_models<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<BTreeMap<String, Value>, D::Error> {
+    struct UniqueModels;
+    impl<'de> serde::de::Visitor<'de> for UniqueModels {
+        type Value = BTreeMap<String, Value>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a map keyed by model id")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut models = BTreeMap::new();
+            while let Some((id, row)) = map.next_entry::<String, Value>()? {
+                if models.insert(id.clone(), row).is_some() {
+                    return Err(serde::de::Error::custom(format!(
+                        "duplicate models id {id}"
+                    )));
+                }
+            }
+            Ok(models)
+        }
+    }
+    d.deserialize_map(UniqueModels)
+}
+
+#[derive(Deserialize)]
+struct PolicyRow {
+    model_family: ModelFamily,
+    api_backend: ApiBackend,
+    wire_capabilities: WireCapabilities,
+    tool_search: Option<ToolSearchMode>,
+    supports_search_tool: bool,
+    supports_backend_search: bool,
+    supports_reasoning_effort: bool,
+    multi_agent_v2: bool,
+    server_tools: Option<String>,
+    extra_headers: BTreeMap<String, String>,
+    context_window: Option<NonZeroU64>,
+    max_completion_tokens: Option<NonZeroU32>,
+}
+
+fn check_complete(path: &str, declaration: &Value, resolved: &Value, errors: &mut Vec<String>) {
+    if let Some(fields) = resolved.as_object() {
+        for (field, value) in fields {
+            let name = format!("{path}.{field}");
+            match declaration.get(field) {
+                None => errors.push(format!("{name} is missing")),
+                Some(child) => check_complete(&name, child, value, errors),
+            }
+        }
+    }
+}
+
+impl GateReport {
+    fn check_row(&mut self, path: &str, row: &Value, baked: bool) {
+        let Some(fields) = row.as_object() else {
+            self.errors.push(format!("{path} must be an object"));
+            return;
+        };
+        for key in fields.keys() {
+            if !self.struct_fields.contains(key)
+                || matches!(key.as_str(), "max_output_tokens" | "max_input_tokens")
+            {
+                self.errors
+                    .push(format!("{path}.{key} is not a catalog field"));
+            }
+        }
+        for key in &self.required_fields {
+            if !fields.contains_key(key) {
+                self.errors.push(format!("{path}.{key} is missing"));
+            }
+        }
+        let policy: PolicyRow = match serde_path_to_error::deserialize(row) {
+            Ok(row) => row,
+            Err(error) => {
+                self.errors.push(format!("{path}.{error}"));
+                return;
+            }
+        };
+        let caps = &policy.wire_capabilities;
+        let wire = &row["wire_capabilities"];
+        let prefix = format!("{path}.wire_capabilities");
+        check_complete(
+            &prefix,
+            wire,
+            &serde_json::to_value(caps).expect("serializable capabilities"),
+            &mut self.errors,
+        );
+        if wire["input_modalities"]
+            .as_array()
+            .is_some_and(|values| values.len() != caps.input_modalities.len())
+        {
+            self.errors
+                .push(format!("{prefix}.input_modalities contains duplicates"));
+        }
+        if let Err(problem) = caps.validate(&policy.api_backend) {
+            self.errors.push(format!("{prefix}.{problem}"));
+        }
+        if caps.responses_framing != ResponsesFraming::Standard {
+            self.errors.push(format!(
+                "{prefix}.responses_framing must be standard on catalog routes"
+            ));
+        }
+        let search = policy.tool_search.unwrap_or_else(|| {
+            ToolSearchMode::from_legacy_flag(
+                policy.supports_search_tool,
+                policy.api_backend.clone(),
+            )
+        });
+        if caps.tool_search != search {
+            self.errors.push(format!(
+                "{prefix}.tool_search disagrees with the effective search mode"
+            ));
+        }
+        if caps.hosted_tools.backend_search != policy.supports_backend_search {
+            self.errors.push(format!(
+                "{prefix}.hosted_tools.backend_search disagrees with supports_backend_search"
+            ));
+        }
+        if caps.hosted_tools.code_execution
+            != (policy.server_tools.as_deref() == Some("code_execution"))
+        {
+            self.errors.push(format!(
+                "{prefix}.hosted_tools.code_execution disagrees with server_tools"
+            ));
+        }
+        if caps.thinking != policy.supports_reasoning_effort {
+            self.errors.push(format!(
+                "{prefix}.thinking disagrees with supports_reasoning_effort"
+            ));
+        }
+        if caps.multi_agent.mode == MultiAgentMode::XaiModelHosted
+            && policy.model_family != ModelFamily::Xai
+        {
+            self.errors.push(format!(
+                "{prefix}.multi_agent.mode requires the xai model family"
+            ));
+        }
+        if (policy.api_backend == ApiBackend::Messages
+            || policy.model_family == ModelFamily::Anthropic)
+            && policy.multi_agent_v2
+        {
+            self.errors.push(format!(
+                "{path}.multi_agent_v2 is quarantined on Anthropic and Messages rows"
+            ));
+        }
+        for key in policy.extra_headers.keys() {
+            if matches!(
+                key.trim().to_ascii_lowercase().as_str(),
+                "anthropic-beta"
+                    | "authorization"
+                    | "proxy-authorization"
+                    | "cookie"
+                    | "x-api-key"
+                    | "x-goog-api-key"
+                    | "api-key"
+            ) {
+                self.errors
+                    .push(format!("{path}.extra_headers.{key} is reserved"));
+            }
+        }
+        if baked {
+            if policy.context_window.is_none() {
+                self.errors
+                    .push(format!("{path}.context_window requires a positive limit"));
+            }
+            if policy.max_completion_tokens.is_none() {
+                self.errors.push(format!(
+                    "{path}.max_completion_tokens requires a positive limit"
+                ));
+            }
+        }
+    }
+
+    /// Check both sides of the bake, including output ceilings which only
+    /// exist in the generated capture until the Python merge runs.
+    pub fn check_catalog(&mut self, baked_text: &str, overlay_text: &str, generated_text: &str) {
+        let overlay: Overlay = match serde_json::from_str(overlay_text) {
+            Ok(overlay) => overlay,
+            Err(error) => {
+                self.errors.push(format!("catalog_overlay.json: {error}"));
+                return;
+            }
+        };
+        let Ok(baked) = serde_json::from_str::<Value>(baked_text) else {
+            // run_gate has already reported invalid baked JSON.
+            return;
+        };
+        let Some(rows) = baked["models"].as_array() else {
+            return;
+        };
+        let generated = serde_json::from_str::<Value>(generated_text).unwrap_or_default();
+        let Some(generated) = generated["models"]
+            .as_object()
+            .filter(|map| !map.is_empty())
+        else {
+            self.errors
+                .push("catalog_generated.json: missing or invalid models map".into());
+            return;
+        };
+        let mut by_id = BTreeMap::new();
+        for (index, row) in rows.iter().enumerate() {
+            let Some(id) = row["id"].as_str().filter(|s| !s.is_empty()) else {
+                self.errors
+                    .push(format!("default_models.json.models[{index}].id is missing"));
+                continue;
+            };
+            let path = format!("default_models.json.models.{id}");
+            if by_id.insert(id, row).is_some() {
+                self.errors.push(format!("{path}.id is duplicated"));
+            }
+            if !overlay.models.contains_key(id) {
+                self.errors
+                    .push(format!("{path}.id has no catalog_overlay.json declaration"));
+            }
+            self.check_row(&path, row, true);
+        }
+        for key in [
+            "default",
+            "web_search",
+            "web_fetch",
+            "image_description",
+            "session_summary",
+        ] {
+            if overlay.pins.get(key) != baked.get(key)
+                || ((key == "default" || baked.get(key).is_some())
+                    && !baked[key].as_str().is_some_and(|id| by_id.contains_key(id)))
+            {
+                self.errors.push(format!(
+                    "default_models.json.{key} must match a catalog_overlay.json pin and a baked id"
+                ));
+            }
+        }
+        let mut listed = BTreeSet::new();
+        for id in &overlay.bake {
+            if !listed.insert(id) || !overlay.models.contains_key(id) {
+                self.errors.push(format!(
+                    "catalog_overlay.json.bake: duplicate or missing models id {id}"
+                ));
+            }
+        }
+        for (id, row) in &overlay.models {
+            let path = format!("catalog_overlay.json.models.{id}");
+            self.check_row(&path, row, false);
+            let slug = row.get("model").map_or(Some(id.as_str()), Value::as_str);
+            let Some(slug) = slug.filter(|s| !s.is_empty()) else {
+                self.errors
+                    .push(format!("{path}.model must be a nonempty wire slug"));
+                continue;
+            };
+            if id.is_empty() || row.get("id").is_some_and(|v| v != id) {
+                self.errors
+                    .push(format!("{path}.id must match the overlay key"));
+            }
+            let source = generated.get(slug);
+            let required = source.is_some() || generated.contains_key(id) || listed.contains(id);
+            if required != by_id.contains_key(id.as_str()) {
+                self.errors.push(format!("default_models.json.models.{id}.id disagrees with catalog_overlay.json and bake list"));
+                continue;
+            }
+            let Some(&actual) = by_id.get(id.as_str()) else {
+                continue;
+            };
+            if source.is_some() && row.get("max_completion_tokens").is_some() {
+                self.errors.push(format!(
+                    "{path}.max_completion_tokens must come from catalog_generated.json"
+                ));
+            }
+            if actual["model"] != slug {
+                self.errors.push(format!(
+                    "default_models.json.models.{id}.model disagrees with {path}.model"
+                ));
+            }
+            for field in &self.struct_fields {
+                let expected = match field.as_str() {
+                    "id" | "model" => continue,
+                    "max_completion_tokens" => source
+                        .map(|s| &s["max_output_tokens"])
+                        .or_else(|| row.get(field)),
+                    "context_window" => row
+                        .get(field)
+                        .or_else(|| source.map(|s| &s["max_input_tokens"])),
+                    "reasoning_efforts" => {
+                        let parse = |row: &Value| {
+                            serde_json::from_value::<Vec<ReasoningEffortOption>>(row[field].clone())
+                        };
+                        if matches!((parse(row), parse(actual)), (Ok(left), Ok(right)) if left == right)
+                        {
+                            continue;
+                        }
+                        None
+                    }
+                    _ => row.get(field),
+                };
+                if expected != actual.get(field) {
+                    self.errors.push(format!("default_models.json.models.{id}.{field} disagrees with {path} and the generated capture"));
+                }
+            }
+        }
     }
 }

@@ -13331,6 +13331,7 @@ dependencies = [
  "xai-compaction-transcript",
  "xai-grok-compaction",
  "xai-grok-sampling-types",
+ "xai-grok-shell-base",
  "xai-token-estimation",
 ]
 
@@ -13765,6 +13766,7 @@ dependencies = [
  "dunce",
  "fs2",
  "indexmap",
+ "libc",
  "prod-mc-cli-chat-proxy-types",
  "ring",
  "schemars 1.0.4",
@@ -13781,8 +13783,10 @@ dependencies = [
  "ts-rs",
  "urlencoding",
  "which",
+ "windows 0.61.3",
  "xai-dirs",
  "xai-grok-env",
+ "xai-grok-models",
  "xai-grok-version",
  "xai-tty-utils",
 ]
@@ -14028,6 +14032,7 @@ dependencies = [
  "backon",
  "base64 0.22.1",
  "chrono",
+ "ctor",
  "filetime",
  "fs2",
  "indexmap",
@@ -14188,6 +14193,7 @@ dependencies = [
  "xai-grok-auth",
  "xai-grok-config-types",
  "xai-grok-http",
+ "xai-grok-shell-base",
  "xai-grok-tools",
  "xai-grok-version",
  "xai-sqlite-journal",
@@ -14218,6 +14224,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "serde_path_to_error",
  "xai-grok-sampling-types",
 ]
 
@@ -14634,6 +14641,7 @@ dependencies = [
  "xai-grok-auth",
  "xai-grok-extra-ca",
  "xai-grok-sampling-types",
+ "xai-grok-shell-base",
  "xai-grok-test-support",
  "xai-grok-version",
  "xai-tty-utils",
@@ -14710,6 +14718,18 @@ dependencies = [
  "strum 0.27.2",
  "tempfile",
  "tracing",
+]
+
+[[package]]
+name = "xai-grok-session-kernel"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "crc",
+ "proptest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
 ]
 
 [[package]]
@@ -14936,6 +14956,7 @@ dependencies = [
  "xai-grok-config",
  "xai-grok-env",
  "xai-grok-extra-ca",
+ "xai-grok-sampling-types",
  "xai-grok-shared",
  "xai-grok-version",
  "xai-tty-utils",
@@ -15140,6 +15161,7 @@ dependencies = [
  "image",
  "indexmap",
  "infer 0.19.0",
+ "jsonschema",
  "kamadak-exif",
  "libc",
  "minijinja",
@@ -15190,6 +15212,7 @@ dependencies = [
  "xai-grok-otel",
  "xai-grok-permission-rules",
  "xai-grok-sandbox",
+ "xai-grok-shell-base",
  "xai-grok-test-support",
  "xai-grok-tools-api",
  "xai-grok-version",
@@ -15367,6 +15390,7 @@ dependencies = [
  "xai-grok-permission-rules",
  "xai-grok-sandbox",
  "xai-grok-session-events",
+ "xai-grok-shell-base",
  "xai-grok-telemetry",
  "xai-grok-tools",
  "xai-grok-tools-api",

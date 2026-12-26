@@ -10,6 +10,7 @@
 //! This is distinct from the `AuthCredentialProvider` HTTP consumers in [`crate::credential_provider`].
 
 use super::token_output::{expiry_after_seconds, parse_token_output};
+use xai_grok_config::VerifiedModelCommand;
 use xai_grok_config_types::AuthProviderConfig;
 
 /// A model's reference to a named auth provider, built by `resolve_model_list`.
@@ -17,13 +18,18 @@ use xai_grok_config_types::AuthProviderConfig;
 #[serde(from = "AuthProviderRefData", into = "AuthProviderRefData")]
 pub struct AuthProviderRef {
     pub name: String,
-    pub config: AuthProviderConfig,
+    config: AuthProviderConfig,
     slot: ProviderSlot,
-    /// `true` once the trusted table is attached.
-    /// A ref revived from bytes is `false` and never mints or reads.
-    /// [`AuthProviderRef::attach_trusted_config`] flips it by joining the shared slot for its name.
-    resolved: bool,
+    authority: Authority,
     fail_closed: bool,
+}
+
+#[derive(Clone)]
+enum Authority {
+    Unresolved,
+    Global(std::sync::Arc<VerifiedModelCommand>),
+    #[cfg(any(test, feature = "test-support"))]
+    Fixture,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -61,7 +67,7 @@ impl AuthProviderRef {
             name,
             config,
             slot,
-            resolved: true,
+            authority: Authority::Fixture,
             fail_closed: false,
         }
     }
@@ -72,7 +78,7 @@ impl AuthProviderRef {
             name,
             config: AuthProviderConfig::default(),
             slot: ProviderSlot::default(),
-            resolved: false,
+            authority: Authority::Unresolved,
             fail_closed: false,
         }
     }
@@ -82,7 +88,7 @@ impl AuthProviderRef {
             name,
             config: AuthProviderConfig::default(),
             slot: ProviderSlot::default(),
-            resolved: true,
+            authority: Authority::Unresolved,
             fail_closed: true,
         }
     }
@@ -91,22 +97,85 @@ impl AuthProviderRef {
         self.fail_closed
     }
 
-    /// Re-attach the trusted config for this name at model resolution; `None` means the table was removed, leaving an unusable config.
-    /// The ref becomes authoritative, joins the shared slot for its name, and may mint.
-    pub fn attach_trusted_config(&mut self, config: Option<&AuthProviderConfig>) {
+    pub fn attach_trusted_config(&mut self, binding: Option<&VerifiedModelCommand>) {
         if self.fail_closed {
             return;
         }
-        self.config = config.cloned().unwrap_or_default();
-        self.slot = provider_slot(&self.name);
-        self.resolved = true;
+        *self = Self::unresolved(self.name.clone());
+        let Some(binding) = binding.filter(|b| b.name() == self.name && b.is_current()) else {
+            return;
+        };
+        let Ok(config) = binding
+            .definition()
+            .clone()
+            .try_into::<AuthProviderConfig>()
+        else {
+            return;
+        };
+        self.config = config;
+        self.slot = slot_for(binding.generation(), binding.model_key(), binding.name());
+        self.authority = Authority::Global(std::sync::Arc::new(binding.clone()));
+    }
+
+    pub fn permits(&self, model: &str, base_url: &str) -> bool {
+        if !self.config.is_usable() {
+            return false;
+        }
+        match &self.authority {
+            Authority::Global(binding) => {
+                binding.name() == self.name && binding.permits(model, base_url)
+            }
+            Authority::Unresolved => false,
+            #[cfg(any(test, feature = "test-support"))]
+            Authority::Fixture => true,
+        }
+    }
+
+    pub fn scope(&self) -> Option<xai_grok_shell_base::provider::HelperScope> {
+        let Authority::Global(binding) = &self.authority else {
+            return None;
+        };
+        Some(xai_grok_shell_base::provider::HelperScope {
+            model_key: binding.model_key().to_owned(),
+            name: binding.name().to_owned(),
+            generation: binding.generation(),
+        })
+    }
+
+    /// A process-global helper must be checked against a fresh load on every turn.
+    pub fn requires_reload(&self) -> bool {
+        match &self.authority {
+            Authority::Global(_) | Authority::Unresolved => true,
+            #[cfg(any(test, feature = "test-support"))]
+            Authority::Fixture => false,
+        }
+    }
+
+    fn authorized(&self) -> bool {
+        match &self.authority {
+            Authority::Global(binding) => binding.name() == self.name && binding.is_current(),
+            Authority::Unresolved => false,
+            #[cfg(any(test, feature = "test-support"))]
+            Authority::Fixture => true,
+        }
     }
 }
 
 /// Ignores the slot; a deserialized ref compares unequal until resolution re-attaches its config.
 impl PartialEq for AuthProviderRef {
     fn eq(&self, other: &Self) -> bool {
-        self.name == other.name && self.config == other.config
+        self.name == other.name
+            && self.fail_closed == other.fail_closed
+            && self.config == other.config
+            && match (&self.authority, &other.authority) {
+                (Authority::Global(a), Authority::Global(b)) => {
+                    a.generation() == b.generation() && a.model_key() == b.model_key()
+                }
+                (Authority::Unresolved, Authority::Unresolved) => true,
+                #[cfg(any(test, feature = "test-support"))]
+                (Authority::Fixture, Authority::Fixture) => true,
+                _ => false,
+            }
     }
 }
 
@@ -116,8 +185,7 @@ impl std::fmt::Debug for AuthProviderRef {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AuthProviderRef")
             .field("name", &self.name)
-            .field("config", &self.config)
-            .field("resolved", &self.resolved)
+            .field("authorized", &self.authorized())
             .finish_non_exhaustive()
     }
 }
@@ -133,20 +201,27 @@ struct MintedProviderToken {
     minted_with: AuthProviderConfig,
 }
 
-/// The async lock is held across the command run, so only one mint runs at a time per provider name (shared across sessions).
+/// One mint at a time per verified binding, shared across sessions.
 /// Concurrent callers wait and reuse a success; a persistently failing helper is retried per waiter, each run bounded by the timeout clamp.
 type ProviderSlot = std::sync::Arc<tokio::sync::Mutex<Option<MintedProviderToken>>>;
 
-/// Shared token slots, one per resolved provider name.
-/// Bounded by the configured provider names (only `attach_trusted_config` and test `new` insert), so no eviction.
+type SlotKey = (u64, String, String);
 static AUTH_PROVIDER_SLOTS: std::sync::OnceLock<
-    std::sync::Mutex<std::collections::HashMap<String, ProviderSlot>>,
+    std::sync::Mutex<std::collections::HashMap<SlotKey, ProviderSlot>>,
 > = std::sync::OnceLock::new();
 
-fn provider_slot(name: &str) -> ProviderSlot {
+fn slot_for(generation: u64, model: &str, name: &str) -> ProviderSlot {
     let map = AUTH_PROVIDER_SLOTS.get_or_init(Default::default);
     let mut map = map.lock().unwrap_or_else(|e| e.into_inner());
-    map.entry(name.to_owned()).or_default().clone()
+    map.retain(|(id, key, _), _| *id == 0 || VerifiedModelCommand::is_current_generation(key, *id));
+    map.entry((generation, model.to_owned(), name.to_owned()))
+        .or_default()
+        .clone()
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn provider_slot(name: &str) -> ProviderSlot {
+    slot_for(0, "", name)
 }
 
 /// Pre-refresh margin: re-mint when the token expires within this window.
@@ -161,7 +236,7 @@ const DEFAULT_PROVIDER_TIMEOUT_SECS: u64 = 30;
 /// A configured value outside the range is honored up to the bound and draws a parse warning, since a turn waits on the mint.
 pub const PROVIDER_TIMEOUT_CEILING_SECS: u64 = 600;
 /// Caps on the helper's captured output so a runaway command can't exhaust memory before the timeout fires.
-/// A bearer (even a large JWT) is far under the stdout cap; stderr only ever appears truncated in the failure log.
+/// Stderr is drained separately and never logged.
 const PROVIDER_STDOUT_CAP_BYTES: u64 = 1 << 20; // 1 MiB
 const PROVIDER_STDERR_CAP_BYTES: u64 = 64 << 10; // 64 KiB
 
@@ -251,7 +326,7 @@ async fn run_capped(
     let mut err_buf = Vec::new();
 
     // One extra stdout byte so an over-cap write is detectable, not truncated.
-    // The stderr read is advisory (it only feeds the failure log), so only stdout governs the mint
+    // Stderr drains privately. Only stdout governs the mint.
     let capture = async {
         let (out_res, err_res) = tokio::join!(
             read_capped(stdout, PROVIDER_STDOUT_CAP_BYTES + 1, &mut out_buf),
@@ -304,6 +379,10 @@ async fn mint_provider_token(
 ) -> anyhow::Result<MintedProviderToken> {
     use std::process::Stdio;
 
+    anyhow::ensure!(
+        provider.authorized(),
+        "credential helper authorization expired"
+    );
     let name = &provider.name;
     let config = &provider.config;
     // Clamp to [1, ceiling]: the slot lock is held across the run
@@ -320,12 +399,16 @@ async fn mint_provider_token(
         "auth provider: running helper command"
     );
 
-    let cwd = config
+    let mut cwd = config
         .cwd
         .as_deref()
         .map(str::trim)
         .filter(|c| !c.is_empty())
         .map(xai_grok_shell_base::util::expand_home);
+
+    if let Authority::Global(binding) = &provider.authority {
+        cwd = Some(binding.home().join(cwd.unwrap_or_default()));
+    }
 
     let mut cmd = match config.args {
         Some(ref args) => {
@@ -341,15 +424,25 @@ async fn mint_provider_token(
     }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
-        // Capture stderr for the failure log; inheriting corrupts the TUI.
+        // Drain stderr privately so helper diagnostics never reach the TUI.
         .stderr(Stdio::piped())
         // Reaps the direct child if the future is dropped; `run_capped` additionally kills the whole process group on timeout
         .kill_on_drop(true);
+    for key in [
+        "GROK_AUTH_EXPIRED",
+        "GROK_AUTH_PROVIDER_ACCESS_TOKEN",
+        "GROK_AUTH_PROVIDER_REFRESH_TOKEN",
+        "GROK_AUTH_PROVIDER_EXPIRES_AT",
+    ] {
+        cmd.env_remove(key);
+    }
     if mark_expired {
         cmd.env("GROK_AUTH_EXPIRED", "1");
     }
     // Like a git credential helper, the command gets the last stored credential back so it can refresh instead of re-authenticating
-    if let Some(prev) = previous {
+    if let Some(prev) =
+        previous.filter(|prev| token_identity(&prev.minted_with) == token_identity(config))
+    {
         cmd.env("GROK_AUTH_PROVIDER_ACCESS_TOKEN", &prev.token);
         if let Some(refresh) = &prev.refresh_token {
             cmd.env("GROK_AUTH_PROVIDER_REFRESH_TOKEN", refresh);
@@ -365,16 +458,11 @@ async fn mint_provider_token(
 
     let output = run_capped(&mut cmd, std::time::Duration::from_secs(timeout_secs)).await?;
 
-    let parsed = match parse_token_output(&output) {
-        Ok(parsed) => parsed,
-        Err(e) => {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            anyhow::bail!(
-                "{e} (stderr: {})",
-                xai_grok_shell_base::util::truncate(stderr.trim(), 300)
-            );
-        }
-    };
+    anyhow::ensure!(
+        provider.authorized(),
+        "credential helper authorization expired"
+    );
+    let parsed = parse_token_output(&output)?;
     let expires_at = parsed
         .expires_at
         .or_else(|| config.token_ttl_secs.and_then(expiry_after_seconds))
@@ -423,10 +511,17 @@ impl AuthProviderRef {
     async fn locked_slot(
         &self,
     ) -> Option<tokio::sync::OwnedMutexGuard<Option<MintedProviderToken>>> {
-        if !self.resolved {
+        if matches!(self.authority, Authority::Global(_)) {
+            // A pending turn or retry may outlive the last config reload.
+            xai_grok_config::LoadedConfig::load().ok()?;
+        }
+        if !self.authorized() {
             return None;
         }
         let mut slot = self.slot.clone().lock_owned().await;
+        if !self.authorized() {
+            return None;
+        }
         if !self.config.is_usable() {
             if slot.take().is_some() {
                 tracing::warn!(
@@ -446,7 +541,7 @@ impl AuthProviderRef {
     /// `None` for an unresolved ref, a cold or stale cache, or a mint in progress.
     /// Minting happens pre-turn via [`AuthProviderRef::ensure_fresh_token`].
     pub fn cached_token(&self) -> Option<String> {
-        if !self.resolved {
+        if !self.authorized() {
             return None;
         }
         if !self.config.is_usable() {

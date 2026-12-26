@@ -377,6 +377,12 @@ impl PermissionHandle {
     pub async fn request(&self, mut request: PermissionRequest) -> PermissionResolution {
         match self {
             PermissionHandle::AllowAll => {
+                if request.require_prompt {
+                    return PermissionResolution {
+                        decision: Decision::PolicyDeny("Explicit user approval unavailable".into()),
+                        event: None,
+                    };
+                }
                 if let Some(ask) = &request.hook_ask {
                     tracing::debug!(
                         hook_name = %ask.hook_name,
@@ -700,6 +706,7 @@ pub fn spawn_permission_manager_with_pin(
                             subagent_type: request_subagent_type,
                             subagent_description: request_subagent_description,
                             hook_ask,
+                            require_prompt,
                             capability_ceiling,
                         },
                     mut respond_to,
@@ -930,9 +937,9 @@ pub fn spawn_permission_manager_with_pin(
                     let policy_decision = preflight.policy_decision();
                     let policy_forced_prompt = preflight.policy_forced_prompt();
                     let shell_forced_prompt = preflight.shell_forced_prompt();
-                    let hook_forced_prompt = hook_ask.is_some();
+                    let explicit_prompt = require_prompt || hook_ask.is_some();
                     let pre_classifier_forced_prompt =
-                        policy_forced_prompt || shell_forced_prompt || hook_forced_prompt;
+                        policy_forced_prompt || shell_forced_prompt || explicit_prompt;
                     let mut auto_forced_prompt = false;
                     let mut auto_prompt_reason: Option<&'static str> = None;
 
@@ -952,7 +959,7 @@ pub fn spawn_permission_manager_with_pin(
                         continue;
                     }
 
-                    if effective_yolo_mode && !shell_forced_prompt && !hook_forced_prompt {
+                    if effective_yolo_mode && !shell_forced_prompt && !explicit_prompt {
                         tracing::debug!("YOLO mode: auto-approving permission request");
                         let decision = Decision::Allow;
                         let event = emit_event(&decision, true, false, None, Some(reasons::YOLO));
@@ -1026,7 +1033,7 @@ pub fn spawn_permission_manager_with_pin(
                             || access_requires_user_interaction(&tool_name, &access);
                         let fast = auto_mode_fast_path(&access, &tool_name, needs_user);
                         match fast {
-                            AutoFastPath::Allow if hook_forced_prompt => {}
+                            AutoFastPath::Allow if explicit_prompt => {}
                             AutoFastPath::Allow => {
                                 *classification.borrow_mut() = RequestClassification::FastPath;
                                 tracing::debug!(
@@ -1162,7 +1169,7 @@ pub fn spawn_permission_manager_with_pin(
                                             consecutive: auto_consecutive_denials,
                                             total: auto_total_denials,
                                         });
-                                        if !hook_forced_prompt {
+                                        if !explicit_prompt {
                                             let decision = Decision::Allow;
                                             let event = emit_event(
                                                 &decision,
@@ -1271,7 +1278,7 @@ pub fn spawn_permission_manager_with_pin(
                         )
                         && !policy_forced_prompt
                         && !auto_forced_prompt
-                        && !hook_forced_prompt
+                        && !explicit_prompt
                         && protected_edit.is_none()
                     {
                         tracing::debug!("sandbox: auto-approving bash");
@@ -1296,7 +1303,7 @@ pub fn spawn_permission_manager_with_pin(
                         Some(Decision::Allow)
                             if protected_edit.is_some()
                                 || auto_forced_prompt
-                                || hook_forced_prompt
+                                || explicit_prompt
                                 || recovered_classification
                                 || broad_allow_deferred(
                                     bash_evaluation.as_ref(),
@@ -1473,7 +1480,7 @@ pub fn spawn_permission_manager_with_pin(
                     {
                         pre_decision = None;
                     }
-                    if hook_forced_prompt && matches!(pre_decision, Some((Decision::Allow, _))) {
+                    if explicit_prompt && matches!(pre_decision, Some((Decision::Allow, _))) {
                         pre_decision = None;
                     }
                     if let Some((decision, reason)) = pre_decision {
@@ -1499,7 +1506,7 @@ pub fn spawn_permission_manager_with_pin(
 
                     if effective_prompt_policy == crate::permission::types::PromptPolicy::Allow
                         && !recovered_classification
-                        && !hook_forced_prompt
+                        && !explicit_prompt
                     {
                         tracing::info!(
                             tool = ?tool_name,
@@ -1521,7 +1528,7 @@ pub fn spawn_permission_manager_with_pin(
                                 .contains(ClassifierSecurityFinding::OpaqueShell)
                     });
                     let prompt_trigger = preflight.prompt_trigger(auto_prompt_reason).unwrap_or(
-                        if hook_forced_prompt {
+                        if hook_ask.is_some() {
                             reasons::HOOK_ASK
                         } else if opaque_floor {
                             reasons::OPAQUE_SHELL
@@ -6336,6 +6343,41 @@ mod tests {
                 assert!(matches!(d, Decision::Reject(_)), "{d:?}");
                 let ev = events.try_recv().expect("prompt event");
                 assert!(ev.user_prompted && !ev.auto_approved);
+                assert_eq!(prompts.borrow().len(), 1);
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn tool_contract_requires_an_actual_prompt_even_under_bypass() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let tmp = tempfile::tempdir().unwrap();
+                let cwd = AbsPathBuf::new(tmp.path().to_path_buf()).unwrap();
+                let client = RecordingClient::default();
+                let prompts = client.prompts.clone();
+                let (mgr, _events) =
+                    manager_with_recording_client(&cwd, None, client, ClientType::Generic);
+                mgr.set_yolo_mode(true);
+                let request = PermissionRequest {
+                    require_prompt: true,
+                    ..PermissionRequest::new(
+                        AccessKind::MCPTool {
+                            name: "service__action".into(),
+                            input: serde_json::json!({}),
+                        },
+                        tool_call(),
+                    )
+                };
+                let unavailable = PermissionHandle::allow_all().request(request.clone()).await;
+                assert!(matches!(unavailable.decision, Decision::PolicyDeny(_)));
+                let answer = mgr.request(request).await;
+                assert!(matches!(answer.decision, Decision::Reject(_)));
+                assert!(
+                    answer
+                        .event
+                        .is_some_and(|event| event.user_prompted && !event.auto_approved)
+                );
                 assert_eq!(prompts.borrow().len(), 1);
             })
             .await;

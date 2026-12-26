@@ -272,7 +272,8 @@ fn resolve_refuses_chain_past_darwin_maxsymlinks() {
     let (head, leaf) = symlink_chain(dir.path(), 33);
 
     let err = resolve_atomic_destination(&head).expect_err("Darwin ELOOP length");
-    assert_eq!(std::io::ErrorKind::InvalidInput, err.kind());
+    // The kernel can reject the follow probe before the userspace hop counter.
+    assert!(err.kind() == std::io::ErrorKind::InvalidInput || is_reparse_limit_os_error(&err));
     assert!(
         std::fs::symlink_metadata(&head)
             .expect("head")

@@ -29,8 +29,7 @@ fn selftest_baked_context_windows_and_native_transport_are_modeled() {
     let (schema, lib, baked) = real_inputs();
     let mut value: serde_json::Value = serde_json::from_str(&baked).unwrap();
     value["models"][0]["context_windows"] = serde_json::json!([262144, 500000, 1000000]);
-    value["models"][0]["base_url"] =
-        serde_json::json!("https://proxy.example.invalid/v1beta");
+    value["models"][0]["base_url"] = serde_json::json!("https://proxy.example.invalid/v1beta");
     value["models"][0]["server_tools"] = serde_json::json!("code_execution");
     let report = gate::run_gate(&schema, &lib, &serde_json::to_string(&value).unwrap());
     assert!(report.errors.is_empty(), "{:?}", report.errors);
@@ -50,7 +49,12 @@ fn selftest_happy_path_passes() {
     assert_eq!(report.effort_values.len(), 8);
     assert!(report.effort_values.contains(&"xhigh".to_string()));
     assert!(report.effort_values.contains(&"ultra".to_string()));
-    assert_eq!(report.required_fields.len(), 17); // S3a T2: + supports_search_tool / use_responses_lite
+    assert_eq!(report.required_fields.len(), 17);
+    assert!(
+        report
+            .required_fields
+            .contains(&"wire_capabilities".to_string())
+    );
     assert!(report.required_fields.contains(&"api_backend".to_string()));
     assert!(
         report
@@ -86,10 +90,22 @@ fn selftest_happy_path_passes() {
             .contains(&"temperature".to_string())
     );
     assert_eq!(report.struct_fields.len(), 30); // + tool_search, + native Messages search selection
-    assert!(report.struct_fields.contains(&"tool_search_variants".to_string()));
-    assert!(report.schema_properties.contains(&"tool_search_variants".to_string()));
+    assert!(
+        report
+            .struct_fields
+            .contains(&"tool_search_variants".to_string())
+    );
+    assert!(
+        report
+            .schema_properties
+            .contains(&"tool_search_variants".to_string())
+    );
     assert!(!gate::SCHEMA_ONLY_ALLOWED.contains(&"tool_search_variants"));
-    assert!(!report.required_fields.contains(&"tool_search_variants".to_string()));
+    assert!(
+        !report
+            .required_fields
+            .contains(&"tool_search_variants".to_string())
+    );
     assert!(report.struct_fields.contains(&"auth_scheme".to_string()));
     assert!(
         report
@@ -284,4 +300,110 @@ fn selftest_struct_field_parser_sanity() {
     // A file without the struct must fail loudly (never silently pass).
     let missing = gate::parse_struct_fields("pub struct Other { pub a: u8 }");
     assert!(missing.is_err());
+}
+
+fn catalog_errors(baked: &str, overlay: &str) -> Vec<String> {
+    let (schema, lib, _) = real_inputs();
+    let mut report = gate::run_gate(&schema, &lib, baked);
+    report.check_catalog(baked, overlay, include_str!("../catalog_generated.json"));
+    report.errors
+}
+
+#[test]
+fn curated_and_baked_policies_are_checked_at_build_time() {
+    use serde_json::{Value, json};
+
+    let baked = crate::DEFAULT_MODELS_JSON;
+    let overlay = include_str!("../catalog_overlay.json");
+    assert_eq!(catalog_errors(baked, overlay), Vec::<String>::new());
+
+    let id = "claude-opus-5.5";
+    for (field, value) in [
+        ("anthropic_betas", json!(["unknown"])),
+        (
+            "anthropic_betas",
+            json!(["effort-2025-11-24", "effort-2025-11-24"]),
+        ),
+        ("input_modalities", json!(["pdf"])),
+        ("input_modalities", json!(["text", "text"])),
+        ("responses_framing", json!("lite")),
+        (
+            "context_management",
+            json!({"clear_thinking_20251015": true}),
+        ),
+        ("tool_search", json!("client")),
+        ("max_output_tokens", json!(1)),
+    ] {
+        let mut bad: Value = serde_json::from_str(overlay).unwrap();
+        bad["models"][id]["wire_capabilities"][field] = value;
+        let errors = catalog_errors(baked, &bad.to_string());
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("catalog_overlay.json") && e.contains(id) && e.contains(field)),
+            "{field} missing from {errors:?}"
+        );
+    }
+    for (field, value) in [
+        ("model_family", json!("unknown")),
+        ("max_completion_tokens", json!(0)),
+        ("max_completion_tokens", json!(127999)),
+        ("context_window", json!(0)),
+        (
+            "extra_headers",
+            json!({"Anthropic-Beta": "effort-2025-11-24"}),
+        ),
+        ("extra_headers", json!({"Authorization": "reserved"})),
+        ("model", json!("different-wire-slug")),
+    ] {
+        let mut bad: Value = serde_json::from_str(baked).unwrap();
+        bad["models"][0][field] = value;
+        let errors = catalog_errors(&bad.to_string(), overlay);
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("default_models.json") && e.contains(id) && e.contains(field)),
+            "{field} missing from {errors:?}"
+        );
+    }
+}
+
+#[test]
+fn catalog_gate_distinguishes_unbaked_curation_and_duplicate_ids() {
+    use serde_json::Value;
+
+    let baked = crate::DEFAULT_MODELS_JSON;
+    let overlay = include_str!("../catalog_overlay.json");
+    let mut additional: Value = serde_json::from_str(overlay).unwrap();
+    additional["models"]["between-build"] = additional["models"]["claude-opus-5.5"].clone();
+    assert_eq!(
+        catalog_errors(baked, &additional.to_string()),
+        Vec::<String>::new()
+    );
+    additional["models"]["between-build"]["wire_capabilities"] = Value::Null;
+    let errors = catalog_errors(baked, &additional.to_string());
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("between-build.wire_capabilities"))
+    );
+
+    let duplicate = overlay.replacen(
+        r#""claude-opus-5.5": {"#,
+        r#""claude-opus-5.5": {}, "claude-opus-5.5": {"#,
+        1,
+    );
+    assert!(
+        catalog_errors(baked, &duplicate)
+            .iter()
+            .any(|e| e.contains("duplicate models id claude-opus-5.5"))
+    );
+    let mut duplicate: Value = serde_json::from_str(baked).unwrap();
+    let first = duplicate["models"][0].clone();
+    duplicate["models"].as_array_mut().unwrap().push(first);
+    assert!(
+        catalog_errors(&duplicate.to_string(), overlay)
+            .iter()
+            .any(|e| e.contains("claude-opus-5.5.id is duplicated"))
+    );
 }

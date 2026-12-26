@@ -434,7 +434,7 @@ mod tests {
         });
         xai_grok_sampler::provider::patch_responses_request(
             &mut body,
-            Some("qwen"),
+            Some("qwen".into()),
             Some(ReasoningEffort::Ultra),
             false,
             ultra_wire,

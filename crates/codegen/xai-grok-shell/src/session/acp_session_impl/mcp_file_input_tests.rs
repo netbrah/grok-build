@@ -1,7 +1,7 @@
 use super::*;
 use crate::session::acp_session::{
     sampler_turn::call_with_auth_retry,
-    support::{create_test_actor, prepare_call, test_agent_with_tools},
+    support::{approve_permission_prompts, create_test_actor, prepare_call, test_agent_with_tools},
     tool_dispatch::dispatch_tool,
 };
 use serde_json::json;
@@ -123,6 +123,7 @@ async fn fixture(
     let (persistence, _persist_rx) = tokio::sync::mpsc::unbounded_channel();
     let mut actor = create_test_actor(0, 256_000, 85, gateway, persistence).await;
     actor.hook_resolved_workspace_root = "/tmp".to_owned();
+    approve_permission_prompts(&mut actor);
     *actor.agent.borrow_mut() = test_agent_with_tools(vec![
         xai_grok_tools::registry::types::ToolConfig::for_tool::<UseTool>(),
     ])
@@ -144,6 +145,7 @@ async fn fixture(
             [(
                 "fixture__update".to_owned(),
                 ManagedGatewayToolSource {
+                    input_schema: serde_json::json!({"type":"object"}),
                     connector_id: "fixture".to_owned(),
                     connector_name: "fixture".to_owned(),
                     tool_id: "update".to_owned(),
@@ -153,6 +155,10 @@ async fn fixture(
             )],
         )));
         resources.insert(ManagedGatewayToolClient(remote.clone()));
+        actor.tool_bridge_handle().toolset().publish_gateway(
+            resources.get::<ManagedGatewayToolCatalog>().unwrap(),
+            resources.get::<ManagedGatewayToolClient>(),
+        );
     }
     actor
         .workspace_ops

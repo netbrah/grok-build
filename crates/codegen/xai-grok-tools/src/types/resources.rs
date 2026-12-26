@@ -461,6 +461,7 @@ pub fn display_cwd_or_cwd(cwd: &std::path::Path, display_cwd: Option<&std::path:
 pub struct InnerDispatch(pub std::sync::Arc<dyn xai_tool_runtime::ToolDispatch>);
 #[derive(Debug, Clone)]
 pub struct ManagedGatewayToolSource {
+    pub input_schema: serde_json::Value,
     pub connector_id: String,
     pub connector_name: String,
     pub tool_id: String,

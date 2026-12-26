@@ -2,9 +2,9 @@
 //! the login flow and `agent::config`. It lives here so neither side needs to
 //! depend on the other.
 
-/// One named `[auth_provider.<name>]` table, honored only from the trusted config layers (`parse_auth_providers`).
+/// One named `[auth_provider.<name>]` table, executable only through a verified global binding.
 /// A new field here needs a `parse_auth_providers` warning decision.
-#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, serde::Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct AuthProviderConfig {
     /// Command to run; without `args` it uses the platform shell, with `args` it execs directly.
@@ -22,5 +22,14 @@ pub struct AuthProviderConfig {
 impl AuthProviderConfig {
     pub fn is_usable(&self) -> bool {
         !self.command.trim().is_empty()
+    }
+}
+
+impl std::fmt::Debug for AuthProviderConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthProviderConfig")
+            .field("token_ttl_secs", &self.token_ttl_secs)
+            .field("timeout_secs", &self.timeout_secs)
+            .finish_non_exhaustive()
     }
 }

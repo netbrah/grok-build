@@ -40,7 +40,14 @@ fn part_types(body: &Value) -> Vec<(String, String)> {
 
 fn patched(family: Option<&str>, flag: bool) -> Value {
     let mut b = body();
-    patch_responses_request(&mut b, family, None, flag, None, &mut DAnchorState::default());
+    patch_responses_request(
+        &mut b,
+        family.map(Into::into),
+        None,
+        flag,
+        None,
+        &mut DAnchorState::default(),
+    );
     b
 }
 

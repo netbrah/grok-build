@@ -12,6 +12,7 @@
 //! It contains no I/O: no HTTP clients, no file system access.
 //! Downstream crates like `xai-chat-state` can depend on it without pulling in the full `xai-grok-shell`.
 
+pub mod capabilities;
 pub mod catalog_wire;
 pub mod conversation;
 pub mod doom_loop;
@@ -28,6 +29,7 @@ pub mod serde_helpers;
 pub mod tool_overrides;
 pub mod types;
 
+pub use self::capabilities::*;
 pub use self::catalog_wire::{
     CatalogFamily, catalog_family, infer_api_backend, infer_reasoning_efforts, resolve_api_backend,
     resolve_family, resolve_reasoning_efforts,

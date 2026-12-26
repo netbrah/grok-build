@@ -490,10 +490,17 @@ impl ToolServerHandler for SessionRoutedToolHandler {
             },
             None => (None, None),
         };
-        let tool = session
-            .toolset()
-            .get_tool_metadata(self.name())
-            .map(|tool| (tool.kind(), tool.tool_namespace()));
+        let inventory = session.toolset().inventory();
+        let virt = session.path_virtualization().cloned();
+        let dispatch_args = match &virt {
+            Some(v) => v.rewrite_json_inbound(args.clone()),
+            None => args.clone(),
+        };
+        let request = match inventory.validate_call(self.name(), &dispatch_args) {
+            Ok(request) => request,
+            Err(error) => return terminal_only(Err(error)),
+        };
+        let tool = inventory.tool_identity(self.name());
         let path = crate::permission::SandboxPath::for_tool(tool, mode)
             .for_call(
                 self.workspace.shared.tool_approval,
@@ -502,19 +509,31 @@ impl ToolServerHandler for SessionRoutedToolHandler {
                 &args,
             )
             .await;
-        if self.workspace.shared.tool_approval == crate::permission::ToolApprovalGate::Enforced
-            && let Err(denied) = crate::permission::approve_hub_call(
+        let mut dispatch_ctx = ToolCallContext::new(ctx.call_id.clone());
+        let enforced =
+            self.workspace.shared.tool_approval == crate::permission::ToolApprovalGate::Enforced;
+        let approval = if !enforced
+            && let Some(supplied) = ctx.get::<xai_grok_tools::registry::types::ToolApproval>()
+        {
+            Ok((*supplied).clone())
+        } else if enforced || request.requires_prompt() {
+            crate::permission::approve_hub_call(
                 &self.workspace,
                 &session,
                 self.name(),
                 &call_id,
                 &args,
+                request,
                 path.prompt_gate(),
             )
             .await
-        {
-            return terminal_only(Err(denied));
-        }
+        } else {
+            request.approve(false)
+        };
+        match approval {
+            Ok(approval) => dispatch_ctx.insert(approval),
+            Err(error) => return terminal_only(Err(error)),
+        };
         if path.follows_result_path()
             && let (Some(sandbox), Some(mode)) = (&sandbox, mode)
             && let Err(error) = sandbox.pin_mode(
@@ -560,18 +579,13 @@ impl ToolServerHandler for SessionRoutedToolHandler {
             "dispatching tool call"
         );
         tracker.tool_call_started(&call_id, self.name(), hub_session.as_deref());
-        let virt = session.path_virtualization().cloned();
-        let args = match &virt {
-            Some(v) => v.rewrite_json_inbound(args),
-            None => args,
-        };
+        let args = dispatch_args;
         let tracker = self.workspace.shared.activity_tracker.clone();
         let name = self.name().to_owned();
         let session_label = session_id.to_owned();
         let guard = CallCompletedGuard::new(tracker, call_id.clone(), Some(session_label.clone()));
         let dispatch_session = session.clone();
         let dispatch_name = name.clone();
-        let dispatch_call_id = call_id.clone();
         let inner = if path.follows_result_path() {
             let command = args
                 .get("command")
@@ -584,18 +598,19 @@ impl ToolServerHandler for SessionRoutedToolHandler {
                 command,
                 path == crate::permission::SandboxPath::Gated,
                 move || {
-                    dispatch_session.toolset().call_streaming(
+                    dispatch_session.toolset().call_streaming_with_context(
                         &dispatch_name,
                         args.clone(),
-                        &dispatch_call_id,
-                        None,
+                        dispatch_ctx.clone(),
                     )
                 },
             )
         } else {
-            dispatch_session
-                .toolset()
-                .call_streaming(&dispatch_name, args, &dispatch_call_id, None)
+            dispatch_session.toolset().call_streaming_with_context(
+                &dispatch_name,
+                args,
+                dispatch_ctx,
+            )
         };
         Box::pin(async_stream::stream! {
             use futures::StreamExt;
@@ -982,6 +997,16 @@ mod tests {
     #[derive(Debug)]
     struct GateStreamingStub;
     impl XaiToolMetadata for GateStreamingStub {
+        xai_grok_tools::tool_contract! {
+            input_schema: Self,
+            llm_input_schema: Remote,
+            side_effects: Unknown,
+            replay_policy: Never,
+            turn_scope: Owned,
+            concurrency: WriteExclusive,
+            surface_policy: Dynamic,
+        }
+
         fn kind(&self) -> ToolKind {
             ToolKind::Other
         }
@@ -1057,13 +1082,29 @@ mod tests {
         }
         (progress, terminal, last_is_terminal)
     }
+    async fn approved_fixture_call(
+        handler: &SessionRoutedToolHandler,
+        mut ctx: ToolCallContext,
+        args: Value,
+    ) -> ToolStream<TypedToolOutput> {
+        let session = ctx.get::<SessionContext>().unwrap();
+        crate::handle::tests::approve_fixture(
+            &handler.workspace,
+            &session.0,
+            handler.name(),
+            &args,
+            &mut ctx,
+        );
+        handler.handle_call(ctx, args).await
+    }
+
     #[tokio::test]
     async fn handle_call_forwards_inner_streaming_tool_progress() {
         let handle = crate::handle::tests::make_handle();
         register_gate_stub(&handle, "gate_streamer_forward");
         let handler = make_handler(&handle, "gate_streamer_forward");
         let (ctx, _call_id) = make_ctx("main");
-        let stream = handler.handle_call(ctx, serde_json::json!({})).await;
+        let stream = approved_fixture_call(&handler, ctx, serde_json::json!({})).await;
         let (progress, terminal, last_is_terminal) = drain_counts(stream).await;
         assert_eq!(
             progress, 2,
@@ -1078,7 +1119,7 @@ mod tests {
         crate::handle::tests::register_bash_cco_stub(&handle);
         let handler = make_handler(&handle, crate::handle::tests::BASH_CCO_STUB_NAME);
         let (ctx, _call_id) = make_ctx("main");
-        let stream = handler.handle_call(ctx, serde_json::json!({})).await;
+        let stream = approved_fixture_call(&handler, ctx, serde_json::json!({})).await;
         let typed = crate::handle::tests::drain_terminal_ok(stream).await;
         crate::handle::tests::assert_bash_cco_terminal(&typed);
     }
@@ -1530,6 +1571,16 @@ mod tests {
         received: Arc<std::sync::Mutex<Option<serde_json::Value>>>,
     }
     impl XaiToolMetadata for PathEchoStub {
+        xai_grok_tools::tool_contract! {
+            input_schema: Self,
+            llm_input_schema: Remote,
+            side_effects: Unknown,
+            replay_policy: Never,
+            turn_scope: Owned,
+            concurrency: WriteExclusive,
+            surface_policy: Dynamic,
+        }
+
         fn kind(&self) -> ToolKind {
             ToolKind::Other
         }
@@ -1635,9 +1686,12 @@ mod tests {
         let handler = make_handler(&handle, "path_echo");
         let (ctx, _call_id) = make_ctx("virt");
         let (progress, out) = drain_terminal(
-            handler
-                .handle_call(ctx, serde_json::json!({ "path": "/workspace/foo.txt" }))
-                .await,
+            approved_fixture_call(
+                &handler,
+                ctx,
+                serde_json::json!({ "path": "/workspace/foo.txt" }),
+            )
+            .await,
         )
         .await;
         let inbound = received.lock().expect("lock");
@@ -1678,12 +1732,12 @@ mod tests {
         let handler = make_handler(&handle, "path_echo");
         let (ctx, _call_id) = make_ctx("virt-art");
         let (_progress, _out) = drain_terminal(
-            handler
-                .handle_call(
-                    ctx,
-                    serde_json::json!({ "path": "/workspace/artifacts/legacy.rs" }),
-                )
-                .await,
+            approved_fixture_call(
+                &handler,
+                ctx,
+                serde_json::json!({ "path": "/workspace/artifacts/legacy.rs" }),
+            )
+            .await,
         )
         .await;
         assert_eq!(
@@ -1712,8 +1766,7 @@ mod tests {
         let handler = make_handler(&handle, "path_echo");
         let (ctx, _call_id) = make_ctx("virt-out");
         let (_progress, out) = drain_terminal(
-            handler
-                .handle_call(ctx, serde_json::json!({ "path": "/tmp/secret" }))
+            approved_fixture_call(&handler, ctx, serde_json::json!({ "path": "/tmp/secret" }))
                 .await,
         )
         .await;
@@ -1743,9 +1796,12 @@ mod tests {
         let handler = make_handler(&handle, "path_echo");
         let (ctx, _call_id) = make_ctx("main");
         let (_progress, out) = drain_terminal(
-            handler
-                .handle_call(ctx, serde_json::json!({ "path": "/workspace/foo.txt" }))
-                .await,
+            approved_fixture_call(
+                &handler,
+                ctx,
+                serde_json::json!({ "path": "/workspace/foo.txt" }),
+            )
+            .await,
         )
         .await;
         assert_eq!(
@@ -1806,9 +1862,7 @@ mod tests {
         ] {
             let (ctx, _call_id) = make_ctx("virt-walk");
             let (_progress, _out) = drain_terminal(
-                handler
-                    .handle_call(ctx, serde_json::json!({ "path": inbound }))
-                    .await,
+                approved_fixture_call(&handler, ctx, serde_json::json!({ "path": inbound })).await,
             )
             .await;
             assert_eq!(
@@ -1838,12 +1892,12 @@ mod tests {
         let handler = make_handler(&handle, "path_echo");
         let (ctx, _call_id) = make_ctx("virt-other");
         let (_progress, _out) = drain_terminal(
-            handler
-                .handle_call(
-                    ctx,
-                    serde_json::json!({ "path": "/workspace/other-conv/file" }),
-                )
-                .await,
+            approved_fixture_call(
+                &handler,
+                ctx,
+                serde_json::json!({ "path": "/workspace/other-conv/file" }),
+            )
+            .await,
         )
         .await;
         assert_eq!(
@@ -1859,6 +1913,16 @@ mod tests {
     #[derive(Debug)]
     struct PathErrorStub;
     impl XaiToolMetadata for PathErrorStub {
+        xai_grok_tools::tool_contract! {
+            input_schema: Self,
+            llm_input_schema: Remote,
+            side_effects: Unknown,
+            replay_policy: Never,
+            turn_scope: Owned,
+            concurrency: WriteExclusive,
+            surface_policy: Dynamic,
+        }
+
         fn kind(&self) -> ToolKind {
             ToolKind::Other
         }
@@ -1918,7 +1982,7 @@ mod tests {
             .expect("register path_error");
         let handler = make_handler(&handle, "path_error");
         let (ctx, _call_id) = make_ctx("virt-err");
-        let stream = handler.handle_call(ctx, serde_json::json!({})).await;
+        let stream = approved_fixture_call(&handler, ctx, serde_json::json!({})).await;
         let mut inner = stream;
         let err = loop {
             match inner.next().await {
@@ -1939,6 +2003,16 @@ mod tests {
     #[derive(Debug)]
     struct BashCcoPathStub;
     impl XaiToolMetadata for BashCcoPathStub {
+        xai_grok_tools::tool_contract! {
+            input_schema: Self,
+            llm_input_schema: Remote,
+            side_effects: Unknown,
+            replay_policy: Never,
+            turn_scope: Owned,
+            concurrency: WriteExclusive,
+            surface_policy: Dynamic,
+        }
+
         fn kind(&self) -> ToolKind {
             ToolKind::Execute
         }
@@ -2010,7 +2084,7 @@ mod tests {
             .expect("register bash_cco_path");
         let handler = make_handler(&handle, "bash_cco_path");
         let (ctx, _call_id) = make_ctx("virt-cco");
-        let stream = handler.handle_call(ctx, serde_json::json!({})).await;
+        let stream = approved_fixture_call(&handler, ctx, serde_json::json!({})).await;
         let typed = crate::handle::tests::drain_terminal_ok(stream).await;
         let resp = typed
             .chat_completion_output

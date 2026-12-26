@@ -88,7 +88,7 @@ fn gpt_entry(strict: bool, codex: bool) -> crate::agent::config::ModelEntry {
     entry.info.strict_responses_input = strict;
     entry.info.api_backend = ApiBackend::Responses;
     if codex {
-        entry.info.model_family = Some("codex".to_owned());
+        entry.info.model_family = Some("codex".into());
     }
     entry
 }

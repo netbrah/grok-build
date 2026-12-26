@@ -109,6 +109,7 @@ fn configure_http2(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
         .unwrap_or(10);
 
     builder
+        .redirect(reqwest::redirect::Policy::none())
         .pool_max_idle_per_host(pool_max_idle)
         .pool_idle_timeout(pool_idle_timeout())
         .connect_timeout(Duration::from_secs(connect_timeout_secs))
@@ -131,6 +132,7 @@ fn configure_http1(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
         .unwrap_or(10);
 
     builder
+        .redirect(reqwest::redirect::Policy::none())
         .http1_only()
         .pool_max_idle_per_host(0)
         .pool_idle_timeout(Duration::from_secs(0))

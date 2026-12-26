@@ -213,11 +213,13 @@ fn splice_system_aliases(path: &Path) -> PathBuf {
     while changed {
         changed = false;
         let comps: Vec<_> = p.components().collect();
-        if comps.len() >= 3 && matches!(comps[0], Component::RootDir) {
-            let alias = Path::new(comps[0].as_os_str()).join(comps[1].as_os_str());
+        if let [root @ Component::RootDir, name, tail @ ..] = comps.as_slice()
+            && !tail.is_empty()
+        {
+            let alias = Path::new(root.as_os_str()).join(name.as_os_str());
             if let Some(target) = system_alias_target(&alias) {
                 let mut out = target;
-                for c in &comps[2..] {
+                for c in tail {
                     out.push(c.as_os_str());
                 }
                 p = out;
@@ -297,10 +299,9 @@ pub(crate) fn validate_unix_parent_chain(path: &Path) -> Result<(), String> {
     let abs = splice_system_aliases(&abs);
     let components: Vec<_> = abs.components().collect();
     // Drop the final component (the leaf); validate parents only.
-    let parent_comps = if components.len() > 1 {
-        &components[..components.len() - 1]
-    } else {
-        &components[..]
+    let parent_comps = match components.as_slice() {
+        [parents @ .., _] if !parents.is_empty() => parents,
+        all => all,
     };
 
     let mut acc = PathBuf::new();
