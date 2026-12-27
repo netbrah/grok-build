@@ -951,6 +951,36 @@ fn tool_choice_maps_to_function_calling_config() {
 }
 
 #[test]
+fn non_memory_structured_outputs_preserve_nested_constraints_and_keyword_names() {
+    use crate::{ChatCompletionRequest, build_interactions_request, build_messages_request, rs};
+    let schema = serde_json::json!({
+        "type":"object", "additionalProperties":false, "required":["pattern","scores"],
+        "properties":{
+            "pattern":{"type":"string","minLength":1,"maxLength":4,"pattern":"^[a-z]+$"},
+            "scores":{"type":"array","minItems":2,"maxItems":2,
+                "items":{"type":"integer","minimum":0,"maximum":10}}
+        }
+    });
+    let req = gemini_request(vec![ConversationItem::user("go")]).with_json_schema(schema.clone());
+    let chat = serde_json::to_value(ChatCompletionRequest::from(req.clone())).unwrap();
+    let responses = serde_json::to_value(rs::CreateResponse::from(&req)).unwrap();
+    let messages = serde_json::to_value(build_messages_request(&req)).unwrap();
+    let gemini = serde_json::to_value(build_generate_content_request(&req)).unwrap();
+    let interactions = serde_json::to_value(build_interactions_request(&req)).unwrap();
+    assert_eq!(responses["text"]["format"]["strict"], true);
+    assert_eq!(chat["response_format"]["json_schema"]["strict"], true);
+    for actual in [
+        &responses["text"]["format"]["schema"],
+        &chat["response_format"]["json_schema"]["schema"],
+        &messages["output_config"]["format"]["schema"],
+        &gemini["generationConfig"]["responseJsonSchema"],
+        &interactions["response_format"]["schema"],
+    ] {
+        assert_eq!(actual, &schema);
+    }
+}
+
+#[test]
 fn json_schema_is_native_only_without_tools() {
     let schema =
         serde_json::json!({ "type": "object", "properties": { "x": { "type": "string" } } });

@@ -71,16 +71,28 @@ pub(super) async fn refresh_exec(
     selected: Option<AuthProviderRef>,
 ) -> Option<()> {
     let route = config.route.as_ref()?;
-    let helper = if let Some(scope) = &route.helper_scope {
-        crate::agent::config::resolve_model_auth_facts_and_provider(&scope.model_key)
-            .1
-            .filter(|helper| helper.scope().as_ref() == Some(scope))?
-    } else {
-        selected.filter(|helper| !helper.requires_reload())?
-    };
-    if !helper.permits(&config.model, &config.base_url) {
+    if route.provider.auth_method != AuthMethod::ExecCommand
+        || !route.provider.matches_endpoint(&config.base_url)
+    {
         return None;
     }
+    let helper = if let Some(scope) = &route.helper_scope {
+        // The authorized row owns the helper. An embedding or effort variant
+        // substitutes the wire slug only, never the row's endpoint or authority.
+        let (entry, _) =
+            crate::agent::config::resolve_routed_model(&scope.model_key, None, None).ok()??;
+        entry
+            .effective_auth_provider()
+            .filter(|helper| {
+                helper.scope().as_ref() == Some(scope)
+                    && helper.permits(&entry.info.model, &config.base_url)
+            })?
+            .clone()
+    } else {
+        selected.filter(|helper| {
+            !helper.requires_reload() && helper.permits(&config.model, &config.base_url)
+        })?
+    };
     match helper.ensure_fresh_token(config.api_key.as_deref()).await {
         ProviderRefreshOutcome::Unchanged => {}
         ProviderRefreshOutcome::Rotated(key) => config.api_key = Some(key),
@@ -302,6 +314,7 @@ pub(crate) struct MemoryRoute {
     pub(super) context_window: usize,
     pub(super) max_bytes: usize,
     pub(super) key: String,
+    capture_identity: [u8; 32],
     wire: WireCapabilities,
     client: SamplingClient,
     output_ceiling: u32,
@@ -354,7 +367,8 @@ impl MemoryRoute {
             .chain(config.max_completion_tokens)
             .chain(catalog_cap)
             .min()
-            .unwrap_or(u32::MAX);
+            .unwrap_or(u32::MAX)
+            .min(u32::try_from(context_window / 2).unwrap_or(u32::MAX));
         if output_ceiling == 0 || context_window < 2 {
             return Err("memory route has no generation budget");
         }
@@ -368,7 +382,26 @@ impl MemoryRoute {
         )
         .to_hex()
         .to_string();
+        // Only a bearer authority can attest to the same account after restart.
+        // Static and helper credentials get an opaque local nonce instead of
+        // persisting any key material, helper output or credential digest.
+        let account = config
+            .bearer_resolver
+            .as_ref()
+            .filter(|resolver| resolver.is_session_token())
+            .and_then(|resolver| resolver.replay_account_scope())
+            .filter(|scope| !scope.is_empty())
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let capture_identity = *blake3::hash(
+            format!(
+                "capture-v1\0{key}\0{:?}\0{:?}\0{:?}\0{account}",
+                route.provider.profile, route.provider.auth_method, route.provider.auth_scheme,
+            )
+            .as_bytes(),
+        )
+        .as_bytes();
         let cache_ttl = config.cache_ttl.clone();
+        config.max_completion_tokens = Some(output_ceiling);
         config.reasoning_effort = effort;
         config.reasoning_summary = None;
         config.temperature = None;
@@ -388,12 +421,22 @@ impl MemoryRoute {
             effort,
             wire,
             key,
+            capture_identity,
             client,
             output_ceiling,
             cache_ttl,
             context_window: usize::try_from(context_window).unwrap_or(usize::MAX),
             max_bytes: usize::try_from(max_bytes).unwrap_or(usize::MAX),
         })
+    }
+
+    pub(super) fn capture_pin(&self) -> [u8; 32] {
+        // A resumed export must never silently become a same-provider dispatch.
+        *blake3::Hasher::new()
+            .update(&self.capture_identity)
+            .update(&[u8::from(self.export.is_some())])
+            .finalize()
+            .as_bytes()
     }
 
     pub(super) fn budget(&self, desired: u32) -> u32 {

@@ -765,6 +765,15 @@ fn read_only_child_blocks_mutations_and_read_counts_even_when_exposure_changes()
         "rm memory/global/topics/read.md",
         "mv memory/global/topics/read.md outside.md",
         "mv outside.md memory/global/topics/child.md",
+        "ln memory/global/topics/read.md outside.md",
+        r#"cd memory/global && python3 -c "open('MEMORY.md','w')""#,
+        "pushd memory/global && touch MEMORY.md",
+        "cd memory/global && printf child > MEMORY.md",
+        r#"rm "$XDG_STATE_HOME/grok/memory-v2/global/MEMORY.md""#,
+        r#"touch "${XDG_STATE_HOME}/grok/memory-v2/global/MEMORY.md""#,
+        r#"mv "$HOME/.local/state/grok/memory-v2/global/MEMORY.md" outside.md"#,
+        r#"ln "${XDG_STATE_HOME}/grok/memory-v2/global/MEMORY.md" outside.md"#,
+        r#"pushd "$XDG_STATE_HOME/grok/memory-v2/global" && touch MEMORY.md"#,
     ] {
         assert!(
             access.check_child_command(temp.path(), command).is_err(),

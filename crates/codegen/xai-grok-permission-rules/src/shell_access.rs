@@ -319,6 +319,27 @@ pub struct WritePathsSplit {
 }
 
 pub fn command_write_paths_split(root: Node<'_>, src: &str) -> WritePathsSplit {
+    command_write_paths_inner(root, src, false)
+}
+
+/// Read-only children must also check directory changes, move sources, and link
+/// aliases. Keep expansion placeholders in operand positions so a dynamic write
+/// (e.g. `rm "$XDG_STATE_HOME/..."`) cannot disappear from the classification.
+pub fn child_command_write_paths(root: Node<'_>, src: &str) -> Option<Vec<String>> {
+    let writes = command_write_paths_inner(root, src, true);
+    if writes.unextracted_write_redirect {
+        return None;
+    }
+    let targets: Vec<_> = writes
+        .redirect_paths
+        .into_iter()
+        .chain(writes.word_paths)
+        .chain(writes.creation_paths)
+        .collect();
+    (!targets.iter().any(|path| path.contains('\0'))).then_some(targets)
+}
+
+fn command_write_paths_inner(root: Node<'_>, src: &str, child: bool) -> WritePathsSplit {
     // Output redirects (`> f`, `>> f`); fd-dups/heredocs are already skipped.
     let mut redirect_paths = Vec::new();
     let mut unextracted_write_redirect = false;
@@ -334,10 +355,21 @@ pub fn command_write_paths_split(root: Node<'_>, src: &str) -> WritePathsSplit {
     let mut word_paths = Vec::new();
     let mut creation_paths = Vec::new();
     for invocation in shell_command_invocations(root, src) {
-        let words = InvocationSlice {
-            words: &invocation.words,
-        }
-        .literal_words();
+        let words = if child {
+            let inner = unwrap_wrappers(&invocation.wrapper_words);
+            if matches!(
+                inner.first().map(|p| shell_program_name(p)),
+                Some("mv" | "ln" | "cd" | "pushd")
+            ) {
+                word_paths.extend(shell_file_candidates(inner).into_iter().map(str::to_owned));
+            }
+            invocation.wrapper_words
+        } else {
+            InvocationSlice {
+                words: &invocation.words,
+            }
+            .literal_words()
+        };
         word_paths.extend(command_words_write_paths(&words));
         creation_paths.extend(command_words_creation_paths(&words));
     }

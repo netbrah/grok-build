@@ -690,7 +690,7 @@ impl WorkspaceHandle {
         &self.shared
     }
     /// Shared by all sessions, including children with a different working directory.
-    pub fn tool_dispatch_lock(&self) -> Arc<tokio::sync::RwLock<()>> {
+    pub fn tool_dispatch_lock(&self) -> Arc<xai_grok_tools::contract::WorkspaceLock> {
         self.shared.tool_dispatch_lock.clone()
     }
 

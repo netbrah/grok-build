@@ -327,6 +327,9 @@ impl AcpTerminalAdapter {
         {
             tracing::warn!(task_id, error = %e, "output recorder failed to write pre-background output");
         }
+        if let Some(permit) = &request.workspace_permit {
+            permit.background(&task_id);
+        }
         tokio::spawn(watch_for_exit(
             self.gateway.clone(),
             self.session_id.clone(),
@@ -516,6 +519,9 @@ impl AcpTerminalAdapter {
 
         let recorder = OutputRecorder::new(output_file.clone(), request.output_byte_limit);
         recorder.initialize().await;
+        if let Some(permit) = &request.workspace_permit {
+            permit.background(&task_id);
+        }
         tokio::spawn(watch_for_exit(
             self.gateway.clone(),
             self.session_id.clone(),

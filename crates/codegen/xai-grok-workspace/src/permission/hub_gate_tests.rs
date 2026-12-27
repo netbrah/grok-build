@@ -70,6 +70,26 @@ fn daemon_tool_table() -> Vec<(&'static str, Value, Class)> {
             json!({"task_id": "t1"}),
             Class::Tool,
         ),
+        (
+            "wait_for",
+            json!({"action": "wait", "target": "t1"}),
+            Class::Read,
+        ),
+        (
+            "wait_for",
+            json!({"action": "status", "target": "t1"}),
+            Class::Read,
+        ),
+        (
+            "wait_for",
+            json!({"action": "kill", "target": "t1"}),
+            Class::Tool,
+        ),
+        (
+            "wait_for",
+            json!({"action": "interrupt", "target": "t1"}),
+            Class::Tool,
+        ),
         ("todo_write", json!({"todos": []}), Class::Tool),
         (
             "get_command_or_subagent_output",
@@ -277,6 +297,79 @@ impl PermissionHookTransport for StubTransport {
         Ok(self.reply.clone())
     }
 }
+#[tokio::test]
+async fn apply_patch_requires_a_prompt_for_ask_and_protected_paths_even_with_shortcuts() {
+    use xai_grok_tools::registry::types::{ToolConfig, ToolServerConfig};
+
+    let handle = make_handle();
+    let session = handle
+        .create_session_with_config(
+            "patch",
+            None,
+            Some(ToolServerConfig {
+                tools: vec![ToolConfig::from_id("Codex:apply_patch")],
+                behavior_preset: None,
+            }),
+            CapabilityMode::All,
+            None,
+            false,
+        )
+        .unwrap();
+    git2::Repository::init(session.cwd()).unwrap();
+    session
+        .approval
+        .set_policy(ToolApprovalPolicy::UnattendedAllowed);
+    let toolset = session.toolset();
+    for path in [
+        "ask.txt",
+        ".git/hooks/pre-commit",
+        ".grok/preferences.json",
+        ".ssh/authorized_keys",
+        ".bashrc",
+    ] {
+        if path != "ask.txt" {
+            session
+                .approval
+                .grants
+                .lock()
+                .await
+                .as_mut()
+                .unwrap()
+                .allow_edits_for_session = true;
+        }
+        let args = json!({
+            "patch": format!("*** Begin Patch\n*** Add File: ordinary.txt\n+a\n*** Add File: {path}\n+b\n*** End Patch")
+        });
+        let mut request = toolset
+            .inventory()
+            .validate_call("apply_patch", &args)
+            .unwrap();
+        request
+            .prepare_patch(&toolset.resources, session.cwd(), false, || true)
+            .await
+            .unwrap();
+        for (gate, yolo) in [(PromptGate::PreRun, true), (PromptGate::SandboxCard, false)] {
+            session.set_yolo_mode(yolo);
+            let transport = StubTransport::new(json!({"outcome": "reject"}));
+            let error = settle(
+                &session,
+                session.cwd(),
+                "apply_patch",
+                "patch",
+                &args,
+                Some(&transport),
+                gate,
+                StateFileAccess::Plain,
+                request.patch_plan(),
+            )
+            .await
+            .expect_err("per-file prompt cannot be bypassed");
+            assert_eq!(ToolErrorKind::PermissionDenied, error.kind, "{path}");
+            assert_eq!(transport.prompts(), 1);
+        }
+    }
+}
+
 #[tokio::test]
 async fn apply_patch_hub_previews_ordered_writes_and_rechecks_policy() {
     use std::sync::atomic::{AtomicBool, Ordering};

@@ -8668,6 +8668,7 @@ impl crate::ChatPersistence for CheckedStore {
     fn persist_attempt_and_ack(
         &mut self,
         items: &[ConversationItem],
+        _fence: crate::persistence::AttemptFence,
     ) -> tokio::sync::oneshot::Receiver<std::io::Result<()>> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let result = if self.fail.load(std::sync::atomic::Ordering::SeqCst) {

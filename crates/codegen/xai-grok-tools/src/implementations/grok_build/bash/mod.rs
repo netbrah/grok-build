@@ -3273,7 +3273,7 @@ mod tests {
     async fn tool_dispatch_background_shell_holds_writer_until_exit() {
         let (resources, tmp) = make_real_resources(None);
         let terminal = resources.require::<Terminal>().unwrap().0.clone();
-        let lock = Arc::new(tokio::sync::RwLock::new(()));
+        let lock = Arc::new(crate::contract::WorkspaceLock::default());
         let mut ctx = test_ctx(resources.into_shared());
         ctx.extensions.insert_arc(
             crate::contract::WorkspacePermit::write(lock.clone(), None)
@@ -3307,13 +3307,17 @@ mod tests {
 
         let (resources, _tmp) = make_real_resources(None);
         let terminal = resources.require::<Terminal>().unwrap().0.clone();
-        let lock = Arc::new(tokio::sync::RwLock::new(()));
+        let lock = Arc::new(crate::contract::WorkspaceLock::default());
         let mut ctx = test_ctx(resources.into_shared());
         ctx.extensions.insert_arc(
             crate::contract::WorkspacePermit::write(lock.clone(), None)
                 .await
                 .unwrap(),
         );
+        use crate::contract::{Concurrency, WorkspacePermit};
+        let read = || WorkspacePermit::acquire(lock.clone(), Concurrency::ReadShared, None);
+        let mut queued = Box::pin(read());
+        assert!(futures::poll!(&mut queued).is_pending());
         let input = MonitorInput {
             command: "exec sleep 60".into(),
             description: "wait for cancellation".into(),
@@ -3324,10 +3328,20 @@ mod tests {
             .await
             .unwrap();
         assert!(lock.try_read().is_err());
+        let busy = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(queued, read(), WorkspacePermit::write(lock.clone(), None))
+        })
+        .await
+        .expect("background owner must wake both existing and new contenders");
+        for result in [busy.0, busy.1, busy.2] {
+            let error = result.unwrap_err();
+            assert!(error.to_string().contains(&monitor.task_id), "{error}");
+        }
         assert_eq!(
             terminal.kill_task(&monitor.task_id).await,
             KillOutcome::Killed
         );
+        assert!(read().await.is_ok());
         assert!(lock.try_write().is_ok());
     }
 

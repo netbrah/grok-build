@@ -3214,10 +3214,6 @@ impl SessionActor {
                     && !salvage.awaiting_continuation(),
             )
             .await?;
-            self.compaction
-                .prefire
-                .finish_before_sample(self.compaction.cancel.ticket())
-                .await?;
             let due_reminder = if !fresh_attempt {
                 None
             } else {

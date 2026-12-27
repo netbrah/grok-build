@@ -330,6 +330,32 @@ fn duplicate_enqueue_is_one_job_and_requested_cursor_is_monotonic() {
 }
 
 #[test]
+fn capture_destination_cannot_change_after_failed_attempt_or_restart() {
+    let (temp, store) = setup();
+    let pin = Some([7; 32]);
+    store
+        .enqueue_pinned("session", range(1, 1), 7, true, pin)
+        .unwrap();
+    let lease = claim(&store, "first", 10);
+    store.fail_retryable(&lease, 11, "retry").unwrap();
+    drop(store);
+
+    let store = V2CaptureStore::open(temp.path().join("scope"), V2MemoryScope::Workspace).unwrap();
+    assert!(matches!(
+        store.enqueue_pinned("session", range(1, 1), 7, true, Some([8; 32])),
+        Err(V2CaptureError::Conflict(_))
+    ));
+    let retry = claim(&store, "second", 12);
+    assert_eq!(retry.job.attempt, 2);
+    assert_eq!(retry.job.route_pin, pin);
+    store.enqueue("legacy", range(1, 1)).unwrap();
+    assert!(matches!(
+        store.enqueue_pinned("legacy", range(1, 1), 0, true, pin),
+        Err(V2CaptureError::Conflict(_))
+    ));
+}
+
+#[test]
 fn capture_job_persists_source_prompt_locator() {
     let (_temp, store) = setup();
     let job = store.enqueue_for_prompt("session", range(1, 1), 7).unwrap();

@@ -1343,7 +1343,12 @@ pub trait StorageAdapter: Send + Sync {
         bytes: Vec<u8>,
         current: Box<dyn Fn() -> bool + Send + Sync>,
     ) -> io::Result<()>;
-    async fn record_attempt(&self, info: &Info, items: Vec<ConversationItem>) -> io::Result<()>;
+    async fn record_attempt(
+        &self,
+        info: &Info,
+        items: Vec<ConversationItem>,
+        fence: xai_chat_state::persistence::AttemptFence,
+    ) -> io::Result<()>;
     async fn publish_compaction(
         &self,
         info: &Info,

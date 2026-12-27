@@ -56,16 +56,56 @@ pub enum Concurrency {
     WriteExclusive,
 }
 
+/// Per-workspace admission queue and the task that currently owns it in
+/// the background. The owner can only be published by the exclusive guard.
+#[derive(Debug)]
+pub struct WorkspaceLock {
+    access: Arc<RwLock<()>>,
+    background: tokio::sync::watch::Sender<Option<String>>,
+}
+
+impl Default for WorkspaceLock {
+    fn default() -> Self {
+        Self {
+            access: Arc::default(),
+            background: tokio::sync::watch::channel(None).0,
+        }
+    }
+}
+
+impl std::ops::Deref for WorkspaceLock {
+    type Target = RwLock<()>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.access
+    }
+}
+
 /// Attached by the workspace that owns execution, never serialized over RPC.
 pub struct WorkspaceDispatch {
-    pub lock: Arc<RwLock<()>>,
+    pub lock: Arc<WorkspaceLock>,
     pub still_bound: Box<dyn Fn() -> bool + Send + Sync>,
 }
 
 #[derive(Debug)]
 enum Guard {
-    Read { _guard: OwnedRwLockReadGuard<()> },
-    Write { _guard: OwnedRwLockWriteGuard<()> },
+    Read {
+        _guard: OwnedRwLockReadGuard<()>,
+    },
+    Write {
+        lock: Arc<WorkspaceLock>,
+        _guard: OwnedRwLockWriteGuard<()>,
+    },
+}
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        // Clear while still exclusive, before another writer can publish.
+        if let Guard::Write { lock, .. } = self {
+            lock.background
+                .send_if_modified(|owner| owner.take().is_some());
+        }
+    }
 }
 
 /// Held through the terminal stream item, or through process teardown if
@@ -75,39 +115,61 @@ pub struct WorkspacePermit(parking_lot::Mutex<Option<Guard>>);
 
 impl WorkspacePermit {
     pub async fn write(
-        lock: Arc<RwLock<()>>,
+        lock: Arc<WorkspaceLock>,
         cancellation: Option<&CancellationToken>,
     ) -> Result<Arc<Self>, ToolError> {
         Self::acquire(lock, Concurrency::WriteExclusive, cancellation).await
     }
 
     pub(crate) async fn acquire(
-        lock: Arc<RwLock<()>>,
+        lock: Arc<WorkspaceLock>,
         access: Concurrency,
         cancellation: Option<&CancellationToken>,
     ) -> Result<Arc<Self>, ToolError> {
+        // Subscribe before joining the queue so the transition to background
+        // cannot be missed, even by readers queued behind another writer.
+        let mut background = lock.background.subscribe();
+        let cancellation_requested = async {
+            match cancellation {
+                Some(token) => token.cancelled().await,
+                None => std::future::pending().await,
+            }
+        };
         let acquire = async {
             match access {
                 Concurrency::ReadShared => Guard::Read {
-                    _guard: lock.read_owned().await,
+                    _guard: lock.access.clone().read_owned().await,
                 },
                 Concurrency::WriteExclusive => Guard::Write {
-                    _guard: lock.write_owned().await,
+                    _guard: lock.access.clone().write_owned().await,
+                    lock: lock.clone(),
                 },
             }
         };
-        let guard = match cancellation {
-            Some(token) => tokio::select! {
-                biased;
-                _ = token.cancelled() => return Err(cancelled()),
-                guard = acquire => guard,
-            },
-            None => acquire.await,
+        let guard = tokio::select! {
+            biased;
+            _ = cancellation_requested => return Err(cancelled()),
+            owner = background.wait_for(Option::is_some) => {
+                let owner = owner.map_err(|_| cancelled())?;
+                let task_id = owner.as_deref().ok_or_else(cancelled)?;
+                return Err(ToolError::custom(
+                    "workspace_busy",
+                    format!("Workspace busy with background task {task_id}. Wait for it to finish or stop it before retrying."),
+                ));
+            }
+            guard = acquire => guard,
         };
         if cancellation.is_some_and(CancellationToken::is_cancelled) {
             return Err(cancelled());
         }
         Ok(Arc::new(Self(parking_lot::Mutex::new(Some(guard)))))
+    }
+
+    /// The supervisor retains the same permit until process teardown.
+    pub fn background(&self, task_id: &str) {
+        if let Some(Guard::Write { lock, .. }) = self.0.lock().as_ref() {
+            lock.background.send_replace(Some(task_id.to_owned()));
+        }
     }
 
     pub(crate) fn release_for_wait(ctx: &xai_tool_runtime::ToolCallContext) {
@@ -292,9 +354,9 @@ impl ContractDeclaration {
             ));
         }
         let dynamic = matches!(registration, Registration::Dynamic(_));
-        let control = match &registration {
-            Registration::BuiltIn(id) => is_process_control(*id),
-            Registration::Dynamic(_) => false,
+        let builtin = match &registration {
+            Registration::BuiltIn(id) => Some(*id),
+            Registration::Dynamic(_) => None,
         };
         let input_schema = match registration {
             Registration::Dynamic(schema) => {
@@ -328,7 +390,7 @@ impl ContractDeclaration {
             self.concurrency = Concurrency::WriteExclusive;
         }
         let contract = ToolContract {
-            control: control && self.side_effects != SideEffects::Unknown,
+            builtin,
             declaration: self,
             input_schema,
             validator: OnceLock::new(),
@@ -361,8 +423,14 @@ impl jsonschema::Retrieve for LocalReferencesOnly {
 
 // These handlers only observe or stop work. Queuing them behind the
 // process they control would make it impossible to terminate a writer.
-fn is_process_control(id: TypeId) -> bool {
-    use crate::implementations::grok_build::{kill_task, native_agents, task_output};
+fn is_process_control(id: TypeId, args: &Value) -> bool {
+    use crate::implementations::grok_build::{kill_task, native_agents, task_output, workflow};
+    if id == TypeId::of::<workflow::WorkflowTool>() {
+        return matches!(
+            args.pointer("/source/type").and_then(Value::as_str),
+            Some("pause" | "stop")
+        );
+    }
     [
         TypeId::of::<kill_task::KillTaskTool>(),
         TypeId::of::<kill_task::KillTerminalCommandTool>(),
@@ -377,7 +445,7 @@ fn is_process_control(id: TypeId) -> bool {
 }
 
 pub struct ToolContract {
-    control: bool,
+    builtin: Option<TypeId>,
     declaration: ContractDeclaration,
     input_schema: Value,
     validator: OnceLock<Result<jsonschema::Validator, String>>,
@@ -410,8 +478,36 @@ impl ToolContract {
         self.declaration.surface_policy
     }
 
-    pub(crate) fn workspace_access(&self) -> Option<Concurrency> {
-        (!self.control).then(|| self.concurrency())
+    pub(crate) fn workspace_access(&self, args: &Value) -> Option<Concurrency> {
+        let control = self.side_effects() != SideEffects::Unknown
+            && self.builtin.is_some_and(|id| is_process_control(id, args));
+        (!control).then(|| self.concurrency())
+    }
+
+    pub(crate) fn normalize_task_ids(&self, args: &mut Value) -> Result<(), ToolError> {
+        use crate::implementations::grok_build::task_output::TaskOutputTool;
+        if self.builtin != Some(TypeId::of::<TaskOutputTool>()) {
+            return Ok(());
+        }
+        let Some(fields) = args.as_object_mut() else {
+            return Ok(());
+        };
+        if fields.contains_key("task_ids") && fields.contains_key("task_id") {
+            return Err(ToolError::invalid_arguments(
+                "Provide only one of task_ids or task_id",
+            ));
+        }
+        if let Some(ids) = fields
+            .remove("task_ids")
+            .or_else(|| fields.remove("task_id"))
+        {
+            let ids = xai_tool_types::serde_lenient::lenient_string_list_from_json(&ids)
+                .ok_or_else(|| {
+                    ToolError::invalid_arguments("Expected a task ID or an array of task IDs")
+                })?;
+            fields.insert("task_ids".into(), serde_json::json!(ids));
+        }
+        Ok(())
     }
 
     pub fn requires_prompt(&self) -> bool {

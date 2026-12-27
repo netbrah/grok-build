@@ -48,6 +48,12 @@ pub(crate) struct StopTicket {
     token: CancellationToken,
 }
 
+impl xai_chat_state::persistence::ToolResultFence for StopTicket {
+    fn is_current(&self) -> bool {
+        StopTicket::is_current(self)
+    }
+}
+
 impl StopTicket {
     pub(crate) fn generation(&self) -> u64 {
         self.generation.0
@@ -189,7 +195,18 @@ impl StopDrain {
     }
 }
 
-type PrefireResult = Result<(), agent_client_protocol::Error>;
+/// A speculative older note may survive an appended tail, never a changed prefix.
+pub(crate) struct PrefiredNote {
+    pub head: xai_chat_state::TurnHead,
+    pub prefix: xai_chat_state::CompactionSnapshot,
+    pub binding: u64,
+    pub generation: u64,
+    pub inventory: std::sync::Weak<xai_grok_tools::contract::ToolInventory>,
+    pub prompt: String,
+    pub content: String,
+}
+
+type PrefireResult = Result<PrefiredNote, agent_client_protocol::Error>;
 type PrefireHandle = tokio_util::task::AbortOnDropHandle<PrefireResult>;
 
 /// A completed task owns its slot until the receipt has been observed.
@@ -220,22 +237,15 @@ impl PrefireState {
         self.handle.take()
     }
 
-    /// The prefire can rewrite the head. Join before building the primary request,
-    /// including below the auto threshold where the budget gate did not join it.
-    pub(crate) async fn finish_before_sample(&self, stop: StopTicket) -> PrefireResult {
-        let Some(handle) = self.take_handle() else {
-            return Ok(());
-        };
+    /// Only a triggered compaction can wait for a note. A failed speculation
+    /// falls back to a fresh cold pass, including on a provider refusal.
+    pub(crate) async fn take_note(&self, stop: &StopTicket) -> Option<PrefiredNote> {
+        let handle = self.take_handle()?;
         let cancelled = stop.token();
         tokio::select! {
             biased;
-            _ = cancelled.cancelled() => Err(crate::session::helpers::session_compact::CompactFailure::cancelled_error()),
-            outcome = handle => match outcome {
-                Ok(Err(error)) if crate::sampling::error::error_code_from_data(&error) == Some("compact_refused") => Err(error),
-                // A speculative failure below the threshold may still allow
-                // a normal request, including the parked credential flow.
-                _ => Ok(()),
-            }
+            _ = cancelled.cancelled() => None,
+            outcome = handle => outcome.ok()?.ok(),
         }
     }
 }
@@ -360,7 +370,8 @@ mod stop_generation_tests {
         let prefire = PrefireState::default();
         let worker = gate.worker();
         prefire.set_handle(tokio::spawn(worker.scope(std::future::pending())));
-        let wait = prefire.finish_before_sample(gate.ticket());
+        let ticket = gate.ticket();
+        let wait = prefire.take_note(&ticket);
         tokio::pin!(wait);
         tokio::select! {
             biased;
@@ -370,13 +381,13 @@ mod stop_generation_tests {
         assert!(!prefire.has_handle());
         let start = Instant::now();
         let drain = gate.request_cancel();
-        assert!(wait.await.is_err());
+        assert!(wait.await.is_none());
         drain.wait().await;
         assert_eq!(Instant::now(), start);
     }
 
     #[tokio::test]
-    async fn a_finished_prefire_retains_its_refusal_until_the_primary_checks_it() {
+    async fn a_speculative_refusal_is_a_cache_miss() {
         let gate = CompactCancelGate::default();
         let prefire = PrefireState::default();
         let refused = tokio::spawn(async {
@@ -388,15 +399,7 @@ mod stop_generation_tests {
             tokio::task::yield_now().await;
         }
         assert!(prefire.has_handle());
-        prefire.set_handle(tokio::spawn(async { Ok(()) }));
-        let error = prefire
-            .finish_before_sample(gate.ticket())
-            .await
-            .unwrap_err();
-        assert_eq!(
-            crate::sampling::error::error_code_from_data(&error),
-            Some("compact_refused")
-        );
+        assert!(prefire.take_note(&gate.ticket()).await.is_none());
         assert!(!prefire.has_handle());
     }
 

@@ -179,7 +179,7 @@ async fn run_auto_backgrounds_when_the_block_expires() {
     let (handle, mut notifications) = ToolNotificationHandle::channel();
     let mut request = foreground_request(output_file.clone(), true);
     request.notification_handle = handle;
-    let lock = Arc::new(tokio::sync::RwLock::new(()));
+    let lock = Arc::new(xai_grok_tools::contract::WorkspaceLock::default());
     request.workspace_permit = Some(
         xai_grok_tools::contract::WorkspacePermit::write(lock.clone(), None)
             .await
@@ -188,6 +188,10 @@ async fn run_auto_backgrounds_when_the_block_expires() {
 
     let result = adapter.run(request).await.unwrap();
     assert!(lock.try_read().is_err());
+    let busy = xai_grok_tools::contract::WorkspacePermit::write(lock.clone(), None)
+        .await
+        .unwrap_err();
+    assert!(busy.to_string().contains("call-1"));
     assert_eq!(result.signal.as_deref(), Some("auto_backgrounded"));
     assert!(!result.timed_out);
     assert_eq!(result.exit_code, None);
@@ -411,7 +415,7 @@ async fn tool_dispatch_cancel_during_terminal_creation_waits_for_release() {
 
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let adapter = AcpTerminalAdapter::new(GatewaySender::new(tx), acp::SessionId::new("session"));
-    let lock = Arc::new(tokio::sync::RwLock::new(()));
+    let lock = Arc::new(xai_grok_tools::contract::WorkspaceLock::default());
     let tmp = tempfile::tempdir().unwrap();
     let mut request = background_request(tmp.path().join("output.log"));
     request.workspace_permit = Some(
@@ -463,7 +467,7 @@ async fn run_background_records_snapshots_and_threads_task_kind() {
     let (handle, mut notifications) = ToolNotificationHandle::channel();
     let mut request = background_request(output_file.clone());
     request.notification_handle = handle;
-    let lock = Arc::new(tokio::sync::RwLock::new(()));
+    let lock = Arc::new(xai_grok_tools::contract::WorkspaceLock::default());
     request.workspace_permit = Some(
         xai_grok_tools::contract::WorkspacePermit::write(lock.clone(), None)
             .await
@@ -472,6 +476,10 @@ async fn run_background_records_snapshots_and_threads_task_kind() {
 
     let bg = adapter.run_background(request).await.unwrap();
     assert!(lock.try_read().is_err());
+    let busy = xai_grok_tools::contract::WorkspacePermit::write(lock.clone(), None)
+        .await
+        .unwrap_err();
+    assert!(busy.to_string().contains(&bg.task_id));
     assert_eq!(bg.task_id, "term-1");
     assert!(output_file.exists());
 

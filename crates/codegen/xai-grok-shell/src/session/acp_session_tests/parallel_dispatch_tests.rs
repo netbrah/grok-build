@@ -383,6 +383,58 @@ async fn tool_calls_only_execute_resolved_permissions() {
         .await;
 }
 
+#[tokio::test]
+async fn tool_dispatch_interrupted_wait_binds_only_the_retained_task() {
+    use xai_grok_tools::implementations::grok_build::{BashTool, KillTaskTool, TaskOutputTool};
+    use xai_grok_tools::registry::types::ToolConfig;
+
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let actor = support::plain_actor().await;
+            *actor.agent.borrow_mut() = support::test_agent_with_tools(vec![
+                ToolConfig::for_tool::<BashTool>().with_param("enabled_background", true),
+                ToolConfig::for_tool::<TaskOutputTool>(),
+                ToolConfig::for_tool::<KillTaskTool>(),
+            ])
+            .await;
+            bind_tools(&actor);
+            actor
+                .tool_context
+                .blocking_wait_depth
+                .note_interrupted_wait(vec!["retained".into()]);
+            let authored = r#"{"task_ids":["retained","excluded"],"timeout_ms":10}"#;
+            let mut call = unrelated_tool_call("retry-wait");
+            call.function =
+                crate::sampling::types::ToolCallFunction::new("get_task_output", authored);
+            let Ok(prepared) = actor
+                .prepare_tool_call(call, &mut Vec::new(), None)
+                .await
+                .unwrap()
+            else {
+                panic!("wait must reach approval");
+            };
+            assert_eq!(prepared.raw_arguments, authored);
+            assert_eq!(
+                prepared.execution_arguments(),
+                &serde_json::json!({"task_ids": ["retained"], "timeout_ms": 10})
+            );
+            assert_eq!(
+                prepared.hook_arguments().as_ref(),
+                prepared.execution_arguments()
+            );
+            let result = super::tool_dispatch::dispatch_tool(
+                &actor.workspace_ops,
+                &prepared,
+                &actor.session_id_string(),
+            )
+            .await
+            .unwrap();
+            assert!(result.prompt_text.contains("Task retained not found"));
+            assert!(!result.prompt_text.contains("excluded"));
+        })
+        .await;
+}
+
 async fn abort_when_writer_queues(actor: &SessionActor, lock: &tokio::sync::RwLock<()>) {
     // The test holds a reader. Tokio stops admitting readers once a writer queues.
     while lock.try_read().is_ok() {

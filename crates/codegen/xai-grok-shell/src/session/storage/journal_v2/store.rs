@@ -331,7 +331,7 @@ impl Journal {
             id.clone(),
             "Interrupted before a durable tool result was recorded.",
         );
-        self.answer(key, &item, true)?;
+        self.answer(key, &item, true, None)?;
         Ok(true)
     }
 
@@ -767,11 +767,12 @@ impl Journal {
         key: CallRef,
         item: &ConversationItem,
         interrupted: bool,
+        fence: xai_chat_state::persistence::AttemptFence,
     ) -> io::Result<()> {
         let items = std::slice::from_ref(item);
         let bytes = to_jsonl_bytes(items)?;
         let output = cas::persist(&self.root, &bytes)?;
-        self.commit(
+        self.commit_guarded(
             Entry::ToolResult(ToolResult {
                 call: key,
                 interrupted,
@@ -779,12 +780,22 @@ impl Journal {
             }),
             vec![(Kind::ChatAppend, bytes), self.chat_meta(items, false)?],
             format!("result:{}:{}", key.entry_id, key.ordinal),
+            || fence.is_none_or(|ticket| ticket.is_current()),
         )?;
         self.pending.remove(&key);
         Ok(())
     }
 
     pub(crate) fn append(&mut self, items: &[ConversationItem], attempt: bool) -> io::Result<()> {
+        self.append_guarded(items, attempt, None)
+    }
+
+    pub(crate) fn append_guarded(
+        &mut self,
+        items: &[ConversationItem],
+        attempt: bool,
+        fence: xai_chat_state::persistence::AttemptFence,
+    ) -> io::Result<()> {
         if items.is_empty() {
             return Ok(());
         }
@@ -794,7 +805,10 @@ impl Journal {
                 .iter()
                 .find(|(_, id)| **id == result.tool_call_id)
         {
-            return self.answer(key, item, false);
+            return self.answer(key, item, false, fence);
+        }
+        if fence.is_some() {
+            return Err(invalid("tool result has no pending declaration"));
         }
         let bytes = to_jsonl_bytes(items)?;
         let mut id = items
@@ -1004,7 +1018,7 @@ impl Journal {
                             "Interrupted before history replacement.",
                         )
                     });
-                self.answer(key, &item, false)?;
+                self.answer(key, &item, false, None)?;
             }
         }
         let mut changes = vec![(Kind::ChatSnapshot, to_jsonl_bytes(items)?)];

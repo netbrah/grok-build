@@ -43,6 +43,46 @@ pub(super) fn agent_memory_scope_for_mode(
     scope.filter(|_| !mode.is_v2())
 }
 
+/// Apply the permission ceiling even when the independent capability mode is unset.
+fn configure_child_tools(
+    definition: &mut xai_grok_agent::config::AgentDefinition,
+    caps: PermissionCapabilities,
+    agent_memory_scope: Option<xai_grok_agent::config::MemoryScope>,
+    cwd: &Path,
+) {
+    if !caps.allow_mutations {
+        definition.remove_file_edit_tools();
+        // The registry requires scheduler_create, scheduler_delete and scheduler_list together.
+        definition.tool_config.tools.retain(|tool| {
+            !matches!(
+                tool.id.rsplit(':').next(),
+                Some("scheduler_create" | "scheduler_delete" | "scheduler_list" | "use_tool")
+            )
+        });
+        definition.mcp_inheritance = McpInheritance::None;
+        definition.mcp_servers.clear();
+        return;
+    }
+    if let Some(scope) = agent_memory_scope {
+        let memory_tools: Vec<xai_grok_tools::registry::types::ToolConfig> = vec![
+            (&grok_build::ReadFileTool).into(),
+            (&grok_build::SearchReplaceTool).into(),
+            (&opencode::OpenCodeWriteTool).into(),
+        ];
+        for tc in memory_tools {
+            if !definition.tool_config.tools.iter().any(|t| t.id == tc.id) {
+                definition.tool_config.tools.push(tc);
+            }
+        }
+        if let Some(injection) = agent_memory_prompt(scope, &definition.name, cwd) {
+            definition
+                .prompt_body
+                .get_or_insert_default()
+                .push_str(&injection);
+        }
+    }
+}
+
 pub(super) fn agent_memory_prompt(
     scope: xai_grok_agent::config::MemoryScope,
     name: &str,
@@ -776,10 +816,6 @@ pub(crate) async fn run_shell_child(
     }
     definition.permission_mode = agent_permission_mode;
     definition.permission_capabilities_ceiling = Some(effective_permission_caps);
-    if !effective_permission_caps.allow_mutations {
-        definition.remove_file_edit_tools();
-    }
-
     let ceiling = SubagentInheritedCeiling {
         capability_mode: effective_runtime.capability_mode,
         permission_ceiling: Some(effective_permission_caps),
@@ -970,25 +1006,12 @@ pub(crate) async fn run_shell_child(
     let child_session_id = acp::SessionId::new(subagent_id.clone());
     let agent_memory_scope = agent_memory_scope_for_mode(definition.memory, ctx.memory_mode);
     let agent_name_for_memory = definition.name.clone();
-    if let Some(scope) = agent_memory_scope && vendor.is_none() && effective_permission_caps.allow_mutations {
-        let memory_tools: Vec<xai_grok_tools::registry::types::ToolConfig> = vec![
-            (&grok_build::ReadFileTool).into(),
-            (&grok_build::SearchReplaceTool).into(),
-            (&opencode::OpenCodeWriteTool).into(),
-        ];
-        for tc in memory_tools {
-            if !definition.tool_config.tools.iter().any(|t| t.id == tc.id) {
-                definition.tool_config.tools.push(tc);
-            }
-        }
-        if let Some(injection) = agent_memory_prompt(scope, &agent_name_for_memory, &ctx.parent_cwd)
-        {
-            definition
-                .prompt_body
-                .get_or_insert_default()
-                .push_str(&injection);
-        }
-    }
+    configure_child_tools(
+        &mut definition,
+        effective_permission_caps,
+        agent_memory_scope.filter(|_| vendor.is_none()),
+        &ctx.parent_cwd,
+    );
     let isolated = resume_source.as_ref().map_or(
         effective_runtime.isolation != xai_tool_types::SubagentIsolationMode::None,
         |source| source.worktree_path.is_some(),
@@ -1880,13 +1903,18 @@ pub(crate) async fn run_shell_child(
             }
         }
     }
-    let agent_mcp_servers = crate::session::agent_mcp::materialize_agent_mcp_servers(
-        &definition,
-        &ctx.parent_mcp_configs,
-        &ctx.parent_cwd,
-    );
-    let parent_mcp_pool =
-        resolve_inherited_mcp_pool(ctx.parent_mcp_pool.take(), &definition.mcp_inheritance);
+    let (agent_mcp_servers, parent_mcp_pool) = if effective_permission_caps.allow_mutations {
+        (
+            crate::session::agent_mcp::materialize_agent_mcp_servers(
+                &definition,
+                &ctx.parent_mcp_configs,
+                &ctx.parent_cwd,
+            ),
+            resolve_inherited_mcp_pool(ctx.parent_mcp_pool.take(), &definition.mcp_inheritance),
+        )
+    } else {
+        (Vec::new(), None)
+    };
     let mcp_inherited_count = parent_mcp_pool
         .as_ref()
         .map(|p| p.len() as u32)
@@ -2133,7 +2161,7 @@ pub(crate) async fn run_shell_child(
         ctx.subagents_max_depth,
         ctx.workflow_max_concurrent_agents,
         ctx.media_gen_batch_limits,
-        ctx.ask_user_question_enabled,
+        ctx.ask_user_question_enabled && effective_permission_caps.allow_prompt,
         ctx.client_hooks.clone(),
         None,
         std::collections::HashMap::new(),
@@ -2162,13 +2190,13 @@ pub(crate) async fn run_shell_child(
         ctx.remote_settings.clone(),
         std::mem::take(&mut ctx.laziness_debug_log),
         ctx.parent_terminal_backend.clone(),
-        if request.owner.is_workflow() {
+        if request.owner.is_workflow() || !effective_permission_caps.allow_mutations {
             None
         } else {
             ctx.parent_scheduler_handle.clone()
         },
         subagent_max_turns,
-        if verbatim_mirror_fork && !request.owner.is_workflow() {
+        if verbatim_mirror_fork && !request.owner.is_workflow() && effective_permission_caps.allow_mutations {
             std::mem::take(&mut ctx.parent_tool_definitions)
         } else {
             None
@@ -3081,5 +3109,80 @@ pub(crate) async fn dispose_worktree_after_completion(
     Disposal::Snapshotted {
         snapshot_ref,
         worktree_removed,
+    }
+}
+
+#[cfg(test)]
+mod child_tool_tests {
+    use super::*;
+    use xai_grok_agent::config::{AgentDefinition, MemoryScope};
+    use xai_grok_tools::computer::local::{LocalFs, LocalTerminalBackend};
+    use xai_grok_tools::notification::ToolNotificationHandle;
+    use xai_grok_tools::registry::types::{SessionContext, ToolRegistryBuilder};
+
+    #[tokio::test]
+    async fn plan_ceiling_filters_legacy_memory_and_scheduler_writes_from_final_schema() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut definition = AgentDefinition::general_purpose();
+        definition.memory = Some(MemoryScope::Project);
+        definition.permission_mode = PermissionMode::Plan;
+        definition.capability_mode = None;
+        let caps = definition.child_permission_ceiling();
+        let scope =
+            agent_memory_scope_for_mode(definition.memory, crate::config::MemoryMode::Legacy);
+        assert!(scope.is_some());
+        configure_child_tools(&mut definition, caps, scope, tmp.path());
+        xai_grok_subagent_resolution::apply_child_tool_policy(&mut definition, None, false);
+        assert!(matches!(definition.mcp_inheritance, McpInheritance::None));
+        assert!(definition.mcp_servers.is_empty());
+        assert!(!definition.tool_config.tools.iter().any(|t| {
+            matches!(
+                t.kind,
+                Some(ToolKind::Edit | ToolKind::Write | ToolKind::UseTool)
+            )
+        }));
+
+        let context = SessionContext {
+            backend: Arc::new(LocalTerminalBackend::new()),
+            fs: Arc::new(LocalFs),
+            cwd: tmp.path().to_path_buf(),
+            session_folder: tmp.path().join("session"),
+            session_env: Arc::new(Default::default()),
+            notification_handle: ToolNotificationHandle::noop(),
+            owner_session_id: None,
+            subagent: None,
+            parent_scheduler_handle: None,
+            skills: vec![],
+            state_path: tmp.path().join("state.json"),
+            memory_backend: None,
+            web_search_config: Default::default(),
+            web_fetch_config: Default::default(),
+            lsp: None,
+            image_gen_config: Default::default(),
+            video_gen_config: Default::default(),
+            app_builder_deployer_config: Default::default(),
+            api_key_provider: None,
+            auth_provider: None,
+            attribution_callback: None,
+            system_reminder_tag: xai_grok_tools::reminders::DEFAULT_REMINDER_TAG,
+        };
+        let toolset = ToolRegistryBuilder::new()
+            .finalize(definition.tool_config, context)
+            .unwrap();
+        let schemas = toolset.tool_definitions();
+        let names: Vec<_> = schemas.iter().map(|d| d.function.name.as_str()).collect();
+        assert!(names.contains(&"read_file"));
+        for forbidden in [
+            "write",
+            "search_replace",
+            "apply_patch",
+            "hashline_edit",
+            "scheduler_create",
+            "scheduler_delete",
+            "scheduler_list",
+            "use_tool",
+        ] {
+            assert!(!names.contains(&forbidden), "{names:?}");
+        }
     }
 }

@@ -509,6 +509,9 @@ impl AsyncTerminalRunner for StreamingLocalTerminalRunner {
         if !was_backgrounded {
             deregister_entry(&session_id_str, &tool_call_id_str).await;
         } else {
+            if let Some(permit) = &shell.workspace_permit {
+                permit.background(&tool_call_id_str);
+            }
             // Spawn a task to wait for completion and clean up
             let session_id = session_id_str.clone();
             let tool_call_id = tool_call_id_str.clone();
@@ -1317,7 +1320,7 @@ mod tests {
                     }),
                     session_id: acp::SessionId::new(session_id),
                 };
-                let lock = Arc::new(tokio::sync::RwLock::new(()));
+                let lock = Arc::new(xai_grok_tools::contract::WorkspaceLock::default());
                 let mut request = make_request(tool_id, "exec sleep 60");
                 request.workspace_permit = Some(
                     xai_grok_tools::contract::WorkspacePermit::write(lock.clone(), None)
@@ -1336,6 +1339,10 @@ mod tests {
                 let result = run.await.unwrap().unwrap();
                 assert_eq!(result.signal.as_deref(), Some("backgrounded"));
                 assert!(lock.try_read().is_err());
+                let busy = xai_grok_tools::contract::WorkspacePermit::write(lock.clone(), None)
+                    .await
+                    .unwrap_err();
+                assert!(busy.to_string().contains(tool_id));
                 assert_eq!(
                     kill_terminal(session_id, tool_id).await,
                     Ok(Some(KillOutcome::Killed))

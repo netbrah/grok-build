@@ -118,9 +118,7 @@ fn post_tool_use_rendered_replacement(
     output: &ToolsToolOutput,
 ) -> RenderedReplacement {
     let mut value = replacement.value;
-    xai_grok_secrets::walk_json_strings(&mut value, &mut |s| {
-        *s = xai_grok_tools::util::spill::scrub(s);
-    });
+    xai_grok_tools::util::spill::scrub_json(&mut value);
     match replacement_kind(output) {
         ReplacementKind::Mcp => RenderedReplacement::Replace(match value {
             serde_json::Value::String(text) => text,

@@ -331,7 +331,10 @@ enum SessionChange {
         items: Vec<ConversationItem>,
         target: Option<usize>,
     },
-    RecordToolIntent(Vec<ConversationItem>),
+    RecordToolIntent(
+        Vec<ConversationItem>,
+        xai_chat_state::persistence::AttemptFence,
+    ),
     ReplaceChatHistory(Vec<ConversationItem>),
     CurrentModel {
         model_id: acp::ModelId,
@@ -565,9 +568,13 @@ impl LocalIoPort {
                     Some(respond_to),
                 ));
             }
-            PersistenceMsg::RecordToolIntent { items, respond_to } => {
+            PersistenceMsg::RecordToolIntent {
+                items,
+                fence,
+                respond_to,
+            } => {
                 return self.commit(Commit::write(
-                    SessionChange::RecordToolIntent(items),
+                    SessionChange::RecordToolIntent(items, fence),
                     Some(respond_to),
                 ));
             }
@@ -1924,9 +1931,9 @@ impl SessionStorageBackend for LocalJsonlCasStore {
                     .checked_replace(&self.info, expected, items, target)
                     .await;
             }
-            SessionChange::RecordToolIntent(items) => {
+            SessionChange::RecordToolIntent(items, fence) => {
                 self.flush_and_sync().await?;
-                return self.storage.record_attempt(&self.info, items).await;
+                return self.storage.record_attempt(&self.info, items, fence).await;
             }
             SessionChange::ReplaceChatHistory(messages) => {
                 tracing::info!(
@@ -3092,6 +3099,61 @@ pub(crate) mod tests {
             chat.push_model_output(item.clone());
         }
         items
+    }
+
+    #[tokio::test]
+    async fn tool_result_stop_between_dequeue_and_writer_admission_preserves_pending_call() {
+        use crate::session::compaction_config::{CompactCancelGate, StopTicket};
+        #[derive(Debug)]
+        struct ObservedTicket(StopTicket, Arc<tokio::sync::Notify>);
+        impl xai_chat_state::persistence::ToolResultFence for ObservedTicket {
+            fn is_current(&self) -> bool {
+                let current = self.0.is_current();
+                self.1.notify_one();
+                current
+            }
+        }
+        let (_root, handle, chat, dir) = test_store().await;
+        let gate = CompactCancelGate::default();
+        let head = chat.capture_turn_snapshot().await.unwrap().head;
+        let mut expected = vec![ConversationItem::assistant_tool_calls(vec![lookup_call(
+            "call",
+        )])];
+        chat.push_attempt_response(expected.clone(), false, head, Default::default())
+            .await
+            .unwrap();
+        let position = xai_chat_state::commands::ToolCallPosition {
+            branch: head.branch,
+            entry: head.item_count,
+            ordinal: 0,
+        };
+        let release = hold_writer(&handle).await;
+        let checked = Arc::new(tokio::sync::Notify::new());
+        let fence = ObservedTicket(gate.ticket(), checked.clone());
+        let actor = chat.clone();
+        let response = tokio::spawn(async move {
+            actor
+                .accept_tool_result(
+                    ConversationItem::tool_result("call", "late"),
+                    position,
+                    Box::new(fence),
+                )
+                .await
+        });
+        checked.notified().await;
+        gate.request_cancel();
+        release.send(()).unwrap();
+        assert!(!response.await.unwrap().unwrap());
+        assert_chat_image(&chat, &dir, &expected).await;
+        let answer = ConversationItem::tool_result("call", "accepted");
+        assert!(
+            chat.accept_tool_result(answer.clone(), position, Box::new(gate.ticket()))
+                .await
+                .unwrap()
+        );
+        gate.request_cancel();
+        expected.push(answer);
+        assert_chat_image(&chat, &dir, &expected).await;
     }
 
     #[tokio::test]

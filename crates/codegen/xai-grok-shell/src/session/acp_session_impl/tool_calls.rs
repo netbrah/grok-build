@@ -68,7 +68,7 @@ pub(super) fn tool_output_span_outcome(
     }
 }
 /// Blocking wait tools that should abort when a mid-turn interjection is pending.
-fn is_interruptible_wait_tool(tool_name: &str, args: &serde_json::Value) -> bool {
+pub(super) fn is_interruptible_wait_tool(tool_name: &str, args: &serde_json::Value) -> bool {
     match tool_name {
         "get_task_output"
         | "get_command_or_subagent_output"
@@ -168,9 +168,9 @@ fn split_exit_plan_tail(
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PlanEditGate {
-    /// Execute normally (plan mode inactive, not an edit, or allowed target).
     Allow,
-    /// Grok-toolset edit outside the plan file (plan-file-only rule).
+    /// The permission manager checks the command, including ambient git risk.
+    CheckReadOnlyBash,
     RejectNonPlanFile,
 }
 /// Compat-toolset `Delete` is not on the markdown carve-out: it maps to `AccessKind::Edit` and is plan-file-only (same as grok edits).
@@ -209,18 +209,22 @@ pub(super) fn plan_mode_edit_gate(
     if !tracker.is_active() {
         return PlanEditGate::Allow;
     }
-    if matches!(tool_input, ToolInput::Task(_)) {
-        return PlanEditGate::Allow;
-    }
-    if matches!(tool_input, ToolInput::ApplyPatch(_)) {
-        return PlanEditGate::RejectNonPlanFile;
-    }
     match access_kind {
-        AccessKind::Edit(path) if !tracker.should_auto_approve_edit(Path::new(path)) => {
-            PlanEditGate::RejectNonPlanFile
+        AccessKind::Read(_)
+        | AccessKind::Grep { .. }
+        | AccessKind::WebSearch(_)
+        | AccessKind::WebFetch(_) => PlanEditGate::Allow,
+        AccessKind::Bash(_) => PlanEditGate::CheckReadOnlyBash,
+        AccessKind::Edit(path) if tracker.should_auto_approve_edit(Path::new(path)) => {
+            PlanEditGate::Allow
         }
-        AccessKind::TeamCoordination { .. } => PlanEditGate::RejectNonPlanFile,
-        _ => PlanEditGate::Allow,
+        // A delegated task inherits the Plan ceiling. Exit still needs user approval.
+        AccessKind::Tool(_)
+            if matches!(tool_input, ToolInput::Task(_) | ToolInput::ExitPlanMode(_)) =>
+        {
+            PlanEditGate::Allow
+        }
+        _ => PlanEditGate::RejectNonPlanFile,
     }
 }
 /// Typed view of an `exit_plan_mode` approval decision.
@@ -539,7 +543,7 @@ impl SessionActor {
     }
     /// Runs prepare, then dispatch, then post-flight.
     /// Caller owns the outer tail flush.
-    async fn execute_tool_calls_batch(
+    pub(super) async fn execute_tool_calls_batch(
         &self,
         inventory: &Arc<xai_grok_tools::contract::ToolInventory>,
         tool_calls: Vec<crate::sampling::types::ToolCallResponse>,
@@ -586,11 +590,14 @@ impl SessionActor {
                         format!("Tool execution cancelled for tool `{}`", call.function.name)
                     }
                 };
-                self.chat_state_handle
-                    .push_tool_result(ConversationItem::tool_result_error(
-                        call.id.clone(),
-                        scrub(&message),
-                    ));
+                let (message, digest) = spill::failure(self.spill_store(), "skipped", &message).await;
+                self.accept_tool_result(
+                    &call.id,
+                    Some(&call.function.name),
+                    digest,
+                    ConversationItem::tool_result_error(call.id.clone(), message),
+                )
+                .await;
                 continue;
             }
             self.emit_event(crate::session::events::Event::ToolStarted {
@@ -1658,10 +1665,13 @@ impl SessionActor {
         // change to the wait set no longer matches the authorized arguments.
         let mut raw_arguments = call.function.arguments.clone();
         if is_interruptible_wait_tool(&call.function.name, &raw_input)
+            // Preserve duplicate aliases for validation to reject.
+            && !(raw_input.get("task_id").is_some() && raw_input.get("task_ids").is_some())
             && let InterruptedWaitFilter::Rewritten { kept, requested } =
                 apply_interrupted_wait_filter(&self.tool_context.blocking_wait_depth, &mut raw_input)
         {
-            raw_arguments = raw_input.to_string();
+            // Keep the authored JSON for display. The narrowed value is the
+            // one parsed, passed to hooks, approved and ultimately dispatched.
             tracing::info!(
                 tool = %call.function.name,
                 kept = kept.len(),
@@ -1838,8 +1848,17 @@ impl SessionActor {
                 return Ok(Err(ToolLoop::Continue));
             }
         }
+        if is_file_backed_exit_plan_input(&tool_input) && !self.can_request_plan_approval() {
+            self.handle_tool_not_executed(
+                &call.id,
+                &tool_call_id,
+                "The permission ceiling forbids leaving plan mode.".to_owned(),
+            )
+            .await?;
+            return Ok(Err(ToolLoop::Continue));
+        }
         let plan_gate = plan_mode_edit_gate(&self.plan_mode.lock(), &tool_input, &access_kind);
-        if plan_gate != PlanEditGate::Allow {
+        if plan_gate == PlanEditGate::RejectNonPlanFile {
             xai_grok_telemetry::event_span!(
                 "tool.decision",
                 tool_name = %call.function.name,
@@ -2049,6 +2068,10 @@ impl SessionActor {
                 let resolution = self
                     .permissions
                     .request(PermissionRequest {
+                        capability_ceiling: (plan_gate == PlanEditGate::CheckReadOnlyBash)
+                            .then(
+                                xai_grok_workspace::permission::types::PermissionCapabilities::plan_only,
+                            ),
                         patch_accesses,
                         path_context,
                         session_id: Some(self.session_info.id.0.to_string()),
@@ -2378,6 +2401,12 @@ impl SessionActor {
         };
         Ok(Ok(prepared))
     }
+    fn can_request_plan_approval(&self) -> bool {
+        self.startup_hints
+            .permission_ceiling
+            .is_none_or(|caps| caps.allow_prompt && caps.allow_mutations)
+    }
+
     /// Issue the `x.ai/exit_plan_mode` reverse-request and await the user's decision.
     /// Shared by the mid-turn intercept and the resume re-park.
     /// Marks `awaiting_plan_approval` while the request is outstanding and clears it on every exit path via [`AwaitingApprovalGuard`].
@@ -2406,6 +2435,10 @@ impl SessionActor {
         use xai_grok_tools::implementations::grok_build::exit_plan_mode::{
             ExitPlanModeExtRequest, ExitPlanModeExtResponse,
         };
+        if !self.can_request_plan_approval() {
+            return Err(acp::Error::invalid_request()
+                .data("Plan approval forbidden by permission ceiling"));
+        }
         let (pending_reservation, ext_req) = if park_new_step {
             let pending_reservation = self.pending_interaction_target().prepare(
                 tool_call_id.0.as_ref(),
@@ -2516,7 +2549,8 @@ impl SessionActor {
             crate::session::pending_interaction::PlanApprovalResumeGuard::try_acquire(
                 &self.pending_interactions,
             );
-        let plan_approval_busy = resume_flight.is_none()
+        let plan_approval_busy = !self.can_request_plan_approval()
+            || resume_flight.is_none()
             || crate::session::pending_interaction::has_parked_plan_approval(
                 &self.pending_interactions,
             );
@@ -4146,10 +4180,28 @@ mod plan_mode_edit_gate_tests {
             PlanEditGate::Allow
         );
     }
-    /// Non-edit tools are never gated; they flow to the normal permission path (where yolo may auto-approve them).
-    /// Plan mode blocks edits, not bash/reads.
     #[test]
-    fn non_edit_tools_not_gated() {
+    fn active_plan_mode_rejects_mcp_and_unclassified_mutations() {
+        let t = active_tracker();
+        let input = ToolInput::Dynamic(serde_json::json!({}));
+        for access in [
+            AccessKind::Tool("scheduler_create".into()),
+            AccessKind::Tool("scheduler_delete".into()),
+            AccessKind::Tool("unknown".into()),
+            AccessKind::MCPTool {
+                name: "linear__create".into(),
+                input: serde_json::Value::Null,
+            },
+        ] {
+            assert_eq!(
+                plan_mode_edit_gate(&t, &input, &access),
+                PlanEditGate::RejectNonPlanFile
+            );
+        }
+    }
+
+    #[test]
+    fn active_plan_mode_requires_read_only_bash_classification() {
         use xai_grok_tools::implementations::BashToolInput;
         let t = active_tracker();
         assert_eq!(
@@ -4163,8 +4215,7 @@ mod plan_mode_edit_gate_tests {
                     block_until_ms: None,
                 })
             ),
-            PlanEditGate::Allow,
-            "bash is deliberately not gated — plan mode blocks edits only"
+            PlanEditGate::CheckReadOnlyBash
         );
     }
     /// Inactive (or merely Pending) plan mode gates nothing.
@@ -4512,6 +4563,36 @@ mod wait_interrupt_tests {
                     parent_pending.lock().unwrap().is_empty(),
                     "aborting child plan approval must clean up parent pending_interactions"
                 );
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn child_plan_approval_requires_both_prompt_and_mutation_capabilities() {
+        use xai_grok_workspace::permission::types::PermissionCapabilities;
+
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (gw_tx, mut gw_rx) = tokio::sync::mpsc::unbounded_channel();
+                let (pers_tx, _pers_rx) = tokio::sync::mpsc::unbounded_channel();
+                let mut actor = crate::session::acp_session::support::create_test_actor(
+                    0, 256_000, 85, gw_tx, pers_tx,
+                )
+                .await;
+                actor.startup_hints.is_subagent = true;
+                for caps in [
+                    PermissionCapabilities::dont_ask(),
+                    PermissionCapabilities::plan_only(),
+                ] {
+                    actor.startup_hints.permission_ceiling = Some(caps);
+                    let id = agent_client_protocol::ToolCallId::new("exit");
+                    tokio::select! {
+                        result = actor.request_plan_approval(&id, None) => assert!(result.is_err()),
+                        _ = gw_rx.recv() => panic!("plan approval reached the parent"),
+                    }
+                    assert!(!actor.plan_mode.lock().is_awaiting_plan_approval());
+                }
+                assert!(gw_rx.try_recv().is_err());
             })
             .await;
     }

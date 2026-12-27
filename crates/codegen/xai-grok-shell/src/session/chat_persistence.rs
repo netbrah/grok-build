@@ -78,9 +78,11 @@ impl ChatPersistence for ChannelChatPersistence {
     fn persist_attempt_and_ack(
         &mut self,
         items: &[ConversationItem],
+        fence: xai_chat_state::persistence::AttemptFence,
     ) -> oneshot::Receiver<io::Result<()>> {
         let (respond_to, receiver) = oneshot::channel();
         let _ = self.tx.send(PersistenceMsg::RecordToolIntent {
+            fence,
             items: items.to_vec(),
             respond_to,
         });
@@ -176,8 +178,11 @@ mod tests {
     async fn channel_persistence_acknowledges_the_whole_attempt() {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let mut persistence = ChannelChatPersistence::new(tx);
-        let mut ack = persistence.persist_attempt_and_ack(&[ConversationItem::assistant("answer")]);
-        let PersistenceMsg::RecordToolIntent { items, respond_to } = rx.recv().await.unwrap()
+        let mut ack =
+            persistence.persist_attempt_and_ack(&[ConversationItem::assistant("answer")], None);
+        let PersistenceMsg::RecordToolIntent {
+            items, respond_to, ..
+        } = rx.recv().await.unwrap()
         else {
             panic!("expected an attempt to be committed");
         };
@@ -198,7 +203,7 @@ mod tests {
         let mut persistence = ChannelChatPersistence::new(tx);
         assert!(
             persistence
-                .persist_attempt_and_ack(&[ConversationItem::assistant("answer")])
+                .persist_attempt_and_ack(&[ConversationItem::assistant("answer")], None)
                 .await
                 .is_err()
         );

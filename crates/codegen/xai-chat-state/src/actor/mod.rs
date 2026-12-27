@@ -426,7 +426,10 @@ impl ChatStateActor {
                 } else {
                     self.mark_prompt_rewrite(&mut items);
                 }
-                let accepted = self.accept_attempt(items, usage_reported).await;
+                let accepted = self
+                    .accept_attempt(items, usage_reported, None)
+                    .await
+                    .is_ok();
                 let _ = reply.send(accepted);
             }
             ChatStateCommand::PushAssistantResponse { item } => {
@@ -441,10 +444,10 @@ impl ChatStateActor {
                 stop,
                 reply,
             } => {
-                let result = if stop.is_cancelled() || reply.is_closed() {
+                let result = if !stop.is_current() || reply.is_closed() {
                     Ok(false)
                 } else {
-                    self.accept_tool_result(item, position).await
+                    self.accept_tool_result(item, position, stop).await
                 };
                 let _ = reply.send(result);
             }

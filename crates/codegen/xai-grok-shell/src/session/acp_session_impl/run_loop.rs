@@ -463,6 +463,7 @@ pub(super) async fn run_session(
             session.notifications.gateway.clone(),
             session.pending_interaction_target(),
             std::rc::Rc::clone(&session.attach_non_interactive),
+            session.startup_hints.permission_ceiling,
         )
     };
     if !session.startup_hints.is_subagent {

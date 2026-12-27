@@ -499,6 +499,7 @@ impl FinalizedTool {
         {
             *input = crate::implementations::use_tool::normalize_mcp_arguments(input.take());
         }
+        self.contract.normalize_task_ids(&mut canonical)?;
         self.contract.validate(&canonical)?;
         Ok(canonical)
     }
@@ -2321,7 +2322,7 @@ impl FinalizedToolset {
                 .remove::<xai_tool_runtime::WorkspaceViewerContext>();
         }
         Ok(DispatchParts {
-            workspace_access: entry.contract.workspace_access(),
+            workspace_access: entry.contract.workspace_access(&canonical_params),
             lr_handle: entry.handle.clone(),
             ctx,
             canonical_params,
@@ -4122,6 +4123,121 @@ mod tests {
             Ok("ok".into())
         }
     }
+    #[tokio::test]
+    async fn tool_dispatch_task_output_normalizes_only_supported_id_forms() {
+        use serde_json::json;
+
+        let tmp = TempDir::new().unwrap();
+        let tools = vec![
+            ToolConfig::for_tool::<grok_build::BashTool>().with_param("enabled_background", true),
+            ToolConfig::for_tool::<grok_build::TaskOutputTool>(),
+            ToolConfig::for_tool::<grok_build::KillTaskTool>(),
+        ];
+        let toolset = Arc::new(
+            ToolRegistryBuilder::new()
+                .finalize(
+                    ToolServerConfig {
+                        tools,
+                        behavior_preset: None,
+                    },
+                    test_session_context(&tmp),
+                )
+                .unwrap(),
+        );
+        let name = "get_task_output";
+        for (args, id) in [
+            (json!({"task_ids": "solo"}), "solo"),
+            (json!({"task_id": "alias"}), "alias"),
+            (json!({"task_ids": 37}), "37"),
+            (json!({"task_id": [42]}), "42"),
+        ] {
+            let result = approved_call(&toolset, name, args, "task").await.unwrap();
+            assert!(
+                result.prompt_text.contains(&format!("Task {id} not found")),
+                "{result:?}"
+            );
+        }
+        for args in [
+            json!({"task_ids": {"id": "bad"}}),
+            json!({"task_id": ["ok", {}]}),
+            json!({"task_ids": ["one"], "task_id": "other"}),
+            json!({"task_ids": "solo", "timeout_ms": "bad"}),
+        ] {
+            assert!(toolset.inventory().validate_call(name, &args).is_err());
+            assert!(
+                toolset
+                    .call_with_context(name, args, context_for_call("bad", None, None))
+                    .await
+                    .is_err()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn tool_dispatch_only_workflow_controls_bypass_child_writer() {
+        use grok_build::workflow::{
+            WorkflowControl, WorkflowLaunchAck, WorkflowLaunchHandle, WorkflowSource,
+        };
+        use serde_json::json;
+
+        let tmp = TempDir::new().unwrap();
+        let tools = vec![ToolConfig::for_tool::<grok_build::WorkflowTool>()];
+        let toolset = Arc::new(
+            ToolRegistryBuilder::new()
+                .finalize(
+                    ToolServerConfig {
+                        tools,
+                        behavior_preset: None,
+                    },
+                    test_session_context(&tmp),
+                )
+                .unwrap(),
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        toolset.update_resource(WorkflowLaunchHandle(tx)).await;
+        let lock = Arc::new(crate::contract::WorkspaceLock::default());
+        let writer = WorkspacePermit::write(lock.clone(), None).await.unwrap();
+        let dispatch = async |source: serde_json::Value| {
+            let args = json!({"source": source});
+            let mut ctx = approved_context(&toolset, "workflow", &args, "control");
+            ctx.insert(WorkspaceDispatch {
+                lock: lock.clone(),
+                still_bound: Box::new(|| true),
+            });
+            toolset.call_with_context("workflow", args, ctx).await
+        };
+        for action in ["pause", "stop"] {
+            let call = dispatch(json!({"type": action, "run_id": "run"}));
+            let acknowledge = async {
+                let (request, reply) = rx.recv().await.unwrap();
+                let control = match request.input.source {
+                    WorkflowSource::Pause { .. } if action == "pause" => WorkflowControl::Pause,
+                    WorkflowSource::Stop { .. } if action == "stop" => WorkflowControl::Stop,
+                    other => panic!("unexpected {other:?}"),
+                };
+                reply
+                    .send(WorkflowLaunchAck::Controlled {
+                        run_id: "run".into(),
+                        name: "example".into(),
+                        control,
+                    })
+                    .unwrap();
+            };
+            let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::join!(call, acknowledge)
+            })
+            .await
+            .expect("control blocked behind child writer");
+            result.unwrap();
+            assert!(lock.try_read().is_err());
+        }
+        writer.background("child");
+        let error = dispatch(json!({"type": "name", "name": "example"}))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("child"));
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn tool_dispatch_controls_reach_handlers_while_background_shell_holds_writer() {
@@ -4135,11 +4251,18 @@ mod tests {
             ToolConfig::for_tool::<grok_build::ListAgentsTool>(),
             ToolConfig::for_tool::<grok_build::WaitAgentTool>(),
         ];
-        let toolset = Arc::new(ToolRegistryBuilder::new().finalize(
-            ToolServerConfig { tools, behavior_preset: None },
-            test_session_context(&tmp),
-        ).unwrap());
-        let lock = Arc::new(tokio::sync::RwLock::new(()));
+        let toolset = Arc::new(
+            ToolRegistryBuilder::new()
+                .finalize(
+                    ToolServerConfig {
+                        tools,
+                        behavior_preset: None,
+                    },
+                    test_session_context(&tmp),
+                )
+                .unwrap(),
+        );
+        let lock = Arc::new(crate::contract::WorkspaceLock::default());
         let dispatch = async |name: &str, args: serde_json::Value| {
             let mut ctx = approved_context(&toolset, name, &args, name);
             ctx.insert(WorkspaceDispatch {
@@ -4667,7 +4790,7 @@ mod tests {
             .unwrap();
         let args = serde_json::json!({});
         let mut ctx = approved_context(&toolset, "streamer", &args, "call-b");
-        let lock = Arc::new(tokio::sync::RwLock::new(()));
+        let lock = Arc::new(crate::contract::WorkspaceLock::default());
         ctx.insert(WorkspaceDispatch {
             lock: lock.clone(),
             still_bound: Box::new(|| true),

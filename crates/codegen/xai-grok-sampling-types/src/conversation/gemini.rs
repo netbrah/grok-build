@@ -417,7 +417,7 @@ pub fn build_generate_content_request(req: &ConversationRequest) -> GenerateCont
         && let Some(schema) = req.json_schema.as_ref()
     {
         generation_config.response_mime_type = Some("application/json".to_owned());
-        generation_config.response_json_schema = Some(lower_json_schema(schema));
+        generation_config.response_json_schema = Some(rewrite_const_as_enum(schema));
     }
 
     GenerateContentRequest {
@@ -674,7 +674,8 @@ pub fn rewrite_const_as_enum(schema: &serde_json::Value) -> serde_json::Value {
     rewrite_schema(schema, false, false)
 }
 
-/// Lower only schema keywords. Property names, examples and enum literals are data.
+/// Portable subset for memory contracts with independent output validation.
+/// Ordinary structured output must keep the caller's constraints on the wire.
 pub fn lower_json_schema(schema: &serde_json::Value) -> serde_json::Value {
     rewrite_schema(schema, false, true)
 }

@@ -208,6 +208,8 @@ pub struct CaptureJob {
     pub range: CaptureRange,
     /// Zero-based durable-conversation prompt index for this eligible turn.
     pub source_prompt_index: u32,
+    /// Opaque destination and account binding. Older jobs have no authorized destination.
+    pub route_pin: Option<[u8; 32]>,
     pub attempt: u32,
 }
 
@@ -409,6 +411,19 @@ impl V2CaptureStore {
         source_prompt_index: u32,
         is_exposed: bool,
     ) -> Result<CaptureJob> {
+        self.enqueue_pinned(session_id, range, source_prompt_index, is_exposed, None)
+    }
+
+    /// Pin the extraction destination atomically with the first enqueue. A duplicate
+    /// can never supply a missing pin or redirect an existing job.
+    pub fn enqueue_pinned(
+        &self,
+        session_id: &str,
+        range: CaptureRange,
+        source_prompt_index: u32,
+        is_exposed: bool,
+        route_pin: Option<[u8; 32]>,
+    ) -> Result<CaptureJob> {
         let safe_session = safe_session_name(session_id)?;
         if source_prompt_index > 999_999 {
             return Err(V2CaptureError::Invalid(
@@ -436,17 +451,23 @@ impl V2CaptureStore {
         )?;
         transaction.execute(
             "INSERT OR IGNORE INTO capture_jobs(
-                job_id, session_id, from_turn, through_turn, source_prompt_index, status, attempt
-             ) VALUES (?1, ?2, ?3, ?4, ?5, 'pending', 0)",
+                job_id, session_id, from_turn, through_turn, source_prompt_index, status, attempt, route_pin
+             ) VALUES (?1, ?2, ?3, ?4, ?5, 'pending', 0, ?6)",
             params![
                 job_id,
                 session_id,
                 range.from_turn,
                 range.through_turn,
-                source_prompt_index
+                source_prompt_index,
+                route_pin
             ],
         )?;
         let job = read_job(&transaction, &job_id)?;
+        if route_pin.is_some() && job.route_pin != route_pin {
+            return Err(V2CaptureError::Conflict(
+                "capture range has a different extraction binding".to_owned(),
+            ));
+        }
         if job.source_prompt_index != source_prompt_index {
             return Err(V2CaptureError::Conflict(
                 "capture range is already tied to a different source prompt".to_owned(),
@@ -1058,6 +1079,7 @@ impl V2CaptureStore {
                 from_turn INTEGER NOT NULL,
                 through_turn INTEGER NOT NULL,
                 source_prompt_index INTEGER NOT NULL DEFAULT 0,
+                route_pin BLOB,
                 status TEXT NOT NULL CHECK(status IN ('pending','running','completed','failed')),
                 lease_owner TEXT,
                 lease_expires_at INTEGER,
@@ -1088,14 +1110,16 @@ impl V2CaptureStore {
                 job_id TEXT PRIMARY KEY
             );",
         )?;
-        let has_source_prompt_index = {
+        let columns = {
             let mut statement = transaction.prepare("PRAGMA table_info(capture_jobs)")?;
-            let columns = statement
+            statement
                 .query_map([], |row| row.get::<_, String>(1))?
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            columns.iter().any(|column| column == "source_prompt_index")
+                .collect::<std::result::Result<Vec<_>, _>>()?
         };
-        if !has_source_prompt_index {
+        if !columns.iter().any(|column| column == "route_pin") {
+            transaction.execute("ALTER TABLE capture_jobs ADD COLUMN route_pin BLOB", [])?;
+        }
+        if !columns.iter().any(|column| column == "source_prompt_index") {
             transaction.execute(
                 "ALTER TABLE capture_jobs
                  ADD COLUMN source_prompt_index INTEGER NOT NULL DEFAULT 0",
@@ -1193,7 +1217,7 @@ impl V2CaptureStore {
     ) -> Result<()> {
         let mut jobs_statement = transaction.prepare(
             "SELECT j.job_id, j.session_id, j.from_turn, j.through_turn,
-                    j.source_prompt_index, j.attempt, s.safe_session
+                    j.source_prompt_index, j.attempt, s.safe_session, j.route_pin
              FROM capture_jobs j JOIN capture_sessions s USING(session_id)
              LEFT JOIN capture_outcomes o USING(job_id)
              WHERE o.job_id IS NULL
@@ -1217,6 +1241,7 @@ impl V2CaptureStore {
                             through_turn: row.get(3)?,
                         },
                         source_prompt_index: row.get(4)?,
+                        route_pin: row.get(7)?,
                         attempt: row.get(5)?,
                     },
                     row.get::<_, String>(6)?,
@@ -1678,7 +1703,7 @@ fn content_hash(bytes: &[u8]) -> String {
 fn read_job(connection: &rusqlite::Connection, job_id: &str) -> Result<CaptureJob> {
     connection
         .query_row(
-            "SELECT job_id, session_id, from_turn, through_turn, source_prompt_index, attempt
+            "SELECT job_id, session_id, from_turn, through_turn, source_prompt_index, attempt, route_pin
              FROM capture_jobs WHERE job_id = ?1",
             params![job_id],
             |row| {
@@ -1690,6 +1715,7 @@ fn read_job(connection: &rusqlite::Connection, job_id: &str) -> Result<CaptureJo
                         through_turn: row.get(3)?,
                     },
                     source_prompt_index: row.get(4)?,
+                    route_pin: row.get(6)?,
                     attempt: row.get(5)?,
                 })
             },

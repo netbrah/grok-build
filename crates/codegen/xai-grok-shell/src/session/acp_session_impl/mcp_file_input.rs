@@ -341,7 +341,9 @@ impl PreparedToolCall {
     }
 
     pub(super) fn hook_arguments(&self) -> std::borrow::Cow<'_, Value> {
-        if self.mcp_file.is_some() {
+        if self.mcp_file.is_some()
+            || super::tool_calls::is_interruptible_wait_tool(&self.tool_name, &self.parsed_args)
+        {
             std::borrow::Cow::Borrowed(self.execution_arguments())
         } else {
             std::borrow::Cow::Owned(

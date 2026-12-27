@@ -294,6 +294,7 @@ pub enum PersistenceMsg {
         respond_to: tokio::sync::oneshot::Sender<io::Result<()>>,
     },
     RecordToolIntent {
+        fence: xai_chat_state::persistence::AttemptFence,
         items: Vec<ConversationItem>,
         respond_to: tokio::sync::oneshot::Sender<io::Result<()>>,
     },
@@ -1853,7 +1854,31 @@ fn memory_export_closed(dir: &Path) -> bool {
 
 fn persist_memory_export_closure(dir: &Path) -> io::Result<()> {
     let path = dir.join(CLOSED_MEMORY_EXPORT);
-    xai_grok_config::session_io::publish(&path, b"", true)
+    #[cfg(not(windows))]
+    {
+        xai_grok_config::session_io::open_append(&path)?.sync_all()?;
+        xai_grok_config::session_io::sync_dir(dir)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const FILE_FLAG_WRITE_THROUGH: u32 = 0x8000_0000;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        // Windows needs a writable handle for FlushFileBuffers. Request
+        // write-through for creation metadata as directory fsync is unavailable.
+        let marker = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_WRITE_THROUGH)
+            .open(path)?;
+        let metadata = marker.metadata()?;
+        if !metadata.is_file() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::other("invalid memory export marker"));
+        }
+        marker.sync_all()
+    }
 }
 
 pub(crate) async fn close_memory_export(
@@ -1883,7 +1908,15 @@ mod memory_export_tests {
         assert!(!memory_export_closed(root));
         persist_memory_export_closure(root).unwrap();
         assert!(memory_export_closed(root));
+        std::fs::write(root.join(CLOSED_MEMORY_EXPORT), b"closed").unwrap();
         persist_memory_export_closure(root).unwrap();
+        let reopened = root.canonicalize().unwrap();
+        assert!(memory_export_closed(&reopened));
+        persist_memory_export_closure(&reopened).unwrap();
+        assert_eq!(
+            std::fs::read(reopened.join(CLOSED_MEMORY_EXPORT)).unwrap(),
+            b"closed"
+        );
         std::fs::remove_file(root.join(CLOSED_MEMORY_EXPORT)).unwrap();
         std::fs::create_dir(root.join(CLOSED_MEMORY_EXPORT)).unwrap();
         assert!(memory_export_closed(root));

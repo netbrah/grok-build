@@ -233,7 +233,7 @@ impl ChatStateHandle {
         &self,
         item: ConversationItem,
         position: crate::commands::ToolCallPosition,
-        stop: tokio_util::sync::CancellationToken,
+        stop: Box<dyn crate::persistence::ToolResultFence>,
     ) -> std::io::Result<bool> {
         self.query("AcceptToolResult", |reply| {
             ChatStateCommand::AcceptToolResult {

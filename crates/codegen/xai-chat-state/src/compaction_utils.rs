@@ -1018,7 +1018,7 @@ fn neutralize_compaction_control_tokens(text: &str) -> String {
 /// preamble. This is the user message content that replaces the compacted
 /// conversation.
 pub fn format_compact_summary_content(raw_summary: &str) -> String {
-    let cleaned = match raw_summary.split_once("\n<recent-state-anchor>\n") {
+    let cleaned = match raw_summary.rsplit_once("\n<recent-state-anchor>\n") {
         Some((older, suffix)) if suffix.ends_with("\n</recent-state-anchor>") => {
             format!("{}\n<recent-state-anchor>\n{suffix}", format_compact_summary(older))
         }
@@ -1036,7 +1036,9 @@ const MIN_SUMMARY_SEED_CHARS: usize = 500;
 /// task state of the conversation it would replace. Callers should
 /// retry like a transient failure.
 pub fn is_degenerate_summary(raw_summary: &str) -> bool {
-    format_compact_summary(raw_summary).chars().count() < MIN_SUMMARY_SEED_CHARS
+    let cleaned = format_compact_summary(raw_summary);
+    let body = cleaned.strip_prefix("Summary:").unwrap_or(&cleaned).trim();
+    body.chars().count() < MIN_SUMMARY_SEED_CHARS
 }
 /// Cap (in `char`s) for the rejected-summary text captured on
 /// [`CompactionAttempt::summary`].

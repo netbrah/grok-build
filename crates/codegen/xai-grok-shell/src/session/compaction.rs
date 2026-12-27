@@ -76,7 +76,6 @@ fn prefire_lead_percent() -> u64 {
         .and_then(|v| v.trim().parse::<u64>().ok())
         .unwrap_or(DEFAULT_PREFIRE_LEAD_PERCENT)
 }
-#[cfg(test)]
 /// Include tool arguments, signatures, attachments and discovery payloads.
 fn fingerprint_prefix(items: &[ConversationItem]) -> xai_chat_state::CompactionSnapshot {
     xai_chat_state::CompactionSnapshot::of(items)
@@ -294,6 +293,7 @@ impl SessionActor {
         let threshold = self.compaction.threshold_percent.get() as u64;
         let start_pct = threshold.saturating_sub(prefire_lead_percent());
         xai_token_estimation::exceeds_threshold(estimated_total, cw, start_pct as u8)
+            && !xai_token_estimation::exceeds_threshold(estimated_total, cw, threshold as u8)
     }
 }
 pub(crate) struct AutoCompactTriggerInfo {
@@ -3376,6 +3376,112 @@ mod binding_tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn prefire_reuses_only_an_unchanged_prefix_in_the_same_generation() {
+        const NAME: &str = "session::acp_session::compaction::binding_tests::prefire_reuses_only_an_unchanged_prefix_in_the_same_generation";
+        if isolated(NAME) {
+            return;
+        }
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let fixture = fixture(&Case {
+                    backend: ApiBackend::Responses,
+                    admitted: true,
+                    session_token: false,
+                    remote: false,
+                    family: None,
+                    expected_engine: ExpectedEngine::Local,
+                })
+                .await;
+                let actor = &fixture.actor;
+                let note = actor
+                    .run_prefire_pinned(actor.pin_compaction().await)
+                    .await
+                    .unwrap();
+                let prompt = note.prompt.clone();
+                actor
+                    .chat_state_handle
+                    .push_user_message(ConversationItem::user("new tail"));
+                let mut pin = actor.pin_compaction().await.unwrap();
+                assert!(pin.items.len() > note.head.item_count);
+                pin.prefired = Some(note);
+                assert!(pin.cached_older(&prompt).is_some());
+                assert!(pin.cached_older("changed goal").is_none());
+                let original = std::mem::replace(
+                    &mut pin.items[0],
+                    ConversationItem::system("changed prefix"),
+                );
+                assert!(pin.cached_older(&prompt).is_none());
+                pin.items[0] = original;
+                actor.compaction.cancel.request_cancel();
+                pin.stop = actor.compaction.cancel.ticket();
+                assert!(pin.cached_older(&prompt).is_none());
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn compaction_cold_rejects_empty_notes_and_never_retries_a_partial_merge() {
+        const NAME: &str = "session::acp_session::compaction::binding_tests::compaction_cold_rejects_empty_notes_and_never_retries_a_partial_merge";
+        if isolated(NAME) {
+            return;
+        }
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                use xai_grok_test_support::sse;
+                for stage in 0..4 {
+                    let fixture = fixture(&Case {
+                        backend: ApiBackend::Responses,
+                        admitted: true,
+                        session_token: false,
+                        remote: false,
+                        family: None,
+                        expected_engine: ExpectedEngine::Local,
+                    })
+                    .await;
+                    let chat = &fixture.actor.chat_state_handle;
+                    let before =
+                        xai_chat_state::CompactionSnapshot::of(&chat.get_conversation().await);
+                    let older = "older-only constraint ".repeat(300);
+                    let recent = "latest user intent ".repeat(32);
+                    for text in [&older, &recent].into_iter().take(stage) {
+                        fixture.server_a.enqueue_response(
+                            "/v1/responses",
+                            ScriptedResponse::sse(sse::responses_api_script_exact(
+                                text,
+                                "u7-source-a",
+                            )),
+                        );
+                    }
+                    let rejected = if stage == 3 {
+                        ScriptedResponse::json(
+                            400,
+                            serde_json::json!({"error":{
+                                "code":"context_length_exceeded", "type":"invalid_request_error",
+                                "message":"maximum context length exceeded"
+                            }}),
+                        )
+                    } else {
+                        let invalid = [
+                            "<summary></summary>",
+                            "<analysis>draft</analysis>",
+                            "<summary> </summary>",
+                        ];
+                        ScriptedResponse::sse(sse::responses_api_script_exact(
+                            invalid[stage],
+                            "u7-source-a",
+                        ))
+                    };
+                    fixture.server_a.enqueue_response("/v1/responses", rejected);
+                    assert!(fixture.actor.run_compact().await.is_err());
+                    assert_eq!(fixture.server_a.requests().len(), stage.min(2) + 1);
+                    assert!(before.matches(&chat.get_conversation().await));
+                    assert_eq!(chat.get_last_compaction_prompt_index().await, None);
+                }
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn compaction_cold_anchor_preserves_tags_and_whitespace_after_reopen() {
         const NAME: &str = "session::acp_session::compaction::binding_tests::compaction_cold_anchor_preserves_tags_and_whitespace_after_reopen";
         if isolated(NAME) {
@@ -3403,12 +3509,10 @@ mod binding_tests {
                         .await
                 );
                 Arc::get_mut(&mut fixture.actor).unwrap().chat_state_handle = chat;
-                let recent = "  <summary>keep this text</summary>\n\n\n  μ\t  \r\n";
-                for text in [
-                    "prior task",
-                    recent,
-                    "<analysis>discard this scratchpad</analysis><summary>older note</summary>",
-                ] {
+                let body = "Preserve all earlier constraints and unresolved tasks. ".repeat(12);
+                let recent = format!("  <summary>{body}keep this text</summary>\n\n\n  μ\t  \r\n");
+                let merged = format!("<analysis>discard this scratchpad</analysis><summary>{body}older note</summary>");
+                for text in [body.as_str(), &recent, &merged] {
                     fixture.server_a.enqueue_response(
                         "/v1/responses",
                         ScriptedResponse::sse(sse::responses_api_script_exact(text, "u7-source-a")),
