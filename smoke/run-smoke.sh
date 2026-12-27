@@ -2,9 +2,14 @@
 # P1+ live-acceptance smoke suite (Layer 1 of smoke-harness-spec.md).
 # Runs the built headless binary against the live proxy, one scenario at a time.
 # Env contract: unsets ambient provider vars; GROK_AUTH_EXPIRED=1 declines the login refresh.
-# Usage: smoke/run-smoke.sh [scenario-name ...]   (default: all)
+# Usage: smoke/run-smoke.sh [--allow-always-approve] [scenario-name ...]   (default: all)
 set -u
 cd "${0:A:h}/.."
+approval_args=()
+if [[ ${1:-} == --allow-always-approve ]]; then
+  approval_args=(--always-approve)
+  shift
+fi
 BIN=${BIN:-./target/release/grok-responses}
 TIMEOUT=${TIMEOUT:-120}
 [ -x "$BIN" ] || { echo "binary missing: $BIN (cargo build --bin grok-responses)" >&2; exit 2; }
@@ -19,7 +24,7 @@ CASES=(
 
 run_case() {
   local name=$1 model=$2 prompt=$3 expect=$4 agents=$5
-  local args=(-m "$model" -p "$prompt" --output-format json --always-approve)
+  local args=(-m "$model" -p "$prompt" --output-format json "${approval_args[@]}")
   [ "$agents" != "-" ] && args+=(--agents "$agents")
   local out rc pid wd tmp
   # No GNU timeout on stock macOS: background the case and kill it via a sleep watchdog.

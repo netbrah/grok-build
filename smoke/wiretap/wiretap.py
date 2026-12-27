@@ -33,7 +33,7 @@ Extensions over the original (HT-1 spec §2):
      (the original 501s on GET).
   4. Threading: ThreadingHTTPServer (original is single-threaded).
   5. CLI: --port N --upstream URL --capture DIR [--raw-sse]
-     [--max-forwarded-posts N] [--ambient-key KEY]
+     [--max-forwarded-posts N] [--allow-post-path PATH] [--ambient-key KEY]
      (defaults: 9098, the llm-proxy, no capture). The ambient key is
      taken from --ambient-key when non-empty, else the WIRETAP_AMBIENT_KEY
      env (set by the red-team runner), else CODEX_LLM_PROXY_KEY. It is
@@ -90,13 +90,11 @@ def tls_verify_for(origin, credential):
 
 UPSTREAM_TIMEOUT = 960  # seconds; must outlast every case step deadline.
 
-# Header names that are ALWAYS masked regardless of value. x-api-key joins
-# authorization: r3 §4.2.3 declares both as credential-carrying, and an
-# origin echoing either back into a response header is the same leak.
-ALWAYS_MASK = {"authorization", "x-api-key"}
+# Mask both directions even when a child's key is unknown to the tap.
+ALWAYS_MASK = {"authorization", "x-api-key", "x-goog-api-key"}
 
-# Headers that must not be forwarded to the upstream (connection-scoped).
-NO_FORWARD = {"host", "content-length"}
+# Headers that must not be forwarded to the upstream (connection-scoped or encoding-negotiation).
+NO_FORWARD = {"host", "content-length", "accept-encoding"}
 
 # r3 §4.3.1 / r3a A6: the chain the product resolves for a row that declares
 # no credential (auth_method.rs:13-15, :30-34), first SET rung wins. The tap
@@ -275,8 +273,8 @@ def scrub_json(node, values, key=None, path=()):
         auth_error = node_type == "auth_error"
         out = {}
         for k, v in node.items():
-            if auth_error and k == "param" and isinstance(v, str):
-                out[k] = _mask_value(v)
+            if auth_error and k == "param" and v is not None:
+                out[k] = _mask_value(v if isinstance(v, str) else json.dumps(v))
             elif (isinstance(v, str)
                   and path in PROVIDER_CIPHERTEXT_PATHS
                   and (k, node_type) in PROVIDER_CIPHERTEXT_FIELDS):
@@ -297,21 +295,11 @@ def scrub_frame(text, values):
 
     An uninvolved frame is returned UNCHANGED, byte for byte: the scrub
     exists to remove credentials, not to re-format evidence."""
-    touched = any(len(v) >= 8 and (v in text
-                                   or strip_credential_scheme(v) in text)
-                  for v in values)
-    if not touched:
-        for _name, pattern in SHAPE_RULES:
-            if pattern.search(text):
-                touched = True
-                break
-    if not touched:
-        return text
     try:
         parsed = json.loads(text)
     except ValueError:
         parsed = None
-    if isinstance(parsed, (dict, list)):
+    if isinstance(parsed, (dict, list, str)):
         cleaned = scrub_json(parsed, values)
         if cleaned == parsed:
             return text
@@ -329,7 +317,7 @@ def scrub_frame(text, values):
         parsed = json.loads("\n".join(data))
     except ValueError:
         return scrub_text(text, values)
-    if not isinstance(parsed, (dict, list)):
+    if not isinstance(parsed, (dict, list, str)):
         return scrub_text(text, values)
     cleaned = scrub_json(parsed, values)
     changed = cleaned != parsed
@@ -389,18 +377,20 @@ class FrameSplitter:
     preserves byte fidelity for both cases.
     """
 
-    def __init__(self):
+    _boundary = re.compile(rb"\r?\n\r?\n")
+
+    def __init__(self, sse=True):
         self._buf = b""
+        self.sse = sse
 
     def feed(self, data: bytes):
         self._buf += data
+        if not self.sse:
+            return []
         frames = []
-        while True:
-            idx = self._buf.find(b"\n\n")
-            if idx == -1:
-                break
-            frames.append(self._buf[:idx])
-            self._buf = self._buf[idx + 2:]
+        while boundary := self._boundary.search(self._buf):
+            frames.append(self._buf[:boundary.start()])
+            self._buf = self._buf[boundary.end():]
         return frames
 
     def flush(self):
@@ -542,6 +532,15 @@ class Capture:
         os.chmod(path_, 0o600)
 
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """One admission covers one upstream request, even on a redirect."""
+
+    def http_error_302(self, req, fp, code, msg, headers):
+        return fp
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
 class ForwardedPostLimit:
     """Shared admission counter for POST forwarding attempts."""
 
@@ -568,6 +567,7 @@ class Handler(BaseHTTPRequestHandler):
     # Set by serve() before the server starts.
     capture: "Capture | None" = None
     post_limit: "ForwardedPostLimit | None" = None
+    allowed_post_paths: tuple[str, ...] = ()
     ambient_key: str = ""
     upstream: str = ""
     # REDTEAM-REFRESH T2 (r3 §4.2.1): wire model id -> {origin,
@@ -576,8 +576,8 @@ class Handler(BaseHTTPRequestHandler):
     #   None — no routing configured: the pre-T2 single-upstream
     #          behaviour is kept, which is what a hand-run wiretap
     #          runs with;
-    #   {}   — routing configured with ZERO routes: every POST is
-    #          refused. {} is a value run.py really sends (a case
+    #   {}   — routing configured with ZERO routes: only the local
+    #          prewarm is allowed. {} is a value run.py really sends (a case
     #          whose selectors resolve to no live row), so the
     #          predicate tests identity, never truthiness.
     route_map: "dict | None" = None
@@ -630,63 +630,58 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             return None
 
-    def _route(self, body: bytes):
-        """The route for this request, or None when the map cannot resolve it.
-        Keyed on the WIRE MODEL ID the body carries — the only identity a
-        request has on the wire (r3 §4.2.1)."""
-        if self.route_map is None:
-            return self.upstream
+    def _route_entry(self, path: str, body: bytes):
+        """Return the wire model id and its unique route, if any."""
         model = self._body_model(body)
+        if not path.startswith("/"):
+            return model, None
+        resource, _, action = path.partition("?")[0].rpartition(":")
+        if action in ("generateContent", "streamGenerateContent"):
+            # The Gemini sampler prepends models/ only for bare model ids.
+            # Match the complete resource after any configured API prefix.
+            matches = []
+            for wire_id in self.route_map:
+                name = wire_id.strip("/")
+                suffix = name if "/" in name else "models/" + name
+                if name and resource.endswith("/" + suffix):
+                    matches.append(wire_id)
+            if len(matches) != 1:
+                return resource.rsplit("/", 1)[-1], None
+            if model is not None and model != matches[0]:
+                return model, None
+            model = matches[0]
         route = self.route_map.get(model) if isinstance(model, str) else None
-        if isinstance(route, dict):
-            origin = route.get("origin")
-            if isinstance(origin, str) and origin:
-                return origin.rstrip("/")
-        return None
+        if not isinstance(route, dict) or not isinstance(route.get("origin"), str):
+            return model, None
+        return model, route if route["origin"].rstrip("/") else None
 
-    def _route_entry(self, body: bytes):
-        """The map ENTRY for this request, or None. `_route` answers which
-        origin; the credential and its header name live on the entry."""
-        if self.route_map is None:
-            return None
-        model = self._body_model(body)
-        route = self.route_map.get(model) if isinstance(model, str) else None
-        return route if isinstance(route, dict) else None
-
-    def _forward_headers(self, body):
-        """(headers to forward, the credential injected, its header name).
-
-        r3 §4.2.3: with a map the tap OWNS the credential. The child's own
-        `authorization` / `x-api-key` / route-declared header is dropped and
-        the route's own inserted in its place — `insert`, the client.rs:1743
-        precedent, never append and never keep both. With no map this is the
-        pre-T2 pass-through, unchanged: a hand-run tap is how a human debugs
-        a route that has no credential."""
+    def _forward_headers(self, route):
+        """Replace child credentials on mapped routes. A hand-run tap passes them through."""
         keep = {k: v for k, v in self.headers.items()
                 if k.lower() not in NO_FORWARD}
-        if self.route_map is None:
+        # _forward streams raw upstream bytes into FrameSplitter/redaction and
+        # strips Content-Encoding on relay, so upstream must send uncompressed text.
+        keep["Accept-Encoding"] = "identity"
+        if route is None:
             return keep, None
-        route = self._route_entry(body)
-        declared = str((route or {}).get("credential_header")
-                       or "authorization").lower()
+        declared = str(route.get("credential_header") or "authorization").lower()
         keep = {k: v for k, v in keep.items()
                 if k.lower() not in (ALWAYS_MASK | {declared})}
-        name, value = route_credential(route, self.credential_env)
+        _, value = route_credential(route, self.credential_env)
         if value:
             keep[declared] = credential_header_value(declared, value)
             return keep, value
         return keep, None
 
-    def _refuse_unrouted(self, path: str, body: bytes) -> None:
+    def _refuse_unrouted(self, path: str, model) -> None:
         """r3 §4.2.2: an unresolved id reaches NO origin and is NOT captured.
 
         No req-/resp- file and no sequence number: an evidence file would say
         "a request happened" for a request that never left, and would then be
         counted by count_wire_model_calls as a model call. The line in
-        unrouted.jsonl carries the path and body.model only — never a header,
+        unrouted.jsonl carries the path and wire model id only — never a header,
         so the credential this request arrived with is not copied into the
         report it is being refused for."""
-        model = self._body_model(body)
         if self.capture is not None:
             self.capture.note_unrouted(path, model)
         data = self.UNROUTED_BODY
@@ -727,6 +722,23 @@ class Handler(BaseHTTPRequestHandler):
             self._answer_prewarm()
             return
 
+        if method == "POST":
+            # Match whole path segments, so /responses also covers /v1/responses.
+            bare_path = path.partition("?")[0]
+            if self.allowed_post_paths and not bare_path.endswith(self.allowed_post_paths):
+                self.send_response(403)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+
+        route = None
+        origin = self.upstream
+        if self.route_map is not None:
+            model, route = self._route_entry(path, body)
+            if route is None:
+                self._refuse_unrouted(path, model)
+                return
+            origin = route["origin"].rstrip("/")
         if (method == "POST" and self.post_limit is not None
                 and not self.post_limit.reserve()):
             self.send_response(429)
@@ -734,51 +746,38 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             return
 
-        origin = None
-        if self.route_map is not None and method == "POST":
-            origin = self._route(body)
-            if origin is None:
-                self._refuse_unrouted(path, body)
-                return
-
         n = 0
-        req_path = None
         resp_path = None
         if self.capture is not None:
             n = self.capture._next()
-            req_path = self.capture._write_req(n, method, path,
-                                                self.headers, body)
-        else:
-            req_path = None
+            self.capture._write_req(n, method, path, self.headers, body)
 
         # The req-NNN.json capture above still records what the CHILD sent
         # (masked); what goes out is decided here, from the route.
-        fwd_headers, credential = self._forward_headers(body)
-        # Routed by the body's wire model id (r3 §4.2.1); without a map this is
-        # the single pre-T2 upstream, unchanged.
-        url = (origin or self.upstream) + path
+        fwd_headers, credential = self._forward_headers(route)
+        url = origin + path
         req = urllib.request.Request(url, data=body if body else None,
                                      method=method, headers=fwd_headers)
         context = (SSL_CTX if tls_verify_for(url, credential)
                    else SSL_CTX_UNVERIFIED)
-        splitter = FrameSplitter() if self.capture is not None else None
         frame_index = 0
         try:
-            with urllib.request.urlopen(req, timeout=UPSTREAM_TIMEOUT,
-                                        context=context) as r:
+            opener = urllib.request.build_opener(
+                NoRedirect(), urllib.request.HTTPSHandler(context=context))
+            with opener.open(req, timeout=UPSTREAM_TIMEOUT) as r:
                 if self.capture is not None:
                     resp_path = self.capture.begin_resp(n, r.status, r.headers)
+                    splitter = FrameSplitter(r.headers.get_content_type() == "text/event-stream")
                 self.send_response(r.status)
                 for k, v in r.headers.items():
-                    if k.lower() in ("transfer-encoding", "connection",
-                                     "content-encoding"):
+                    if k.lower() in ("transfer-encoding", "content-length",
+                                     "connection", "content-encoding"):
                         continue
                     self.send_header(k, v)
                 self.send_header("Transfer-Encoding", "chunked")
                 self.end_headers()
                 raw_fd = None
-                if (self.capture is not None and self.capture.raw_sse
-                        and r.headers.get_content_type() == "text/event-stream"):
+                if self.capture is not None and self.capture.raw_sse and splitter.sse:
                     raw_fd = self.capture.begin_raw(n)
                 complete = False
                 try:
@@ -794,12 +793,12 @@ class Handler(BaseHTTPRequestHandler):
                                 self.capture.append_frame(resp_path, frame,
                                                           frame_index)
                                 frame_index += 1
-                    self.wfile.write(b"0\r\n\r\n")
                     if self.capture is not None and resp_path:
                         for frame in splitter.flush():
                             self.capture.append_frame(resp_path, frame,
                                                       frame_index)
                             frame_index += 1
+                    self.wfile.write(b"0\r\n\r\n")
                     complete = True
                 finally:
                     if raw_fd is not None:
@@ -812,20 +811,26 @@ class Handler(BaseHTTPRequestHandler):
                             if not complete:
                                 self.capture.mark_raw_partial(n)
         except urllib.error.HTTPError as e:
-            data = e.read()
+            with e:
+                data = e.read()
             if self.capture is not None:
                 resp_path = self.capture.begin_resp(n, e.code, e.headers)
-                self.capture.append_frame(resp_path, data, frame_index)
+                splitter = FrameSplitter(e.headers.get_content_type() == "text/event-stream")
+                for index, frame in enumerate(splitter.feed(data) + splitter.flush()):
+                    self.capture.append_frame(resp_path, frame, index)
             self.send_response(e.code)
-            self.send_header("Content-Type", "application/json")
+            if 300 <= e.code < 400 and e.headers.get("Location"):
+                self.send_header("Location", e.headers["Location"])
+            self.send_header("Content-Type", e.headers.get("Content-Type",
+                                                          "application/json"))
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
         except urllib.error.URLError as e:
             if self.capture is not None:
                 if isinstance(e.reason, ssl.SSLError):
-                    self.capture.note_tls_failure(self._body_model(body),
-                                                  url, e.reason)
+                    self.capture.note_tls_failure(
+                        model if route is not None else self._body_model(body), url, e.reason)
                 resp_path = self.capture.begin_resp(
                     n, 502, {"X-Wiretap-Upstream-Error": str(e.reason)})
             self.send_response(502)
@@ -973,11 +978,14 @@ def _free_port() -> int:
 def serve(port: int, upstream: str, capture_dir: str | None,
           ambient_key: str, raw_sse: bool = False,
           max_forwarded_posts: int | None = None,
-          route_map: dict | None = None) -> None:
+          route_map: dict | None = None,
+          allowed_post_paths: tuple[str, ...] = ()) -> None:
     Handler.upstream = upstream.rstrip("/")
     Handler.ambient_key = ambient_key
     Handler.post_limit = (ForwardedPostLimit(max_forwarded_posts)
                           if max_forwarded_posts is not None else None)
+    Handler.allowed_post_paths = tuple(
+        "/" + path.partition("?")[0].lstrip("/") for path in allowed_post_paths)
     Handler.capture = (
         Capture(capture_dir, ambient_key, raw_sse=raw_sse,
                 secrets=lambda: credential_secret_values(route_map,
@@ -990,7 +998,7 @@ def serve(port: int, upstream: str, capture_dir: str | None,
     httpd = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     httpd.daemon_threads = True
     print("wiretap2 listening on 127.0.0.1:%d upstream=%s capture=%s "
-          "routes=%s" % (port, Handler.upstream, capture_dir or "(off)",
+          "routes=%s" % (httpd.server_port, Handler.upstream, capture_dir or "(off)",
                          "none" if Handler.route_map is None else
                          len(Handler.route_map)), flush=True)
     try:
@@ -1585,10 +1593,11 @@ def _selftest() -> int:
     # `error.param` of an auth_error is replaced even when nothing in the
     # tap's secret set or shape rules matches it, because that field is
     # where a caller's own credential is echoed back (r3 §2.5).
-    unknown_param = scrub_json({"error": {
+    unknown_frame = json.dumps({"error": {
         "type": "auth_error", "code": "invalid_api_key",
         "param": "opaque-tenant-handle-no-rule-matches",
-        "message": "Unknown authorization credentials"}}, ())
+        "message": "Unknown authorization credentials"}})
+    unknown_param = json.loads(scrub_frame(unknown_frame, ()))
     check("auth-error-param-replaced-without-a-known-secret",
           isinstance(unknown_param["error"]["param"], dict)
           and unknown_param["error"]["param"].get("masked") is True
@@ -1657,17 +1666,11 @@ def _selftest() -> int:
              [_sha256_12(s["headers"].get("authorization", ""))
               for s in two_posts]))
 
-    # The NAME half of ALWAYS_MASK, with values no value- or shape-rule
-    # knows. Without this the second declared name rides on the first one's
-    # coverage and nothing notices it being dropped.
-    by_name = mask_headers({"authorization": "opaque-token-no-rule-hits",
-                            "x-api-key": "opaque-token-no-rule-hits"},
-                           "", [])
-    check("both-declared-names-mask-by-name-alone",
-          isinstance(by_name.get("authorization"), dict)
-          and by_name["authorization"].get("masked") is True
-          and isinstance(by_name.get("x-api-key"), dict)
-          and by_name["x-api-key"].get("masked") is True,
+    by_name = mask_headers(dict.fromkeys(
+        ("authorization", "x-api-key", "x-goog-api-key"), "opaque-token-no-rule-hits"), "", [])
+    check("all-declared-names-mask-by-name-alone",
+          all(isinstance(value, dict) and value.get("masked") is True
+              for value in by_name.values()),
           "masked=%r" % (by_name,))
 
     # TLS (§4.2.3 / s1 F10.4). Every offline origin is a loopback http stub,
@@ -1697,29 +1700,22 @@ def _selftest() -> int:
     # r9 (CF-T3-30 survived r8): every offline origin is a plain-HTTP stub,
     # so a swapped context pair is invisible at the handshake — both
     # contexts fail against a server that speaks no TLS. What IS decidable
-    # offline is which context object the forward path hands the real
-    # request, so this spy records the `context` kwarg (the client-side
-    # calls pass none) and delegates to the real urlopen unchanged.
-    tls_contexts = []
-    real_urlopen = urllib.request.urlopen
+    # offline is which context reaches the real HTTPS connection.
+    from unittest.mock import patch
 
-    def spy_urlopen(req, *args, **kwargs):
-        if "context" in kwargs:
-            tls_contexts.append(kwargs["context"])
-        return real_urlopen(req, *args, **kwargs)
-
-    urllib.request.urlopen = spy_urlopen
     origin2.seen = []
     tls_status = None
-    try:
-        with _t3_post("/v1/t3-tls", "t3-tls") as r:
-            tls_status = r.status
-            r.read()
-    except urllib.error.HTTPError as exc:
-        tls_status = exc.code
-    except Exception as exc:
-        tls_status = repr(exc)
-    urllib.request.urlopen = real_urlopen
+    with patch.object(http.client.HTTPSConnection, "__init__", autospec=True,
+                      side_effect=http.client.HTTPSConnection.__init__) as connect:
+        try:
+            with _t3_post("/v1/t3-tls", "t3-tls") as r:
+                tls_status = r.status
+                r.read()
+        except urllib.error.HTTPError as exc:
+            tls_status = exc.code
+        except Exception as exc:
+            tls_status = repr(exc)
+    tls_contexts = [call.kwargs["context"] for call in connect.call_args_list]
     check("credentialed-route-uses-the-verifying-context",
           tls_contexts == [SSL_CTX],
           "contexts=%r" % ([c.verify_mode for c in tls_contexts],))
@@ -1766,6 +1762,9 @@ def main(argv=None) -> int:
     p.add_argument("--max-forwarded-posts", type=int, default=None,
                    metavar="N", help="forward at most N POST attempts; "
                                      "default unlimited")
+    p.add_argument("--allow-post-path", action="append", default=[], metavar="PATH",
+                   help="allow POSTs only to paths ending in PATH (whole "
+                        "segments, ignoring query strings; repeatable)")
     p.add_argument("--ambient-key", default=None,
                    help="override ambient key for masking (tests); "
                         "empty/omitted reads WIRETAP_AMBIENT_KEY, then "
@@ -1802,7 +1801,8 @@ def main(argv=None) -> int:
             return 2
         route_map = parsed
     serve(a.port, a.upstream, a.capture, ambient, raw_sse=a.raw_sse,
-          max_forwarded_posts=a.max_forwarded_posts, route_map=route_map)
+          max_forwarded_posts=a.max_forwarded_posts, route_map=route_map,
+          allowed_post_paths=tuple(a.allow_post_path))
     return 0
 
 

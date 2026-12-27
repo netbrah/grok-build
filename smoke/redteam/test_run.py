@@ -4732,6 +4732,16 @@ class RetryDecisionTest(unittest.TestCase):
                           "backoff_s": 0,
                           "recheck_models": recheck}}
 
+    def test_unmapped_recheck_never_probes_the_default_origin(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            wire = _retry_capture(tmp, "m-x", 404)
+            with unittest.mock.patch.object(run, "recheck_models_available") as probe:
+                retry, _, _ = run._retry_decision(
+                    self._case(), wire, "m-x", 1, 1, "http://127.0.0.1:9",
+                    ambient_key="local-canary", route_ctx={"route_map": {}})
+            probe.assert_not_called()
+            self.assertFalse(retry)
+
     def test_404_present_retries(self):
         tmp = tempfile.mkdtemp(prefix="rt-r1-")
         self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
@@ -4739,7 +4749,7 @@ class RetryDecisionTest(unittest.TestCase):
         calls = []
         self._orig = run.recheck_models_available
         run.recheck_models_available = \
-            lambda upstream, model, key: (calls.append(1), True)[1]
+            lambda upstream, model, key, header: (calls.append(1), True)[1]
         try:
             ok, reason, recheck = run._retry_decision(
                 self._case(), wire, "m-x", attempt=1, max_attempts=1,
@@ -7822,6 +7832,7 @@ class _T3AuthErrorUpstreamHandler(_RecordingUpstreamHandler):
         self._record("POST")
         param = "Bearer " + (os.environ.get(self.ECHO_NAME) or "")
         body = json.dumps({
+            "echo": param,
             "error": {"message": "Unknown authorization credentials",
                       "type": "auth_error",
                       "code": "invalid_api_key",
@@ -8298,17 +8309,15 @@ class T3AssertionHygieneTest(unittest.TestCase):
         """RR-7 F-1 arm (a), behaviourally: when the ambient-key rule IS
         violated, the failure must stay legible without publishing a value.
 
-        The violation is forced the way CF-T3-20 forced it — the route resolves
-        to `None`, so the recheck authenticates with the ambient key — but in
-        memory, by shadowing `run._route_for_model`, so no product byte moves."""
-        real = run._route_for_model
+        Inject the wrong key at the catalog request boundary. An unmapped
+        request would now stop before making that request."""
+        real = run.recheck_models_available
 
-        def blind(route_ctx, model):
-            wire_id, _route = real(route_ctx, model)
-            return wire_id, None
+        def wrong_key(origin, model, credential, header):
+            return real(origin, model, RecheckRouteTest.AMBIENT_CANARY, header)
 
-        run._route_for_model = blind
-        self.addCleanup(setattr, run, "_route_for_model", real)
+        run.recheck_models_available = wrong_key
+        self.addCleanup(setattr, run, "recheck_models_available", real)
         _text, result = self._run_suite_text(unittest.TestSuite([
             RecheckRouteTest(
                 "test_ambient_key_rides_only_when_it_is_the_routes_credential")
@@ -8583,9 +8592,7 @@ class ResponseBodyScrubTest(unittest.TestCase):
             "an auth_error's error.param is replaced whole "
             "(§4.4.1 rule 3)")
 
-    def test_placeholder_value_is_not_scrubbed(self):
-        """R2-4: the documented placeholder is passed to the route that needs
-        it and matched by NEITHER the scrub nor the sweep."""
+    def test_placeholder_is_excluded_from_literal_but_not_field_masking(self):
         plant = _t3_env_plant("GROK_DIRECT_PLACEHOLDER_KEY")
         cfg = '''base_url = "%(a)s/v1"
 models_base_url = "%(a)s/v1"
@@ -8601,12 +8608,16 @@ env_key = "GROK_DIRECT_PLACEHOLDER_KEY"
         row, wire_dir = self._run_403("ph", cfg,
                                       "GROK_DIRECT_PLACEHOLDER_KEY")
         self.assertEqual(row["status"], "PASS")
-        joined = _t3_capture_texts(wire_dir)
-        _t3_assert_present(self, joined,
-                           "GROK_DIRECT_PLACEHOLDER_KEY-plant", plant,
-                           "a placeholder value scrubbed out of the "
-                           "capture would make every real run's "
-                           "sweep unpassable (R2-4)")
+        with open(os.path.join(wire_dir, "resp-001.jsonl")) as fh:
+            next(fh)
+            body = json.loads(json.loads(next(fh))["frame"])
+        _t3_assert_value(self, body["echo"], "Bearer " + plant,
+                         "placeholder excluded from literal matching")
+        _t3_assert_value(self, body["error"]["param"],
+                         {"masked": True,
+                          "sha256_12": run.sha256_12("Bearer " + plant),
+                          "len": len("Bearer " + plant)},
+                         "auth_error.param is always masked")
 
 
 class SweepLiteralSetTest(unittest.TestCase):
@@ -8763,10 +8774,11 @@ class SweepExitStatusTest(unittest.TestCase):
     def test_planted_hit_sets_the_exit_code_and_the_persisted_verdict(self):
         tmp = tempfile.mkdtemp(prefix="rt-t3-exit-")
         self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
-        self.assertEqual(run.run_verdict_code(bad=0, sweep_hits=1), 1,
+        code = run.run_verdict_code(bad=0, sweep_hits=1)
+        self.assertEqual(code, 1,
                          "a run that leaks a credential may not exit 0")
         run.persist_run_verdict(tmp, self._rows("PASS"), sweep_hits=1,
-                               code=1)
+                                code=code)
         path = os.path.join(tmp, "run-verdict.json")
         doc = json.load(open(path))
         self.assertEqual(set(doc), self.VERDICT_KEYS,
@@ -8798,10 +8810,13 @@ class SweepExitStatusTest(unittest.TestCase):
                          "the leak is in the report file, which the run-dir "
                          "pass already sees only because both live here")
         self.assertGreaterEqual(rep_hits, 1)
-        run.persist_run_verdict(out, self._rows("PASS"),
-                                sweep_hits=run_dir_hits + rep_hits, code=1)
+        hits = run_dir_hits + rep_hits
+        code = run.run_verdict_code(bad=0, sweep_hits=hits)
+        self.assertNotEqual(code, 0)
+        run.persist_run_verdict(out, self._rows("PASS"), sweep_hits=hits, code=code)
         doc = json.load(open(os.path.join(out, "run-verdict.json")))
         self.assertEqual(set(doc), self.VERDICT_KEYS)
+        self.assertEqual(doc["exit_code"], code)
         self.assertGreater(doc["sweep_hits"], 0,
                            "a verdict written at write_report time would "
                            "record 0 for exactly the --daemon caller that "
@@ -9099,7 +9114,7 @@ class RecheckRouteTest(unittest.TestCase):
     AMBIENT_CANARY = "synthetic-ambient-canary-DO-NOT-FORWARD"
 
     def _fixture(self, handler=None, ambient_key="", row_name="row-alias",
-                 env_key="WIRETAP_T2_KEY_X"):
+                 env_key="WIRETAP_T2_KEY_X", auth_scheme="bearer"):
         tmp = tempfile.mkdtemp(prefix="rt-t3-recheck-")
         self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
         _t2_env_guard(self)
@@ -9107,6 +9122,8 @@ class RecheckRouteTest(unittest.TestCase):
         self.addCleanup(srv.shutdown)
         live = _write_fake_live_home(tmp, upstream, row_name=row_name,
                                      env_key=env_key)
+        with open(os.path.join(live, "config.toml"), "a") as cfg:
+            cfg.write(f'\nauth_scheme = "{auth_scheme}"\n')
         fake_bin = _write_fake_binary(tmp, upstream, model="m-x")
         out = os.path.join(tmp, "report")
         os.makedirs(out)
@@ -9131,6 +9148,16 @@ class RecheckRouteTest(unittest.TestCase):
                 if r["method"] == "GET" and r["path"].startswith("/v1/models")]
         posts = [r for r in srv.requests if r["method"] == "POST"]
         return row, srv, gets, posts
+
+    def test_native_key_header_is_preserved_on_recheck(self):
+        row, _, gets, posts = self._fixture(auth_scheme="x_api_key")
+        self.assertEqual(row["status"], "PASS")
+        self.assertEqual(len(gets), 1)
+        for request in posts + gets:
+            _t3_assert_value(self, request["headers"].get("x-api-key"),
+                             "synthetic-plant-wiretap_t2_key_x-value",
+                             "native auth for the turn and the recheck")
+            self.assertNotIn("authorization", list(request["headers"]))
 
     def test_route_listing_the_wire_id_gives_the_retry(self):
         """The row is named `row-alias` and sends `m-x`. The route's catalog
@@ -11730,7 +11757,7 @@ class ToolSubprocessHomeE2ETest(unittest.TestCase):
     environment, so the test would be vacuous — the non-vacuity leg below is
     therefore asserted BEFORE the findings are collected."""
 
-    def _run_case_with_probe(self):
+    def _run_case_with_probe(self, allow_always_approve=False):
         """`run_case` with F-A′ active, the plants installed, and F-D′'s record.
 
         Returns (row, launches, record) where `record` is the json object the fake
@@ -11751,6 +11778,7 @@ class ToolSubprocessHomeE2ETest(unittest.TestCase):
                                       tool_probe_record=record)
         launches = _spy_binary_launches(self, fake_bin)
         args, _out = _t2_case_args(tmp, live, fake_bin)
+        args.allow_always_approve = allow_always_approve
         case = {"id": "RT-H2U2-H2", "title": "tool subprocess home",
                 "driver": "headless", "model": "row-h2u2",
                 "steps": [{"op": "turn", "prompt": "ping"}],
@@ -11834,6 +11862,12 @@ class ToolSubprocessHomeE2ETest(unittest.TestCase):
             "a tool subprocess reached the runner HOME or did not land on the "
             "scratch user home; failing cells: %s" % ";".join(violations))
 
+    def test_explicit_headless_approval_keeps_home_hermetic(self):
+        _, launches, _ = self._run_case_with_probe(allow_always_approve=True)
+        self.assertEqual(len(launches), 1)
+        self.assertEqual(launches[0]["argv"].count("--always-approve"), 1)
+        self.assertTrue(launches[0]["home_is_scratch"])
+
     def test_both_launch_sites_carry_the_home_pin(self):
         """T-8 (I-2 at both sites): the headless launch that T-7's case took, and
         the ACP launch, each hand the binary a `HOME` equal to the scratch user
@@ -11847,6 +11881,7 @@ class ToolSubprocessHomeE2ETest(unittest.TestCase):
         self.assertEqual(len(launches), 1,
                          "one headless launch of the binary is expected, got %d"
                          % len(launches))
+        self.assertEqual(launches[0]["argv"].count("--always-approve"), 0)
         acp = self._acp_launch()
         violations = []
         for label, launch in (("headless", launches[0]), ("acp", acp)):

@@ -21,7 +21,7 @@ ACP-stdio mode (`grok agent stdio`, RECON-pinned NDJSON-RPC framing).
 
 Usage:
   python3 smoke/redteam/run.py [case-id ...] [--budget N] [--no-wirecap]
-                               [--rows a,b] [--keep-home]
+                               [--rows a,b] [--keep-home] [--allow-always-approve]
   python3 smoke/redteam/run.py --selftest
 
 --selftest runs the offline gate (apex-ayl.22 D-1/D-2): the check_schema
@@ -167,8 +167,8 @@ def credential_surface(rows):
                                if n in SWEEP_EXCLUDED_NAMES]}
 
 
-def literal_sweep_values(env=None):
-    """The VALUES the §4.4 rules match, in LITERAL_SWEEP_NAMES order.
+def literal_sweep_values(env=None, sweep_names=()):
+    """Standard values followed by the credentials declared by this run.
 
     An unset name contributes nothing (r3a A5: absent is a state, not a
     failure) and an excluded name never appears (R2-4). This function never
@@ -176,7 +176,9 @@ def literal_sweep_values(env=None):
     use the list for in-memory matching only, which is what keeps RR-2 true
     while the sweep still matches the real deployment's keys."""
     env = os.environ if env is None else env
-    return [env[n] for n in LITERAL_SWEEP_NAMES
+    custom = sorted(set(sweep_names).difference(LITERAL_SWEEP_NAMES))
+    names = (*LITERAL_SWEEP_NAMES, *custom)
+    return [env[n] for n in names
             if n not in SWEEP_EXCLUDED_NAMES and env.get(n)]
 
 
@@ -420,6 +422,12 @@ def log(msg: str) -> None:
     print("[%s] %s" % (time.strftime("%H:%M:%S"), msg), flush=True)
 
 
+def redaction_values(sweep_names=()):
+    values = literal_sweep_values(sweep_names=sweep_names)
+    return sorted(set(values) | {strip_credential_scheme(v) for v in values},
+                  key=len, reverse=True)
+
+
 def redact(text: str, secrets) -> str:
     for s in secrets:
         if s:
@@ -487,15 +495,16 @@ class _AcpLogRedactor:
     on flush() (it may still complete into a scrub target on the next
     chunk); it is written (scrubbed best-effort) only on close()."""
 
-    def __init__(self, fh):
+    def __init__(self, fh, secrets=()):
         self._fh = fh
+        self._secrets = secrets
         self._buf = ""
 
     def write(self, text):
         self._buf += text
         while "\n" in self._buf:
             line, self._buf = self._buf.split("\n", 1)
-            self._fh.write(redact_mcp_env_values(line + "\n"))
+            self._fh.write(redact(redact_mcp_env_values(line + "\n"), self._secrets))
 
     def flush(self):
         # Underlying buffer only — never emit the pending partial line.
@@ -504,7 +513,7 @@ class _AcpLogRedactor:
     def close(self):
         try:
             if self._buf:
-                self._fh.write(redact_mcp_env_values(self._buf))
+                self._fh.write(redact(redact_mcp_env_values(self._buf), self._secrets))
             self._fh.flush()
         finally:
             self._fh.close()
@@ -520,159 +529,141 @@ def read_live_config(live_home: str) -> str:
         return fh.read()
 
 
-def live_upstream(live_home: str) -> str:
-    cfg = read_live_config(live_home)
-    m = re.search(r'^models_base_url\s*=\s*"([^"]+)"', cfg, re.M)
-    if m:
-        base = m.group(1).rstrip("/")
-        # The wiretap appends the full route path grok issues against
-        # models_base_url (/v1/<route>), so the origin it forwards to
-        # must NOT already end in /v1 (else: https://host/v1/v1/<route>
-        # -> 403 "Route is blocked").
-        if base.endswith("/v1"):
-            base = base[:-3]
-        return base
-    return DEFAULT_UPSTREAM
+class RouteConfigError(ValueError):
+    """A config cannot be routed safely. Messages must omit config values."""
+
+
+def _route_config(text):
+    try:
+        return tomllib.loads(text)
+    except tomllib.TOMLDecodeError:
+        raise RouteConfigError("invalid route config TOML") from None
+
+
+def _route_table(value):
+    if not isinstance(value, dict):
+        raise RouteConfigError("expected a route config table")
+    return value
+
+
+def _default_base_url(config):
+    endpoints = _route_table(config.get("endpoints", {}))
+    for key in ("models_base_url", "base_url"):
+        if key in endpoints:
+            return endpoints[key]
+        if key in config:
+            return config[key]
+    return None
+
+
+def _split_base_url(base):
+    """The wiretap forwards the child's entire path, including API version."""
+    if isinstance(base, str) and not re.search(r"[\s\\\x00-\x1f]", base):
+        try:
+            url = urllib.parse.urlsplit(base)
+            if (url.scheme in ("http", "https") and url.hostname
+                    and url.username is None and not url.query and not url.fragment
+                    and url.port != 0):
+                return url
+        except ValueError:
+            pass
+    raise RouteConfigError("invalid route base URL")
 
 
 def _origin_from_base_url(base) -> str:
-    """REDTEAM-REFRESH T2 (r3 §4.2.1): the origin (scheme://host[:port]) a
-    base_url value points at.
-
-    The wiretap appends the full route path the client issues against
-    base_url (/v1/<route>), so an origin must NOT already end in /v1 — the
-    same rule live_upstream applies to the deployment default, shared here so
-    a row and the default are reduced identically."""
-    base = (base or "").strip().rstrip("/")
-    if base.endswith("/v1"):
-        base = base[:-3]
-    return base.rstrip("/")
+    url = _split_base_url(base)
+    return f"{url.scheme}://{url.netloc}"
 
 
 def hermetic_default_origin(cfg_text) -> str:
-    """The origin a row with no base_url of its own inherits: the config's
-    models_base_url, else base_url, else the deployment default."""
-    for key in ("models_base_url", "base_url"):
-        m = re.search(r'^%s\s*=\s*"([^"]*)"' % key, cfg_text or "", re.M)
-        if m and m.group(1).strip():
-            return _origin_from_base_url(m.group(1))
-    return DEFAULT_UPSTREAM
+    base = _default_base_url(_route_config(cfg_text))
+    return _origin_from_base_url(base) if base is not None else DEFAULT_UPSTREAM
 
 
-def _model_section(header):
-    """Split a TOML header body into (model_id, sub_table).
+def live_upstream(live_home: str) -> str:
+    return hermetic_default_origin(read_live_config(live_home))
 
-    A ROW is `[model."<id>"]` or its bare-key twin `[model.<id>]` — the
-    live config uses both (3 of its 18 rows are bare) and api_backend_for_model
-    has always read both, so a row parser that accepts only the quoted spelling
-    silently drops those rows. `[...<id>.<sub>]` is a sub-table
-    (env_http_headers, extra_headers, reasoning_efforts, supported_efforts) and
-    must never be mistaken for a row; `[[...]]` is an array of tables and is
-    never a row. A TOML bare key holds no '.', so the first '.' after the row
-    name opens the sub-table."""
-    if not header.startswith("model."):
-        return (None, None)
-    rest = header[len("model."):]
-    if not rest:
-        return (None, None)
-    if rest[0] in "\"'":
-        end = rest.find(rest[0], 1)
-        if end < 0:
-            return (None, None)
-        return (rest[1:end], rest[end + 1:].lstrip(".") or None)
-    name, _, sub = rest.partition(".")
-    if not name:
-        return (None, None)
-    return (name, sub or None)
+
+def _loopback_config(text, port):
+    """Keep paths on the child side. Verify every edit against parsed TOML."""
+    config = _route_config(text)
+    loopback = f"http://127.0.0.1:{port}"
+    models = _route_table(config.get("model", {}))
+    replacements = {}
+    for table in (config, config.get("endpoints", {}), *models.values()):
+        _route_table(table)
+        for key in ("base_url", "models_base_url"):
+            if key in table:
+                base = table[key]
+                path = _split_base_url(base).path.rstrip("/")
+                table[key] = loopback + path
+                replacements[base] = table[key]
+
+    def replace(match):
+        value = _route_config("url = " + match["value"])["url"]
+        if value not in replacements:
+            return match[0]
+        return match["key"] + json.dumps(replacements[value], ensure_ascii=False)
+
+    # tomllib has no writer. Cover bare, quoted, dotted and inline assignments.
+    edited = re.sub(
+        r'''(?m)(?P<key>(?:^|(?<=[.,{]))[ \t]*'''
+        r'''["']?(?:models_)?base_url["']?[ \t]*=[ \t]*)'''
+        r'''(?P<value>"(?:[^"\\\n]|\\.)*"|'[^'\n]*')''', replace, text)
+    if _route_config(edited) != config:
+        raise RouteConfigError("cannot safely rewrite route URLs to loopback")
+    return edited, _default_base_url(config) or loopback + "/v1"
+
+
+_AUTH_HEADERS = {
+    "bearer": "authorization",
+    "x_api_key": "x-api-key",
+    "x_goog_api_key": "x-goog-api-key",
+    "x-api-key": "x-api-key",
+    "x-goog-api-key": "x-goog-api-key",
+}
 
 
 def derive_row_routes(cfg_text, default_origin):
-    """REDTEAM-REFRESH T2 (r3 §4.2.1) — the per-row route table.
+    """Bind each wire ID, origin and credential name within one TOML table.
 
-    One line scan, no TOML dependency (the L18 discipline the runner already
-    follows in api_backend_for_model). Each `[model."<id>"]` row contributes:
-
-      * `origin` — its own base_url, else `default_origin` (a row that
-        declares none inherits the config default exactly as the product
-        resolves it);
-      * `wire_model_id` — its `model` field, else the row name. THE MAP IS
-        KEYED ON THIS, not the row name: the wire carries the model id, and
-        two rows may answer to one id (r3 §4.2.1);
-      * the credential that row authenticates with, as a VARIABLE NAME and a
-        header name — never a value. env_http_headers' insert wins because
-        that insert runs before the auth-header one (client.rs:2198 -> :1743);
-        else the row's env_key; else None, meaning the product fallback chain
-        (auth_method.rs:13-15, :30-34), whose rung T2 must not guess (r3
-        §4.2.1: the chain's answer depends on the process env).
-
-    Returns a list in config order."""
-    rows = {}
-
-    def row(name):
-        if name not in rows:
-            rows[name] = {"row_name": name, "wire_model_id": name,
-                          "base_url": None, "env_key": None,
-                          "auth_scheme": None, "credential_variable": None,
-                          "credential_header": None}
-        return rows[name]
-
-    current = None        # row named by a [model."<id>"] header
-    current_hdr = None    # row whose [model."<id>".env_http_headers] this is
-    for raw in (cfg_text or "").splitlines():
-        line_text = raw.strip()
-        if not line_text or line_text.startswith("#"):
-            continue
-        if line_text.startswith("[") and line_text.endswith("]"):
-            name, sub = _model_section(line_text[1:-1].strip())
-            current = current_hdr = None
-            if name is not None and sub is None:
-                current = name
-                row(name)
-            elif name is not None and sub == "env_http_headers":
-                current_hdr = name
-            continue
-        if "=" not in line_text:
-            continue
-        key, val = line_text.split("=", 1)
-        key = key.strip().strip('"\'')
-        val = val.strip().strip('"\'')
-        if current_hdr is not None:
-            r = row(current_hdr)
-            if r["credential_variable"] is None and key and val:
-                r["credential_variable"] = val
-                r["credential_header"] = key.lower()
-            continue
-        if current is None:
-            continue
-        r = row(current)
-        if key == "base_url":
-            r["base_url"] = val
-        elif key == "model":
-            r["wire_model_id"] = val or r["row_name"]
-        elif key == "env_key":
-            r["env_key"] = val
-        elif key == "auth_scheme":
-            r["auth_scheme"] = val
-    out = []
-    for name in rows:
-        r = rows[name]
-        if r["credential_variable"] is None:
-            r["credential_variable"] = r["env_key"]
-            r["credential_header"] = ("x-api-key"
-                                      if r["auth_scheme"] == "x-api-key"
-                                      else "authorization")
-        out.append({"row_name": name,
-                    "wire_model_id": r["wire_model_id"],
-                    "origin": (_origin_from_base_url(r["base_url"])
-                               if r["base_url"] else default_origin),
-                    "credential_variable": r["credential_variable"],
-                    "credential_header": r["credential_header"],
-                    # T3 (r3a A5): a row whose env_http_headers wins still
-                    # declares an env_key, and BOTH are credential rungs the
-                    # sweep must cover. The route map keeps using
-                    # credential_variable alone (r3 §4.2.1).
-                    "env_key": r["env_key"]})
-    return out
+    An explicit header wins over env_key. Keep both names for the credential
+    sweep. A missing credential uses the product fallback chain at runtime.
+    """
+    models = _route_table(_route_config(cfg_text).get("model", {}))
+    rows = []
+    for name, model in models.items():
+        row = _route_table(model)
+        wire_id = row.get("model", name)
+        if (not name.strip() or not isinstance(wire_id, str)
+                or not wire_id.strip()):
+            raise RouteConfigError("invalid model ID")
+        origin = (_origin_from_base_url(row["base_url"])
+                  if "base_url" in row else default_origin)
+        scheme = row.get("auth_scheme", "bearer")
+        if not isinstance(scheme, str) or scheme not in _AUTH_HEADERS:
+            raise RouteConfigError("unsupported route auth_scheme")
+        header = _AUTH_HEADERS[scheme]
+        env_key = row.get("env_key")
+        if isinstance(env_key, list) and len(env_key) == 1:
+            env_key = env_key[0]
+        variable = env_key
+        headers = _route_table(row.get("env_http_headers", {}))
+        if headers:
+            if len(headers) != 1:
+                raise RouteConfigError("ambiguous route env_http_headers")
+            header, variable = next(iter(headers.items()))
+            header = header.lower()
+            if not re.fullmatch(r"[a-z0-9_-]+", header):
+                raise RouteConfigError("invalid route credential header")
+        for key in (env_key, variable):
+            if key is not None and not (
+                    isinstance(key, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key)):
+                raise RouteConfigError("expected one credential variable name")
+        rows.append({"row_name": name, "wire_model_id": wire_id,
+                     "origin": origin, "credential_variable": variable,
+                     "credential_header": header, "env_key": env_key})
+    return rows
 
 
 UNROUTED_FILE = "unrouted.jsonl"
@@ -817,9 +808,12 @@ def _toml_scalar(v) -> str:
 def _split_toml_dotted(name: str):
     """Split a TOML dotted key/section respecting quoted parts:
     `model."qwen3.8-27b"` -> ['model', 'qwen3.8-27b']."""
-    parts = re.split(r'\.(?=(?:[^"]*"[^"]*")*[^"]*$)', name)
-    return [p.strip().strip('"') if p.strip().startswith('"')
-            else p.strip() for p in parts]
+    node = _route_config(name + " = true")
+    parts = []
+    while isinstance(node, dict) and node:
+        key, node = next(iter(node.items()))
+        parts.append(key)
+    return parts
 
 
 def _header_name(parts) -> str:
@@ -867,7 +861,9 @@ def _apply_config_patch(cfg_text: str, patch: dict) -> str:
             raise ValueError("config_patch key needs section+field: %r"
                              % key)
         section_parts, field = parts[:-1], parts[-1]
-        header_re = re.compile(r'^\[(?P<name>[^\]]+)\]\s*$')
+        if not cfg_text.endswith("\n"):
+            cfg_text += "\n"
+        header_re = re.compile(r'^\s*\[(?P<name>.+?)\]\s*(?:#.*)?$')
         lines = cfg_text.splitlines(keepends=True)
         section_bounds = []
         for i, ln in enumerate(lines):
@@ -876,13 +872,12 @@ def _apply_config_patch(cfg_text: str, patch: dict) -> str:
                 section_bounds.append((i, m.group("name").strip()))
         target = None
         for i, name in section_bounds:
-            if _split_toml_dotted(name) == section_parts:
+            if (not name.startswith("[")
+                    and _split_toml_dotted(name) == section_parts):
                 target = i
                 break
         line = "%s = %s\n" % (field, _toml_scalar(value))
         if target is None:
-            if not cfg_text.endswith("\n"):
-                cfg_text += "\n"
             cfg_text += ("\n[%s]\n%s" % (_header_name(section_parts),
                                            line))
         else:
@@ -891,7 +886,8 @@ def _apply_config_patch(cfg_text: str, patch: dict) -> str:
                 if i > target:
                     end = i
                     break
-            key_re = re.compile(r"^%s\s*=" % re.escape(field))
+            key_re = re.compile(r"""^(?:{0}|"{0}"|'{0}')\s*=""".format(
+                re.escape(field)))
             replaced = False
             for i in range(target + 1, end):
                 if key_re.match(lines[i].strip()):
@@ -899,17 +895,7 @@ def _apply_config_patch(cfg_text: str, patch: dict) -> str:
                     replaced = True
                     break
             if not replaced:
-                # SWEEPFIX-64: find the first subtable header of any
-                # kind in the span — the parent's direct content ends
-                # there (any header, including [[...]] array-of-tables,
-                # ends the current table's key region in TOML).
-                subtable_re = re.compile(
-                    r"^\[([^\]]+)\]\s*$|^\[\[([^\]]+)\]\]\s*$")
                 insert_at = end
-                for i in range(target + 1, end):
-                    if subtable_re.match(lines[i]):
-                        insert_at = i
-                        break
                 while (insert_at > target + 1
                        and lines[insert_at - 1].strip() == ""):
                     insert_at -= 1
@@ -1078,13 +1064,9 @@ class HermeticHome:
         # this item exists to enforce is gone.
         self.route_cfg = cfg
         self.default_origin = hermetic_default_origin(cfg)
+        cache_base = None
         if wire_port:
-            proxy_base = "http://127.0.0.1:%d/v1" % wire_port
-            cfg = re.sub(r'^base_url\s*=\s*"[^"]*"',
-                         'base_url = "%s"' % proxy_base, cfg, flags=re.M)
-            cfg = re.sub(r'^models_base_url\s*=\s*"[^"]*"',
-                         'models_base_url = "%s"' % proxy_base, cfg,
-                         flags=re.M)
+            cfg, cache_base = _loopback_config(cfg, wire_port)
         with open(os.path.join(self.home, "config.toml"), "w") as fh:
             fh.write(cfg)
         cache_src = os.path.join(live_home, "models_cache.json")
@@ -1094,7 +1076,7 @@ class HermeticHome:
             # sections and catalog models (qwen3.8-27b) are "unknown id".
             cache_path = os.path.join(self.home, "models_cache.json")
             shutil.copy(cache_src, cache_path)
-            _align_models_cache(cache_path, wire_port)
+            _align_models_cache(cache_path, cache_base)
         if not keep:
             pass  # cleanup via caller (tempdir)
         self.keep = keep
@@ -1223,7 +1205,7 @@ class HermeticHome:
         return (out, sorted(set(causes)))
 
 
-def _align_models_cache(cache_path: str, wire_port) -> None:
+def _align_models_cache(cache_path: str, cache_base) -> None:
     """Align the copied live catalog cache to the hermetic scope.
 
     The cache scope gate (remote_config/cache.rs try_load_fresh) checks
@@ -1246,8 +1228,8 @@ def _align_models_cache(cache_path: str, wire_port) -> None:
         return
     cache["renewed_at"] = datetime.now(timezone.utc).strftime(
         "%Y-%m-%dT%H:%M:%S.%fZ")
-    if wire_port:
-        cache["origin"] = "http://127.0.0.1:%d/v1/models" % wire_port
+    if cache_base:
+        cache["origin"] = cache_base + "/models"
     xai_key = os.environ.get("XAI_API_KEY", "")
     if xai_key:
         import hashlib
@@ -1525,9 +1507,12 @@ def run_headless_turn(bin_path, home, cwd, model, prompt, resume_sid,
                       output_format="streaming-json", extra_args=None,
                       timeout_s=300, kill_after_s=None,
                       capture_dir=None, extra_unset=None,
-                      credential_names=None):
+                      credential_names=None, allow_always_approve=False,
+                      sweep_names=()):
     args = [bin_path, "-m", model, "-p", prompt,
-            "--output-format", output_format, "--always-approve"]
+            "--output-format", output_format]
+    if allow_always_approve:
+        args.append("--always-approve")
     if resume_sid:
         args += ["--resume", resume_sid]
     args += extra_args or []
@@ -1573,7 +1558,8 @@ def run_headless_turn(bin_path, home, cwd, model, prompt, resume_sid,
         seq = len(globmod.glob(os.path.join(capture_dir, "stdout.ndjson.*")))
         with open(os.path.join(capture_dir, "stdout.ndjson.%d" % seq),
                   "w") as fh:
-            fh.write(r.stdout)
+            secrets = redaction_values(sweep_names or credential_names or ())
+            fh.write(redact(r.stdout, secrets))
     fmt = "streaming-messages-json" if output_format == \
         "streaming-messages-json" else output_format
     r.events = parse_ndjson(r.stdout) if output_format.startswith(
@@ -1595,12 +1581,10 @@ def count_wire_model_calls(capture_dir: str) -> int:
                 d = json.load(fh)
         except Exception:
             continue
-        # apex-ayl.22 D-9 (G1): the cc wire counts too — a
-        # /v1/chat/completions exchange is a model call.
-        if d.get("method") == "POST" and \
-                (d.get("path", "").endswith("/responses") or
-                 d.get("path", "").endswith("/messages") or
-                 d.get("path", "").endswith("/chat/completions")):
+        path = d.get("path", "").partition("?")[0]
+        if d.get("method") == "POST" and path.endswith((
+                "/responses", "/messages", "/chat/completions",
+                ":generateContent", ":streamGenerateContent")):
             n += 1
     return n
 
@@ -1674,7 +1658,7 @@ class AcpSession:
                  timeout_s=180, init_timeout_s=None,
                  set_model_timeout_s=None, extra_unset=None,
                  load_first_sid=None, env=None,
-                 credential_names=None):
+                 credential_names=None, sweep_names=()):
         self.env = dict(env) if env is not None else None
         self.bin_path = bin_path
         self.home = home
@@ -1706,7 +1690,8 @@ class AcpSession:
         # session/new entry (non-cell cases).
         self.load_first_sid = load_first_sid
         self.load_result = None
-        self.log = _AcpLogRedactor(open(log_path, "w"))
+        secrets = redaction_values(sweep_names or credential_names or ())
+        self.log = _AcpLogRedactor(open(log_path, "w"), secrets)
         self.updates = []  # all session/update params, in order
         # apex-ayl.28: promptIds already consumed as a turn completion,
         # for the lifetime of this session. A completion notification
@@ -3063,40 +3048,11 @@ WIRE_PATHS = {"responses": "/v1/responses",
 
 
 def api_backend_for_model(config_text, model_id):
-    """apex-ayl.22 D-9 (G2): the 3-way config authority — per model id,
-    [model."<id>"] api_backend wins; else [endpoints]
-    default_api_backend; else "responses". Minimal TOML line scan (no
-    toml dependency — L18 discipline). Read-only: live-config drift is
-    recorded, never edited (S-7)."""
-    backend = None
-    default = "responses"
-    current_section = None
-    current_model = None
-    for raw in (config_text or "").splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#"):
-            continue
-        if line.startswith("[") and line.endswith("]"):
-            current_section = line[1:-1].strip()
-            current_model = None
-            if current_section.startswith("model."):
-                rest = current_section[len("model."):]
-                if len(rest) >= 2 and rest[0] in "\"'" \
-                        and rest.endswith(rest[0]):
-                    rest = rest[1:-1]
-                current_model = rest
-            continue
-        if "=" not in line:
-            continue
-        key, val = line.split("=", 1)
-        key = key.strip()
-        val = val.strip().strip("\"'")
-        if key == "api_backend" and current_model == model_id:
-            backend = val
-        elif key == "default_api_backend" \
-                and current_section == "endpoints":
-            default = val
-    return backend if backend is not None else default
+    config = _route_config(config_text or "")
+    models = _route_table(config.get("model", {}))
+    row = _route_table(models.get(model_id, {}))
+    endpoints = _route_table(config.get("endpoints", {}))
+    return row.get("api_backend", endpoints.get("default_api_backend", "responses"))
 
 
 def wire_path_for_model(config_text, model_id):
@@ -4461,7 +4417,7 @@ def _route_for_model(route_ctx, model):
     return model, None
 
 
-def recheck_models_available(origin, model, credential):
+def recheck_models_available(origin, model, credential, credential_header):
     """apex-ayl.22 D-5, route-aware per r3a A13: a FRESH `GET /v1/models` on
     the ROUTE's own origin, authenticating with that ROUTE's credential.
 
@@ -4485,9 +4441,10 @@ def recheck_models_available(origin, model, credential):
     req = urllib.request.Request(url)
     if credential:
         value = credential
-        if not re.match(r"^(?:basic|bearer)\s", value, flags=re.I):
+        if (credential_header.lower() == "authorization"
+                and not re.match(r"^(?:basic|bearer)\s", value, flags=re.I)):
             value = "Bearer " + value
-        req.add_header("Authorization", value)
+        req.add_unredirected_header(credential_header, value)
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
             status = getattr(resp, "status", 200)
@@ -4542,6 +4499,8 @@ def _retry_decision(case, capture_dir, model, attempt, max_attempts,
         return (False, "last response status %r not in on_status %r"
                 % (last[0] if last else None, on_status), None)
     if retry_block.get("recheck_models"):
+        if route is None and (route_ctx or {}).get("route_map") is not None:
+            return (False, "no mapped route for catalog recheck", False)
         origin = upstream
         credential = ambient_key
         if route is not None:
@@ -4556,7 +4515,8 @@ def _retry_decision(case, capture_dir, model, attempt, max_attempts,
                         credential = values[rung]
                         break
         try:
-            present = recheck_models_available(origin, wire_id, credential)
+            header = (route or {}).get("credential_header") or "authorization"
+            present = recheck_models_available(origin, wire_id, credential, header)
         except RecheckUnavailable as exc:
             # r3a A13: still fail-closed (no retry), but the lost retry is
             # now NAMED instead of silent (r3b B7).
@@ -4725,7 +4685,7 @@ def snapshot_history(ctx, op, home, cwd):
     ctx.snapshots.append(rec)
 
 
-def run_case(case, args, budget):
+def run_case(case, args, budget, sweep_names=None):
     """apex-ayl.22 D-5: the env retry loop around one case.
     attempt-1 runs at the run_dir root; attempt-N under
     <case>/attempt-N/ (fresh hermetic home + wiretap each attempt —
@@ -4743,12 +4703,13 @@ def run_case(case, args, budget):
     # fills it because it is the only place that has the hermetic config
     # before its base_urls collapse onto the wiretap.
     route_ctx = {}
-    row = _run_case_once(case, args, budget, run_dir, attempt, route_ctx)
+    row = _run_case_once(case, args, budget, run_dir, attempt, route_ctx,
+                         sweep_names)
     rechecks = []
     while row["status"] in ("FAIL", "BLOCKED"):
         ok, reason, recheck = _retry_decision(
             case, os.path.join(run_dir, "wire"), case.get("model"),
-            attempt, max_attempts, live_upstream(args.live_home),
+            attempt, max_attempts, route_ctx.get("upstream"),
             getattr(args, "ambient_key", ""), route_ctx=route_ctx)
         if recheck is not None:
             # r3b B7: a LOST retry is recorded too, so "the catalog could not
@@ -4769,7 +4730,8 @@ def run_case(case, args, budget):
         time.sleep(backoff)
         attempt += 1
         run_dir = os.path.join(base_run_dir, "attempt-%d" % attempt)
-        row = _run_case_once(case, args, budget, run_dir, attempt)
+        row = _run_case_once(case, args, budget, run_dir, attempt,
+                             sweep_names=sweep_names)
         if row["status"] not in ("FAIL", "BLOCKED"):
             row["stability"] = "FLAKY"
     if rechecks:
@@ -4777,7 +4739,8 @@ def run_case(case, args, budget):
     return row
 
 
-def _run_case_once(case, args, budget, run_dir, attempt, route_out=None):
+def _run_case_once(case, args, budget, run_dir, attempt, route_out=None,
+                   sweep_names=None):
     cid = case["id"]
     os.makedirs(run_dir, exist_ok=True)
     started = time.time()
@@ -4819,8 +4782,8 @@ def _run_case_once(case, args, budget, run_dir, attempt, route_out=None):
             _skip_verdict(run_dir, case, row, ctx, args)
             return row
 
-        wirecap = (case.get("wirecap", True) and args.wirecap)
         proxy_none = (case.get("env") or {}).get("proxy") == "none"
+        wirecap = not proxy_none and case.get("wirecap", True) and args.wirecap
         # apex-2o6: the L1 key-free runtime backstop (validate_case_file
         # is the primary gate; this catches hand-run rosters).
         if proxy_none and (case.get("rows")
@@ -4849,9 +4812,6 @@ def _run_case_once(case, args, budget, run_dir, attempt, route_out=None):
         # the runner L1 set for every binary launch in this case.
         extra_unset = (case.get("env") or {}).get(
             "provider_vars_unset")
-        # T3 §4.3.4: no route map (no wiretap) means
-        # no reachable-route credential to hand over.
-        case_credential_names = []
         home = HermeticHome(run_dir, args.live_home,
                             case.get("config_patch", {}), port,
                             keep=args.keep_home)
@@ -4864,12 +4824,14 @@ def _run_case_once(case, args, budget, run_dir, attempt, route_out=None):
             return _finish(case, run_dir, ctx, results, status,
                            started, None, home, args, budget,
                            attempt=attempt)
-        # REDTEAM-REFRESH T2 (r3 §4.2.1, r3b B1): the case's routes are
-        # decided before anything runs. Only a case the wiretap fronts has a
-        # map — the L1 key-free path starts no wiretap (and reaches no
-        # origin), so routing cannot and must not change it.
+        case_sweep_names = ()
+        case_credential_names = []
         route_map = None
-        if wirecap:
+        if not proxy_none:
+            surface = credential_surface(home.row_routes())
+            case_sweep_names = surface["swept_names"]
+            if sweep_names is not None:
+                sweep_names.update(case_sweep_names)
             r_sel, r_pins = case_route_selectors(case,
                                                 getattr(args, "rows", None))
             route_map, route_causes = home.route_map(r_sel, r_pins)
@@ -4882,7 +4844,6 @@ def _run_case_once(case, args, budget, run_dir, attempt, route_out=None):
             # r3 §4.3.3: the third unset state — a name a REACHABLE route
             # resolves to — blocks this case before its first step. Nothing
             # may be forwarded with a credential the route does not have.
-            surface = credential_surface(home.row_routes())
             cred_values, cred_causes = resolve_route_credentials(
                 route_map, declared=surface["names"])
             if cred_causes:
@@ -4913,7 +4874,9 @@ def _run_case_once(case, args, budget, run_dir, attempt, route_out=None):
                 route_out["route_map"] = route_map
                 route_out["credential_values"] = cred_values
         case_cwd = case_cwd or home.cwd
-        upstream = live_upstream(args.live_home)
+        upstream = home.default_origin
+        if route_out is not None:
+            route_out["upstream"] = upstream
         if wirecap or proxy_none:
             ctx.capture_dir = os.path.join(run_dir, "wire")
             # apex-ayl.79 (XW-JIG-1): a case may pre-place its input wire
@@ -5044,6 +5007,7 @@ def _run_case_once(case, args, budget, run_dir, attempt, route_out=None):
                              _effective_set_model_timeout(case),
                              extra_unset=extra_unset,
                              credential_names=case_credential_names,
+                             sweep_names=case_sweep_names,
                              load_first_sid=_xw_load_sid)
             acp.start()
             ctx.acp = acp
@@ -5079,6 +5043,7 @@ def _run_case_once(case, args, budget, run_dir, attempt, route_out=None):
             ctx.session_dir = home.session_dir_for(case_cwd,
                                                    acp.session_id)
             ctx.fmt = "acp"
+        allow_always_approve = getattr(args, "allow_always_approve", False)
         extra = []
         if case.get("agents_json"):
             extra += ["--agents", json.dumps(case["agents_json"])]
@@ -5103,10 +5068,12 @@ def _run_case_once(case, args, budget, run_dir, attempt, route_out=None):
                     args.bin, home.home, case_cwd, model,
                     row.get("prompt", "Reply with exactly: HT1-OK"),
                     None, output_format=fmt,
+                    allow_always_approve=allow_always_approve,
                     timeout_s=_effective_turn_timeout(case),
                     capture_dir=ctx.capture_dir,
                     extra_unset=extra_unset,
-                    credential_names=case_credential_names)
+                    credential_names=case_credential_names,
+                    sweep_names=case_sweep_names)
                 ctx.turns.append({"op": "row", "model": model,
                                   "exit": tr.exit_code,
                                   "killed": tr.killed,
@@ -5268,12 +5235,14 @@ def _run_case_once(case, args, budget, run_dir, attempt, route_out=None):
                         args.bin, home.home, case_cwd, model,
                         step["prompt"], ctx.session_id, output_format=fmt,
                         extra_args=extra,
+                        allow_always_approve=allow_always_approve,
                         timeout_s=step.get("timeout_s",
                                            _effective_turn_timeout(case)),
                         kill_after_s=step.get("kill_after_s"),
                         capture_dir=ctx.capture_dir,
                         extra_unset=extra_unset,
-                        credential_names=case_credential_names)
+                        credential_names=case_credential_names,
+                        sweep_names=case_sweep_names)
                     ctx.turns.append({"op": "turn", "step": si,
                                       "model": model,
                                       "exit": tr.exit_code,
@@ -5346,11 +5315,13 @@ def _run_case_once(case, args, budget, run_dir, attempt, route_out=None):
                         args.bin, home.home, case_cwd, model,
                         step.get("prompt", "KILL-PROBE"),
                         ctx.session_id, output_format=fmt, extra_args=extra,
+                        allow_always_approve=allow_always_approve,
                         timeout_s=60,
                         kill_after_s=step.get("after_s", 1.5),
                         capture_dir=ctx.capture_dir,
                         extra_unset=extra_unset,
-                        credential_names=case_credential_names)
+                        credential_names=case_credential_names,
+                        sweep_names=case_sweep_names)
                     ctx.turns.append({"op": "kill", "step": si,
                                       "killed": tr.killed,
                                       "elapsed": tr.elapsed})
@@ -5425,10 +5396,12 @@ def _run_case_once(case, args, budget, run_dir, attempt, route_out=None):
                     tr = run_headless_turn(
                         args.bin, home.home, case_cwd, model, "/compact",
                         ctx.session_id, output_format=fmt, extra_args=extra,
+                        allow_always_approve=allow_always_approve,
                         timeout_s=_effective_turn_timeout(case),
                         capture_dir=ctx.capture_dir,
                         extra_unset=extra_unset,
-                        credential_names=case_credential_names)
+                        credential_names=case_credential_names,
+                        sweep_names=case_sweep_names)
                     ctx.turns.append({"op": "compact", "step": si,
                                       "exit": tr.exit_code,
                                       "killed": tr.killed,
@@ -5562,6 +5535,9 @@ def _run_case_once(case, args, budget, run_dir, attempt, route_out=None):
             mark("FAIL", "%d assert(s) failed" % len(hard_fails))
         if ctx.crashed and status == "PASS":
             mark("FAIL", "process crashed")
+    except RouteConfigError as exc:
+        write_route_block(run_dir, [f"invalid-route-config: {exc}"])
+        mark("BLOCKED", str(exc))
     except Exception as e:
         import traceback
         with open(os.path.join(run_dir, "runner-exception.txt"), "w") as fh:
@@ -5982,12 +5958,13 @@ def credential_suffixes(values):
     return pairs
 
 
-def _sweep_texts(root, ambient_key, files=None, texts=None):
+def _sweep_texts(root, ambient_key, texts, sweep_names):
     """The shared §4.4.1 pass over (relpath, path, text) triples. Returns
     (hits, details)."""
     hits = 0
     details = []
-    values = [strip_credential_scheme(v) for v in literal_sweep_values()]
+    values = [strip_credential_scheme(v)
+              for v in literal_sweep_values(sweep_names=sweep_names)]
     values = [v for v in values if v]
     suffixes = credential_suffixes(values)
     for rel, path, text in texts:
@@ -6040,7 +6017,7 @@ def _sweep_texts(root, ambient_key, files=None, texts=None):
     return hits, details
 
 
-def redaction_sweep(root: str, ambient_key: str, files=None):
+def redaction_sweep(root: str, ambient_key: str, files=None, sweep_names=()):
     """The backstop layer of §4.4 over the run dir (or the named files in
     it): the ambient key, the declared credential values on their STRIPPED
     form, and the bare-token shapes — case-insensitively, because `Sk-` and
@@ -6064,7 +6041,7 @@ def redaction_sweep(root: str, ambient_key: str, files=None):
             except Exception:
                 continue
             found.append((os.path.relpath(p, root), p, text))
-    return _sweep_texts(root, ambient_key, files=files, texts=found)
+    return _sweep_texts(root, ambient_key, found, sweep_names)
 
 
 GREP = "/usr/bin/grep"
@@ -6073,7 +6050,7 @@ GREP = "/usr/bin/grep"
 GREP_RUNNER = subprocess.run
 
 
-def literal_check(root: str, env=None):
+def literal_check(root: str, env=None, sweep_names=()):
     """The house literal-key check (Agents.md §9, r3 §4.4.5): grep the report
     dir for the declared credential VALUES.
 
@@ -6086,7 +6063,7 @@ def literal_check(root: str, env=None):
 
     An unset declared name contributes no pattern and is not an error —
     §4.3.3's states, not an abort. Returns (hits, details)."""
-    values = literal_sweep_values(env)
+    values = literal_sweep_values(env, sweep_names)
     if not values:
         return 0, ["literal check: no declared credential value set "
                    "(skipped — nothing to match)"]
@@ -6203,7 +6180,7 @@ def slice_evidence(row, limit=10, secrets=None):
     byte-exact replacement, so the excluded placeholder changes no real
     secret's coverage by being absent from it."""
     if secrets is None:
-        secrets = tuple(literal_sweep_values())
+        secrets = redaction_values()
     run_dir = row.get("run_dir")
     if not run_dir or not os.path.isdir(run_dir):
         return []
@@ -6246,13 +6223,29 @@ def slice_evidence(row, limit=10, secrets=None):
         lines.append("  - FAIL [%s] %s" % (a["kind"], a["detail"]))
         lines.append("    evidence: %s" % ev)
         lines.append("    slice (%s):" % os.path.relpath(p, run_dir))
-        lines += ["      | " + redact(l[:300], secrets) for l in sl]
+        lines += ["      | " + redact(l, secrets)[:300] for l in sl]
         break  # one slice per FAIL row is enough
     return lines
 
 
-def write_report(out: str, rows, env_meta, args, sweep_hits, sweep_details):
+def write_report(out: str, rows, env_meta, args, sweep_hits, sweep_details,
+                 sweep_names=()):
     os.makedirs(out, exist_ok=True)
+
+    secrets = redaction_values(sweep_names)
+    if args.ambient_key and args.ambient_key not in secrets:
+        secrets.append(args.ambient_key)
+
+    def scrub(value):
+        if isinstance(value, str):
+            return redact(value, secrets)
+        if isinstance(value, list):
+            return [scrub(v) for v in value]
+        if isinstance(value, dict):
+            return {k: scrub(v) for k, v in value.items()}
+        return value
+
+    rows = scrub(rows)
 
     def status_label(r):
         # expected_red annotation: documented reds render as
@@ -6368,8 +6361,7 @@ def write_report(out: str, rows, env_meta, args, sweep_hits, sweep_details):
         for anom in r.get("anomalies") or []:
             md.append("- anomaly: %s" % anom)
         if r["status"] == "FAIL":
-            md.extend(slice_evidence(
-                r, secrets=(args.ambient_key,) + tuple(literal_sweep_values())))
+            md.extend(slice_evidence(r, secrets=secrets))
         md.append("")
     if sweep_details:
         md.append("## Redaction sweep details")
@@ -7804,7 +7796,8 @@ def selftest_contract_pins():
 
 
 def main(argv=None):
-    p = argparse.ArgumentParser(description="HT-1 L3 red-team runner")
+    p = argparse.ArgumentParser(description="HT-1 L3 red-team runner",
+                                allow_abbrev=False)
     p.add_argument("case_ids", nargs="*",
                    help="case ids (RT-C1 ...); none = full matrix")
     p.add_argument("--selftest", action="store_true",
@@ -7819,6 +7812,8 @@ def main(argv=None):
                    help="model-call budget (abort remaining cases past it)")
     p.add_argument("--no-wirecap", action="store_true",
                    help="disable wire capture (default: on)")
+    p.add_argument("--allow-always-approve", action="store_true",
+                   help="pass --always-approve to headless turns")
     p.add_argument("--rows", default=None,
                    help="for row-based cases (RT-M5): comma model list")
     p.add_argument("--keep-home", action="store_true",
@@ -7909,9 +7904,13 @@ def main(argv=None):
             sys.path.insert(0, HERE)
         import test_run
         import test_reasoning_replay
+        import test_case_credentials
+        import test_route_config
+        import test_catalog_matrix
         suite = unittest.TestSuite(
             unittest.defaultTestLoader.loadTestsFromModule(module)
-            for module in (test_run, test_reasoning_replay))
+            for module in (test_run, test_reasoning_replay, test_case_credentials,
+                           test_route_config, test_catalog_matrix))
         result = unittest.TextTestRunner(verbosity=2).run(suite)
         log("selftest: %s (%d run, %d failures, %d errors)"
             % ("PASS" if result.wasSuccessful() else "FAIL",
@@ -7973,6 +7972,11 @@ def main(argv=None):
                 "on disk) — or run a proxy:none-only roster key-free "
                 "(L1)")
             return 2
+    try:
+        upstream = live_upstream(a.live_home)
+    except RouteConfigError as exc:
+        log(f"FATAL: {exc}")
+        return 2
     a.ambient_key = ambient
     budget = Budget(a.budget)
 
@@ -7984,11 +7988,11 @@ def main(argv=None):
         "ts": utc_ts(),
         "bin": a.bin,
         "bin_sha": (sha.stdout.split()[0][:12] if sha.stdout else "?"),
-    "git": git.stdout.strip() or "?",
-    "key_sha": sha256_12(ambient) if ambient else "none",
-    "py": sys.version.split()[0],
-    "upstream": live_upstream(a.live_home),
-}
+        "git": git.stdout.strip() or "?",
+        "key_sha": sha256_12(ambient) if ambient else "none",
+        "py": sys.version.split()[0],
+        "upstream": upstream,
+    }
     log("HT-1 L3 run -> %s (budget=%d wirecap=%s)" % (a.out, a.budget,
                                                       a.wirecap))
     cases = load_cases(a)
@@ -8017,9 +8021,10 @@ def main(argv=None):
     log("campaign: sealed %s (sealed_sha256 %s)" % (a.campaign_id,
                                                     sealed))
     rows = []
+    sweep_names = set()
     for case in cases:
         log("=== %s: %s" % (case["id"], case.get("title", "")))
-        rows.append(run_case(case, a, budget))
+        rows.append(run_case(case, a, budget, sweep_names))
     unrouted_total = 0
     for _unr in globmod.glob(os.path.join(a.out, "**", UNROUTED_FILE),
                              recursive=True):
@@ -8029,13 +8034,16 @@ def main(argv=None):
     if unrouted_total:
         log("HT-1: %d request(s) refused by the route map "
             "(wiretap_unrouted)" % unrouted_total)
-    sweep_hits, sweep_details = redaction_sweep(a.out, ambient)
-    md = write_report(a.out, rows, env_meta, a, sweep_hits, sweep_details)
+    sweep_hits, sweep_details = redaction_sweep(
+        a.out, ambient, sweep_names=sweep_names)
+    md = write_report(a.out, rows, env_meta, a, sweep_hits, sweep_details,
+                      sweep_names)
     # G4 contract covers the run dir INCLUDING the generated reports, so
     # sweep report.md/report.json after write_report; a hit there fails
     # the sweep like any other artifact.
     report_hits, report_details = redaction_sweep(
-        a.out, ambient, files=("report.md", "report.json"))
+        a.out, ambient, files=("report.md", "report.json"),
+        sweep_names=sweep_names)
     sweep_hits += report_hits
     sweep_details.extend(report_details)
     if sweep_hits:
@@ -8048,7 +8056,7 @@ def main(argv=None):
     # check, so it is skipped with a printed reason rather than passing
     # silently.
     if ambient:
-        lit_hits, lit_details = literal_check(a.out)
+        lit_hits, lit_details = literal_check(a.out, sweep_names=sweep_names)
         sweep_hits += lit_hits
         sweep_details.extend(lit_details)
     else:

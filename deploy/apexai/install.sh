@@ -4,7 +4,7 @@ set -euo pipefail
 
 apexai_home=${APEXAI_HOME:-$HOME/.apexai}
 install_dir=$apexai_home/bin
-nfs_launcher=${APEXAI_NFS_LAUNCHER:-/x/eng/apex/apexai/apexai.sh}
+nfs_launcher=${APEXAI_NFS_LAUNCHER:-/opt/apex/apexai/apexai.sh}
 
 if [[ ! -x "$nfs_launcher" ]]; then
     printf 'apexai: NFS launcher not found at %s\n' "$nfs_launcher" >&2

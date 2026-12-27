@@ -87,8 +87,8 @@ assert model == {
 }
 assert config["models"]["default"] == "grok-4.6"
 assert config["models"]["default_reasoning_effort"] == "xhigh"
-assert config["skills"]["paths"] == ["/x/eng/apex/apexai/bundled"]
-assert config["paths"]["extra_rule_dirs"] == ["/x/eng/apex/apexai/rules"]
+assert config["skills"]["paths"] == ["/opt/apex/apexai/bundled"]
+assert config["paths"]["extra_rule_dirs"] == ["/opt/apex/apexai/rules"]
 assert config["hints"] == {
     "new_session_worktree_mode": "never",
     "fork_worktree_mode": "never",

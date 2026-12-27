@@ -1,0 +1,210 @@
+{
+  "schema_version": 1,
+  "id": "RT-MSW-B",
+  "bead": "apex-ayl.126.7",
+  "cwd": "${GROK_REDTEAM_ROOT}",
+  "title": "MODEL-SWITCH-SIGHT-1 SW-B (apex-ayl.126.7) — responses->messages MID-TURN switch (the 'seamless' path the operator observed): qwen3.8-27b LONG turn in flight + ACP session/set_model claude-sonnet-5 WHILE the turn is running -> the in-flight qwen turn completes on qwen -> 1 claude post-switch turn. CORRECTED expectation at d5f045b (first-hand, model_switch.rs:155-194): a mid-turn set_model is ACCEPTED (no rejection; config sync applies immediately) but BOTH switch-time hooks are gated on !turn_in_flight — the family-switch compact gate (and the 'Family-switch compact skipped: turn in flight' warn, which also requires is_family_switch) and the XW-PROJECT-1 projection (no switch_projection_persisted telemetry, NO store re-key: the store keeps the original qwen ids). The post-switch claude request is built by the /messages build with R8 model-identity suppression (owning qwen assistant model_id != claude slug) over the UNPROJECTED history: user+assistant TEXT ride-along, foreign thinking blocks dropped pre-send, zero xw_ (no projection ran), zero encrypted_content, 200; the claude turn mints its OWN signed thinking. SCHEMA GAP (why this case is disabled and live-run by the standalone driver): run.py's step machine is strictly sequential — AcpSession.prompt() blocks on the _x.ai/session/prompt_complete notification before the next step, STEP_OPS has no async/interleave turn op, and threading in the runner is watchdog-timer only (verified first-hand at d5f045b); NEITHER driver can send set_model mid-turn (the headless/ndjson driver is process-per-turn by construction). The mid-turn boundary is therefore live-verified by /tmp/ms_sight-midturn-driver.py (imports run.AcpSession; fires session/prompt, fires session/set_model on first agent_message_chunk, then continues) — see the model-switch-sight-1 report for the run-of-record + first-hand session-events/wire inspection; enable this case when the runner gains a concurrent turn/switch interleave op.",
+  "suite": "cross-wire",
+  "tier": "slim",
+  "driver": "acp",
+  "model": "qwen3.8-27b",
+  "wire": "responses",
+  "disabled": true,
+  "reason": "MID-TURN SEQUENCE NOT EXPRESSIBLE in the case step machine (AcpSession.prompt() is blocking; no async turn op; headless driver is process-per-turn) — live evidence via the standalone mid-turn driver; see title + model-switch-sight-1 report",
+  "config_patch": {
+    "model/qwen3.8-27b/reasoning_effort": "medium",
+    "model/qwen3.8-27b/strict_responses_input": false
+  },
+  "steps": [
+    {
+      "op": "turn",
+      "prompt": "Write a numbered list from 1 to 150. For each number write exactly one sentence: if the number is prime say it is prime, otherwise name the factors you see. Do not stop until you have written number 150. Do not use any tools.",
+      "note": "LONG turn: the standalone driver fires set_model after the FIRST agent_message_chunk, i.e. while this turn is in flight (the case machine would instead wait for completion — the expressibility gap)."
+    },
+    {
+      "op": "switch",
+      "model": "claude-sonnet-5",
+      "via": "acp",
+      "note": "MID-TURN: the standalone driver fires this session/set_model while the previous turn's running_task is still set (state.running_task.is_some())."
+    },
+    {
+      "op": "turn",
+      "prompt": "Reply with exactly: RT-MSWB-C1"
+    }
+  ],
+  "watchdog_s": 600,
+  "est_calls": 10,
+  "assert": {
+    "ndjson": [
+      {
+        "id": "no_acp_error",
+        "op": "absent",
+        "event": "acp_error",
+        "label": "TERMINAL HEALTH: the mid-turn switch (accepted, both hooks skipped) and the post-switch claude turn surface no ACP error."
+      },
+      {
+        "id": "switch_landed",
+        "op": "present",
+        "event": "acp_set_model",
+        "label": "SWITCH LANDED MID-TURN: the session/set_model round-trip completed WHILE the qwen turn was in flight (a refusal — e.g. a rebuild rejection — would have surfaced acp_error + FAIL)."
+      },
+      {
+        "id": "two_turns",
+        "op": "count",
+        "event": "acp_end",
+        "min": 2,
+        "max": 2,
+        "label": "TURN CENSUS: exactly two completed turns — the in-flight qwen turn (completes on QWEN; the switch applies to subsequent turns) + the claude post-switch turn."
+      }
+    ],
+    "artifact": [
+      {
+        "id": "no_compact_request",
+        "file": "compaction_requests/*.json",
+        "op": "count",
+        "max": 0,
+        "absent_ok": true,
+        "label": "NO COMPACT (the operator's 'seamless' observation): no compaction request artifact — the mid-turn switch skips the compact gate (turn_in_flight) AND this pair is not a family switch (claude row family-unset); a presence = a compact ran -> the ride pins below are vacuous."
+      },
+      {
+        "id": "no_compact_checkpoint",
+        "file": "compaction_checkpoints/*.json",
+        "op": "count",
+        "max": 0,
+        "absent_ok": true,
+        "label": "NO COMPACT (checkpoint twin): no compaction checkpoint artifact."
+      },
+      {
+        "id": "no_proj_telemetry",
+        "file": "unified.jsonl",
+        "op": "grep",
+        "grep": "switch_projection_persisted",
+        "max_count": 0,
+        "label": "NO SWITCH-TIME PROJECTION (mid-turn signature): shell.turn.switch_projection_persisted must be ABSENT — apply_switch_projection is gated on !turn_in_flight (model_switch.rs:183-194), so a mid-turn switch projects nothing; a presence = the switch actually landed idle (timing miss) -> the run does not prove the mid-turn boundary."
+      },
+      {
+        "id": "store_no_xw",
+        "file": "chat_history.jsonl",
+        "op": "grep",
+        "grep": "\"id\":\"xw_",
+        "max_count": 0,
+        "label": "NO STORE RE-KEY (mid-turn signature): the persisted history carries NO xw_ ids — no projection ran, so the qwen reasoning items keep their original mints; a presence = projection ran -> the switch landed idle, not mid-turn."
+      },
+      {
+        "id": "store_claude_sig",
+        "file": "chat_history.jsonl",
+        "op": "grep",
+        "grep": "encrypted_content",
+        "min_count": 1,
+        "label": "OWN SIGNED THINKING MINTED: the post-switch claude turn persisted its OWN signed thinking — the thinking surface continues by minting, not by riding foreign signatures."
+      }
+    ],
+    "wire": [
+      {
+        "id": "qwen_control",
+        "kind": "grep",
+        "file": "req-*.json",
+        "where": {
+          "method": "POST",
+          "path": "/v1/responses",
+          "body.model": "qwen3.8-27b"
+        },
+        "any": true,
+        "grep": "\"type\": \"reasoning\"",
+        "label": "CONTROL (anti-vacuous pin): the in-flight qwen turn's request(s) carried reasoning INPUT items — real foreign reasoning exists in the history the claude request must carry (suppressed)."
+      },
+      {
+        "id": "claude_count",
+        "kind": "count",
+        "file": "req-*.json",
+        "where": {
+          "method": "POST",
+          "path": "/v1/messages",
+          "body.model": "claude-sonnet-5"
+        },
+        "min": 1,
+        "max": 2,
+        "label": "NO RETRY STORM: exactly one claude request expected (200 direct); 2 = one tolerated reactive retry; >=3 = storm -> defect."
+      },
+      {
+        "id": "claude_ride_user",
+        "kind": "grep",
+        "file": "req-*.json",
+        "where": {
+          "method": "POST",
+          "path": "/v1/messages",
+          "body.model": "claude-sonnet-5"
+        },
+        "last": 0,
+        "grep": "numbered list from 1 to 150",
+        "label": "USER TEXT RIDE-ALONG: the in-flight turn's user prompt rides verbatim into the first claude request — the portable text transcript survived the mid-turn switch."
+      },
+      {
+        "id": "claude_no_thinking",
+        "kind": "grep",
+        "file": "req-*.json",
+        "where": {
+          "method": "POST",
+          "path": "/v1/messages",
+          "body.model": "claude-sonnet-5"
+        },
+        "last": 0,
+        "grep": "\"type\": \"thinking\"",
+        "absent": true,
+        "label": "R8 SUPPRESSION (mid-turn, UNPROJECTED history): the first claude request carries NO foreign thinking block — with no switch-time projection, the /messages build's R8 model-identity suppression is the net; a presence = the signed-thinking invariant is exposed."
+      },
+      {
+        "id": "claude_no_xw",
+        "kind": "grep",
+        "file": "req-*.json",
+        "where": {
+          "method": "POST",
+          "path": "/v1/messages",
+          "body.model": "claude-sonnet-5"
+        },
+        "last": 0,
+        "grep": "xw_",
+        "absent": true,
+        "label": "NO XW_ (mid-turn signature, wire twin of store_no_xw): no re-keyed ids anywhere — no projection ran."
+      },
+      {
+        "id": "claude_no_enc",
+        "kind": "grep",
+        "file": "req-*.json",
+        "where": {
+          "method": "POST",
+          "path": "/v1/messages",
+          "body.model": "claude-sonnet-5"
+        },
+        "last": 0,
+        "grep": "encrypted_content",
+        "absent": true,
+        "label": "ZERO FOREIGN CIPHERTEXT: no encrypted_content on the first claude request (both spacing variants via the key substring) — foreign signatures never ride."
+      },
+      {
+        "id": "claude_200",
+        "kind": "resp_status",
+        "file": "req-*.json",
+        "where": {
+          "method": "POST",
+          "path": "/v1/messages",
+          "body.model": "claude-sonnet-5"
+        },
+        "which": "last",
+        "status_in": [
+          200
+        ],
+        "label": "POST-SWITCH ACCEPTED: the final claude request reached 200 — the mid-turn switch is seamless at the wire: the portable text transcript is accepted."
+      },
+      {
+        "kind": "recon",
+        "op": "recon",
+        "label": "SW-B VERDICT RECORD: last-captured wire response status line, verbatim (machine-readable). recon op — always records, never fails.",
+        "base": "wire",
+        "file": "resp-*.jsonl",
+        "nth": 0,
+        "grep": "\"status\":"
+      }
+    ]
+  }
+}
