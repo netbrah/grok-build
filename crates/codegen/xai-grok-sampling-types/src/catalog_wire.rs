@@ -112,7 +112,19 @@ fn openai_responses_slug(model_id: &str) -> bool {
         return true;
     }
     let rest = id.strip_prefix("gpt-").unwrap_or("");
-    matches!(rest, "4o") || rest.starts_with("4.1") || rest.starts_with(['5', '6', '7', '8', '9'])
+    (rest == "4o" || rest.starts_with("4o-"))
+        || rest.starts_with("4.1")
+        || rest.starts_with(['5', '6', '7', '8', '9'])
+}
+
+/// Responses support alone does not imply support for reasoning parameters.
+pub fn openai_reasoning_slug(model: &str) -> bool {
+    let slug = model
+        .rsplit('/')
+        .next()
+        .unwrap_or(model)
+        .to_ascii_lowercase();
+    is_openai_o_series_slug(&slug) || gpt_at_least(&slug, 5, 0)
 }
 
 /// Reasoning-effort menu for catalogs that omit one. Empty means "do not
@@ -130,7 +142,7 @@ pub fn infer_reasoning_efforts(model_id: &str) -> Vec<ReasoningEffortOption> {
             ],
             ReasoningEffort::High,
         ),
-        CatalogFamily::OpenAi if infer_api_backend(model_id) == ApiBackend::Responses => (
+        CatalogFamily::OpenAi if openai_reasoning_slug(model_id) => (
             [
                 ReasoningEffort::Low,
                 ReasoningEffort::Medium,
@@ -263,6 +275,15 @@ mod tests {
         assert_eq!(catalog_family("Grok-4.5"), CatalogFamily::Xai);
         assert_eq!(catalog_family("claude-sonnet-5"), CatalogFamily::Anthropic);
         assert_eq!(catalog_family("gemini-3.5-flash"), CatalogFamily::Other);
+    }
+
+    #[test]
+    fn responses_without_reasoning_has_no_inferred_effort() {
+        for model in ["gpt-4.1", "gpt-4.1-mini", "gpt-4o", "gpt-4o-mini"] {
+            assert_eq!(infer_api_backend(model), ApiBackend::Responses);
+            assert!(infer_reasoning_efforts(model).is_empty());
+        }
+        assert!(!infer_reasoning_efforts("o3-mini").is_empty());
     }
 
     #[test]

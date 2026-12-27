@@ -3214,10 +3214,6 @@ impl SessionActor {
                     && !salvage.awaiting_continuation(),
             )
             .await?;
-            self.compaction
-                .prefire
-                .finish_before_sample(self.compaction.cancel.ticket())
-                .await?;
             let due_reminder = if !fresh_attempt {
                 None
             } else {
@@ -3241,6 +3237,20 @@ impl SessionActor {
                     })),
                 );
                 self.push_harness_reminder(crate::session::long_reasoning_reminder::REMINDER);
+            }
+            if fresh_attempt && !salvage.awaiting_continuation() {
+                let pending = std::mem::take(&mut *self.pending_worker_time_reminders.lock());
+                let now = tokio::time::Instant::now();
+                for reminder in pending {
+                    let remaining = reminder.deadline.saturating_duration_since(now);
+                    if !reminder.stopped.is_cancelled() && !remaining.is_zero() {
+                        self.push_harness_reminder(&format!(
+                            "Worker {} has {} ms left in its time limit. Finish the current work and report the result.",
+                            reminder.subagent_id,
+                            remaining.as_millis().max(1),
+                        ));
+                    }
+                }
             }
             let backend_search_active = self.backend_search_active();
             tracing::debug!(

@@ -1275,6 +1275,10 @@ pub struct Config {
     /// Optional rollout timing overrides for OpenAI Responses WebSocket v2 (`[responses_ws]`).
     #[serde(default, skip_serializing)]
     pub responses_ws: ResponsesWsRolloutConfig,
+    /// Optional settings for opt-in Layer 4A agent teams (`[agent_teams]`).
+    /// Team activation is gated separately by `[features] agent_teams` (default off).
+    #[serde(default, skip_serializing)]
+    pub agent_teams: AgentTeamsConfig,
     #[serde(default, skip_serializing)]
     pub managed_mcps: crate::config::ManagedMcpsConfig,
     /// `[auth]` alias: consumed by `xai_grok_login::expand_auth_alias` before serde.
@@ -1632,6 +1636,7 @@ impl Default for Config {
             memory_v2: crate::config::MemoryV2Settings::default(),
             compaction: CompactionConfig::default(),
             responses_ws: ResponsesWsRolloutConfig::default(),
+            agent_teams: AgentTeamsConfig::default(),
             managed_mcps: crate::config::ManagedMcpsConfig::default(),
             auth: None,
             desktop: None,
@@ -5720,6 +5725,12 @@ impl ConfigModelOverride {
         }
         if let Some(v) = self.auth_scheme {
             entry.info.auth_scheme = v;
+        } else if entry.info.api_backend == ApiBackend::Messages
+            && (self.base_url.is_some()
+                || (self.api_backend.is_some() && entry.info.auth_scheme == AuthScheme::Bearer))
+        {
+            entry.info.auth_scheme =
+                default_auth_scheme(&entry.info.api_backend, &entry.info.base_url);
         }
         if let Some(v) = self.multi_agent_v2 {
             entry.info.multi_agent_v2 = Some(v);
@@ -6064,6 +6075,18 @@ impl Default for ModelInfo {
         Self::fallback("")
     }
 }
+
+fn default_auth_scheme(backend: &ApiBackend, base_url: &str) -> AuthScheme {
+    if *backend == ApiBackend::Messages
+        && url::Url::parse(base_url)
+            .is_ok_and(|url| url.scheme() == "https" && url.host_str() == Some("api.anthropic.com"))
+    {
+        AuthScheme::XApiKey
+    } else {
+        AuthScheme::Bearer
+    }
+}
+
 impl ModelInfo {
     /// Minimal fallback descriptor for an unknown model slug.
     /// Used when a configured model ID isn't found in presets or remote models.
@@ -6156,7 +6179,9 @@ impl ModelInfo {
             temperature: entry.temperature,
             top_p: entry.top_p,
             api_backend: entry.api_backend.clone(),
-            auth_scheme: entry.auth_scheme.unwrap_or_default(),
+            auth_scheme: entry
+                .auth_scheme
+                .unwrap_or_else(|| default_auth_scheme(&entry.api_backend, &entry.base_url)),
             extra_headers: entry.extra_headers.clone(),
             query_params: IndexMap::new(),
             env_http_headers: IndexMap::new(),
@@ -6529,6 +6554,24 @@ pub struct ResponsesWsRolloutConfig {
     pub max_ws_creates_per_turn: Option<u32>,
 }
 
+/// Optional settings for opt-in Layer 4A agent teams (`[agent_teams]`).
+/// Team activation is gated separately by `[features] agent_teams` (default off).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
+pub struct AgentTeamsConfig {
+    /// Communication topology mode: `"hub_and_spoke"` (default) or `"peer_mesh"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topology_mode: Option<String>,
+    /// Maximum resident team workers per root session before LRU disk-park (default `4`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_resident_workers: Option<usize>,
+    /// Minimum non-zero `wait_agent` timeout in milliseconds (default `10_000`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_wait_timeout_ms: Option<u64>,
+    /// Maximum `wait_agent` timeout in milliseconds (default `3_600_000`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_wait_timeout_ms: Option<u64>,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
 pub struct Features {
     /// when set, the agent may ask permission for tool executions
@@ -6732,7 +6775,8 @@ impl ModelInfo {
                 .wire_capabilities
                 .as_ref()
                 .is_none_or(|w| w.hosted_tools.backend_search);
-        wire.multi_agent.supports_subagent_headers &= provider.quirks.sends_x_grok_headers;
+        wire.multi_agent.supports_subagent_headers &= provider.quirks.sends_x_grok_headers
+            || provider.profile == xai_grok_config::RouteProfile::OpenAiPublicApi;
         if self.api_backend != ApiBackend::Messages {
             wire.anthropic_betas.clear();
             wire.context_management = Default::default();
@@ -6777,12 +6821,42 @@ pub(crate) fn captured_route(
     info.bind(&cfg.base_url, method)
 }
 
-/// Priority: model api_key/env_key > cached auth-provider token > session token > XAI_API_KEY.
+fn plan_binding(model: &ModelEntry) -> Option<Arc<ModelBinding>> {
+    use xai_grok_config::RouteProfile;
+    let info = model.info();
+    if !matches!(
+        info.provider.profile,
+        Some(RouteProfile::ChatGptPlan | RouteProfile::CopilotPlan)
+    ) {
+        return None;
+    }
+    let mut route = info.bind(&info.base_url, ProviderAuth::LeasedCredential);
+    if route.provider.admits_openai(&info.base_url)
+        && let Some(issuer) = model.effective_auth_provider()
+        && issuer.permits(&info.model, &info.base_url)
+    {
+        Arc::make_mut(&mut route).helper_scope = issuer.scope();
+    }
+    Some(route)
+}
+
+/// Plans use a dedicated live resolver. Ordinary routes prefer model keys,
+/// then a cached helper token, session token and finally XAI_API_KEY.
 pub(crate) fn resolve_credentials(
     model: &ModelEntry,
     session_key: Option<&str>,
 ) -> ResolvedCredentials {
     let info = model.info();
+    if let Some(route) = plan_binding(model) {
+        return ResolvedCredentials {
+            route: Some(route),
+            api_backend: info.api_backend.clone(),
+            api_key: None,
+            base_url: info.base_url.clone(),
+            auth_type: xai_chat_state::AuthType::ApiKey,
+            auth_scheme: info.auth_scheme,
+        };
+    }
     let own = model.own_credential();
     let helper = model
         .auth_provider
@@ -6882,6 +6956,12 @@ pub(crate) fn resolve_credentials(
 /// naming the model and both fixes. First-party xAI routes keep the ambient
 /// `XAI_API_KEY` last resort (stock behavior), never custom-endpoint models.
 pub(crate) fn custom_endpoint_credential_error(model: &ModelEntry) -> Option<String> {
+    if let Some(route) = plan_binding(model) {
+        return route.helper_scope.is_none().then(|| format!(
+            "plan model '{}' requires a verified auth_provider and its pinned HTTPS bearer endpoint",
+            model.info.model
+        ));
+    }
     if model.own_credential().is_some()
         || model
             .auth_provider
@@ -6924,6 +7004,10 @@ pub(crate) fn enforce_disable_api_key_auth(
     session_key: Option<&str>,
 ) {
     if disable_api_key_auth
+        && !creds
+            .route
+            .as_ref()
+            .is_some_and(|route| route.provider.is_leased())
         && creds.auth_type == xai_chat_state::AuthType::ApiKey
         && crate::util::is_xai_api_url(&creds.base_url)
     {
@@ -7671,6 +7755,10 @@ pub(crate) fn sampling_config_for_model(
         crate::util::config::resolve_compression(&route, &credentials.base_url);
     let session = credentials.auth_type == xai_chat_state::AuthType::SessionToken;
     let allowed = route.provider.allows_session(&credentials.base_url);
+    let bearer_resolver = model
+        .auth_provider
+        .as_ref()
+        .and_then(|issuer| issuer.plan_resolver(&route, &model_name, &credentials.base_url));
     SamplerConfig {
         session_betas: Default::default(),
         codex_child: None,
@@ -7719,7 +7807,7 @@ pub(crate) fn sampling_config_for_model(
         conversation_group_id: None,
         origin_client: None,
         attribution_callback: None,
-        bearer_resolver: None,
+        bearer_resolver,
         supports_backend_search: info.supports_backend_search,
         normalize_content_types: info.normalize_content_types,
         ultra_wire_effort: None,

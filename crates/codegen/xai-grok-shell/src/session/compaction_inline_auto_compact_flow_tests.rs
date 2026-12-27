@@ -87,6 +87,7 @@ async fn create_test_actor(
     chat_state_handle.record_token_usage(total_tokens);
     SessionActor {
         pending_native_agent_messages: Default::default(),
+        pending_worker_time_reminders: Default::default(),
         vcs_root: None,
         transient_retry_enabled: true,
         transient_retries_prompt_total: std::cell::Cell::new(0),
@@ -451,7 +452,7 @@ async fn suppression_gates_prefire_two_pass() {
         .run_until(async {
             let (gateway_tx, _gateway_rx) = mpsc::unbounded_channel();
             let (persistence_tx, _persistence_rx) = mpsc::unbounded_channel();
-            let actor = create_test_actor(214_000, 200_000, 85, gateway_tx, persistence_tx).await;
+            let actor = create_test_actor(160_000, 200_000, 85, gateway_tx, persistence_tx).await;
             assert!(actor.should_prefire_two_pass().await);
             actor
                 .suppress_auto_compaction(SuppressReason::Size, "", 1_000, 200_000)
@@ -2784,9 +2785,17 @@ async fn compaction_over_body_limit_same_class_cm_loud_fail() {
                 .expect("mock inference server");
             let mut cfg = actor.chat_state_handle.get_sampling_config().await.unwrap();
             cfg.base_url = server.url();
+            cfg.api_backend = crate::sampling::ApiBackend::Responses;
             actor.chat_state_handle.update_sampling_config(cfg);
-            // The summary CM carries the over-cap size (same-class merge
-            // with the small prefix CM ⇒ the coalesced run exceeds the cap).
+            // Keep the two input notes valid so only the final merge exceeds the wire cap.
+            for text in ["older ".repeat(100), "recent ".repeat(100)] {
+                server.enqueue_response(
+                    "/v1/responses",
+                    xai_grok_test_support::ScriptedResponse::sse(
+                        xai_grok_test_support::sse::responses_api_script_exact(&text, "test"),
+                    ),
+                );
+            }
             server.set_response(compaction_over_body_limit_text(4));
             actor.chat_state_handle.replace_conversation(vec![
                 ConversationItem::system("sys"),
@@ -3063,10 +3072,14 @@ async fn shake_commits_with_no_request_and_keeps_canonical_bytes_on_replay() {
                     .await
             );
             let previous = crate::session::SessionTranscriptReader::open(&dir).unwrap();
-            actor
-                .run_prefire_pinned(actor.pin_compaction().await)
+            let window = actor
+                .chat_state_handle
+                .get_sampling_config()
                 .await
-                .unwrap();
+                .unwrap()
+                .context_window;
+            let trigger = actor.should_auto_compact(window.get(), window).unwrap();
+            actor.run_compact_only(trigger, false).await.unwrap();
             assert!(server.requests().is_empty());
             let reader = crate::session::SessionTranscriptReader::open(&dir).unwrap();
             assert_ne!(previous.accepted_cut(), reader.accepted_cut());
@@ -3141,10 +3154,14 @@ async fn compact_after_shake(rewrites: u64, auto: bool, over_threshold: bool) {
         chat.update_sampling_config(config);
     }
     if auto {
-        actor
-            .run_prefire_pinned(actor.pin_compaction().await)
+        let window = actor
+            .chat_state_handle
+            .get_sampling_config()
             .await
-            .unwrap();
+            .unwrap()
+            .context_window;
+        let trigger = actor.should_auto_compact(window.get(), window).unwrap();
+        actor.run_compact_only(trigger, false).await.unwrap();
     } else {
         actor.run_compact().await.unwrap();
     }

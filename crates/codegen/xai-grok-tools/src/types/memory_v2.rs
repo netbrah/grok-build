@@ -74,63 +74,25 @@ impl MemoryV2AccessResource {
     /// Reuse the permission engine's write operands, including redirects.
     /// The OS sandbox remains responsible for arbitrary subprocess effects.
     pub fn check_child_command(&self, cwd: &Path, command: &str) -> Result<(), String> {
-        use xai_grok_permission_rules::bash_command_splitting::{
-            try_parse_shell, try_parse_word_only_commands_sequence, unwrap_wrappers,
-        };
+        use xai_grok_permission_rules::bash_command_splitting::try_parse_shell;
         use xai_grok_permission_rules::shell_access::{
-            command_write_paths_split, is_safe_write_sink,
+            child_command_write_paths, is_safe_write_sink,
         };
         if !self.0.is_read_only() {
             return Ok(());
         }
         let denied = "Cannot verify this child command's memory write targets.";
         let tree = try_parse_shell(command).ok_or(denied)?;
-        let writes = command_write_paths_split(tree.root_node(), command);
-        if writes.unextracted_write_redirect {
-            return Err(denied.into());
-        }
-        let check = |target: &str| {
-            if is_safe_write_sink(target) {
-                return Ok(());
+        for target in child_command_write_paths(tree.root_node(), command).ok_or(denied)? {
+            if is_safe_write_sink(&target) {
+                continue;
             }
-            let path = Path::new(target);
-            for prefix in ["~", "$HOME", "${HOME}"] {
-                if let Ok(rest) = path.strip_prefix(prefix) {
-                    return self
-                        .check_child_target(cwd, &xai_dirs::home_dir().ok_or(denied)?.join(rest));
-                }
+            let path = Path::new(&target);
+            if let Ok(rest) = path.strip_prefix("~") {
+                self.check_child_target(cwd, &xai_dirs::home_dir().ok_or(denied)?.join(rest))?;
+                continue;
             }
-            self.check_child_target(cwd, path)
-        };
-        let mut targets = writes
-            .redirect_paths
-            .into_iter()
-            .chain(writes.word_paths)
-            .chain(writes.creation_paths)
-            .peekable();
-        if targets.peek().is_none() {
-            return Ok(());
-        }
-        for target in targets {
-            check(&target)?;
-        }
-        // The generic permission check treats a move's source as a read.
-        // A move also removes that file. A hard link aliases its contents.
-        if let Some(commands) = try_parse_word_only_commands_sequence(&tree, command) {
-            for invocation in commands {
-                let Some((program, operands)) = unwrap_wrappers(invocation.words()).split_first()
-                else {
-                    continue;
-                };
-                if matches!(
-                    Path::new(program).file_name().and_then(|p| p.to_str()),
-                    Some("mv" | "ln" | "cd" | "pushd")
-                ) {
-                    for operand in operands.iter().filter(|arg| !arg.starts_with('-')) {
-                        check(operand)?;
-                    }
-                }
-            }
+            self.check_child_target(cwd, path)?;
         }
         Ok(())
     }

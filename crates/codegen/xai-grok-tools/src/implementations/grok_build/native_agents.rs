@@ -79,7 +79,7 @@ pub struct ListInput {
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WaitInput {
-    /// Deadline in milliseconds. Defaults to 30000; maximum 600000; 0 polls.
+    /// Deadline in milliseconds. Defaults to 30000; non-zero clamped to [10000, 3600000]; 0 polls.
     pub timeout_ms: Option<u64>,
 }
 
@@ -341,7 +341,7 @@ native_tool!(
     WaitInput,
     ToolKind::TeamCoordination,
     false,
-    "Wait for agent messages or final-status activity. Returns an activity summary, not message contents. Ends early for steered user input. timeout_ms defaults to 30000, maximum 600000; 0 polls.",
+    "Wait for agent messages or final-status activity. Returns an activity summary, not message contents. Ends early for steered user input. timeout_ms defaults to 30000, non-zero clamped to [10000, 3600000]; 0 polls.",
     wait,
     {
         input_schema: Self,

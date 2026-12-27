@@ -294,6 +294,7 @@ pub enum PersistenceMsg {
         respond_to: tokio::sync::oneshot::Sender<io::Result<()>>,
     },
     RecordToolIntent {
+        fence: xai_chat_state::persistence::AttemptFence,
         items: Vec<ConversationItem>,
         respond_to: tokio::sync::oneshot::Sender<io::Result<()>>,
     },
@@ -1853,7 +1854,31 @@ fn memory_export_closed(dir: &Path) -> bool {
 
 fn persist_memory_export_closure(dir: &Path) -> io::Result<()> {
     let path = dir.join(CLOSED_MEMORY_EXPORT);
-    xai_grok_config::session_io::publish(&path, b"", true)
+    #[cfg(not(windows))]
+    {
+        xai_grok_config::session_io::open_append(&path)?.sync_all()?;
+        xai_grok_config::session_io::sync_dir(dir)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const FILE_FLAG_WRITE_THROUGH: u32 = 0x8000_0000;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        // Windows needs a writable handle for FlushFileBuffers. Request
+        // write-through for creation metadata as directory fsync is unavailable.
+        let marker = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_WRITE_THROUGH)
+            .open(path)?;
+        let metadata = marker.metadata()?;
+        if !metadata.is_file() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::other("invalid memory export marker"));
+        }
+        marker.sync_all()
+    }
 }
 
 pub(crate) async fn close_memory_export(
@@ -1883,7 +1908,15 @@ mod memory_export_tests {
         assert!(!memory_export_closed(root));
         persist_memory_export_closure(root).unwrap();
         assert!(memory_export_closed(root));
+        std::fs::write(root.join(CLOSED_MEMORY_EXPORT), b"closed").unwrap();
         persist_memory_export_closure(root).unwrap();
+        let reopened = root.canonicalize().unwrap();
+        assert!(memory_export_closed(&reopened));
+        persist_memory_export_closure(&reopened).unwrap();
+        assert_eq!(
+            std::fs::read(reopened.join(CLOSED_MEMORY_EXPORT)).unwrap(),
+            b"closed"
+        );
         std::fs::remove_file(root.join(CLOSED_MEMORY_EXPORT)).unwrap();
         std::fs::create_dir(root.join(CLOSED_MEMORY_EXPORT)).unwrap();
         assert!(memory_export_closed(root));
@@ -2137,6 +2170,7 @@ fn init_remote_sync(
 
 /// Pull a session from the backend if not found locally.
 /// Returns the pulled session's [`Info`] (cwd may differ from caller's on different machines), or `None` if not found or on error.
+#[cfg(test)]
 async fn try_pull_from_remote(info: &Info, client: &crate::remote::BackendClient) -> Option<Info> {
     // BackendClient resolves auth internally via its auth_manager.
     client.auth_manager.as_ref()?;
@@ -2286,6 +2320,13 @@ pub(crate) async fn new(
     #[cfg(not(test))]
     let root_dir = grok_home();
     let mut opening = store_actor::Opening::reserve(&session_dir(info)).await?;
+    // A2: Duplicate session/new must not retire or destroy an already-active owner.
+    if opening.live().is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("session '{}' is already active", info.id.0),
+        ));
+    }
     opening.retire().await;
     let storage = JsonlStorageAdapter::with_root(root_dir);
 
@@ -2437,7 +2478,10 @@ pub(crate) async fn new_with_explicit_dir(
             },
         ),
     );
-    input.spawn(legacy_sync_registration, opening.publish(&handle));
+    input.spawn(
+        legacy_sync_registration,
+        opening.publish_with_owner(&handle, store_actor::WriterOwner::Child),
+    );
 
     Ok(handle)
 }
@@ -2483,18 +2527,6 @@ impl PersistedInfo {
     }
 }
 
-/// On NotFound, try pulling from backend. Returns pulled info or the original error.
-async fn pull_on_miss(
-    info: &Info,
-    client: &crate::remote::BackendClient,
-    err: io::Error,
-) -> io::Result<Info> {
-    if err.kind() != io::ErrorKind::NotFound {
-        return Err(err);
-    }
-    try_pull_from_remote(info, client).await.ok_or(err)
-}
-
 /// Load a session without reading updates into memory.
 /// Instead, provides the path to the updates file for streaming reads.
 /// `starts_attempt` is false unless the caller already won cold actor creation.
@@ -2509,6 +2541,14 @@ pub(crate) fn retire_writer(tx: &mpsc::UnboundedSender<PersistenceMsg>) {
     store_actor::retire_writer(tx);
 }
 
+pub(crate) async fn defer_retire_until(
+    info: &Info,
+    tx: &mpsc::UnboundedSender<PersistenceMsg>,
+    done_rx: tokio::sync::watch::Receiver<()>,
+) {
+    store_actor::defer_retire_until(&session_dir(info), tx, done_rx).await;
+}
+
 #[cfg(test)]
 pub(crate) async fn load_light(
     info: &Info,
@@ -2516,7 +2556,7 @@ pub(crate) async fn load_light(
     starts_attempt: bool,
     deps: SessionDeps,
 ) -> io::Result<(PersistedInfo, PersistenceHandle)> {
-    load_session_owner(
+    let (persisted, handle, _) = load_session_owner(
         info,
         backend,
         starts_attempt,
@@ -2524,7 +2564,8 @@ pub(crate) async fn load_light(
         !starts_attempt,
         deps,
     )
-    .await
+    .await?;
+    Ok((persisted, handle))
 }
 
 pub(crate) async fn load_for_attach(
@@ -2533,6 +2574,19 @@ pub(crate) async fn load_for_attach(
     resident: impl Fn() -> io::Result<Option<mpsc::UnboundedSender<PersistenceMsg>>>,
     deps: SessionDeps,
 ) -> io::Result<(PersistedInfo, PersistenceHandle)> {
+    let (persisted, handle, _) =
+        load_session_owner(info, backend, false, resident, false, deps).await?;
+    Ok((persisted, handle))
+}
+
+/// Like [`load_for_attach`], additionally returning `true` when the returned
+/// [`PersistenceHandle`] was joined warm from an already-running writer (F6).
+pub(crate) async fn load_for_attach_detailed(
+    info: &Info,
+    backend: Option<&crate::remote::BackendClient>,
+    resident: impl Fn() -> io::Result<Option<mpsc::UnboundedSender<PersistenceMsg>>>,
+    deps: SessionDeps,
+) -> io::Result<(PersistedInfo, PersistenceHandle, bool)> {
     load_session_owner(info, backend, false, resident, false, deps).await
 }
 
@@ -2543,7 +2597,7 @@ async fn load_session_owner(
     resident: impl Fn() -> io::Result<Option<mpsc::UnboundedSender<PersistenceMsg>>>,
     join_open: bool,
     deps: SessionDeps,
-) -> io::Result<(PersistedInfo, PersistenceHandle)> {
+) -> io::Result<(PersistedInfo, PersistenceHandle, bool)> {
     if crate::session::tombstone::is_deleted(info.id.0.as_ref()) {
         return Err(deleted_session_error(info.id.0.as_ref()));
     }
@@ -2587,10 +2641,24 @@ async fn load_session_owner(
                         let data = result?;
                         drop(opening);
                         touch_worktree_for_session(&loaded_info).await;
-                        return Ok((PersistedInfo::loaded(data, &storage, &loaded_info), handle));
+                        return Ok((
+                            PersistedInfo::loaded(data, &storage, &loaded_info),
+                            handle,
+                            true,
+                        ));
                     }
                 }
             }
+        }
+        // A1: Never retire a directory actively owned by a live child worker on a cold root attach.
+        if opening.is_child_owned() {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!(
+                    "session '{}' is currently owned by an active child worker",
+                    loaded_info.id.0
+                ),
+            ));
         }
         opening.retire().await;
         match storage.load_summary(&loaded_info).await {
@@ -2602,10 +2670,85 @@ async fn load_session_owner(
                 let Some(client) = source.take() else {
                     return Err(error);
                 };
-                loaded_info = pull_on_miss(info, client, error).await?;
-                if session_dir(&loaded_info) != session_dir(info) {
+                if error.kind() != io::ErrorKind::NotFound {
+                    return Err(error);
+                }
+                if client.auth_manager.is_none()
+                    || crate::session::tombstone::is_deleted(info.id.0.as_ref())
+                {
+                    return Err(error);
+                }
+                // F5: Fetch remote metadata first without writing to disk, then acquire
+                // `Opening` for `fetched.info`'s directory before checking local presence or hydrating.
+                let fetched = match crate::remote::pull::fetch_remote_session(
+                    &info.id.0, client,
+                )
+                .await
+                {
+                    Ok(Some(fetched)) => fetched,
+                    Ok(None) => return Err(error),
+                    Err(e) => {
+                        tracing::warn!(session_id = %info.id, error = %e, "Backend pull fetch failed");
+                        return Err(error);
+                    }
+                };
+                let target_dir = session_dir(&fetched.info);
+                if target_dir != session_dir(&loaded_info) {
                     drop(opening);
-                    opening = store_actor::Opening::reserve(&session_dir(&loaded_info)).await?;
+                    loaded_info = fetched.info.clone();
+                    opening = store_actor::Opening::reserve(&target_dir).await?;
+                    let warm = resident()?;
+                    if let Some(handle) = opening.live()
+                        && (join_open || warm.is_some_and(|tx| tx.same_channel(&handle.tx)))
+                    {
+                        let (respond_to, response) = tokio::sync::oneshot::channel();
+                        if handle
+                            .tx
+                            .send(PersistenceMsg::Resume { respond_to })
+                            .is_ok()
+                            && let Ok(result) = response.await
+                        {
+                            match result {
+                                Err(e) if e.kind() == io::ErrorKind::BrokenPipe => {}
+                                result => {
+                                    let data = result?;
+                                    drop(opening);
+                                    touch_worktree_for_session(&loaded_info).await;
+                                    return Ok((
+                                        PersistedInfo::loaded(data, &storage, &loaded_info),
+                                        handle,
+                                        true,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    if opening.is_child_owned() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::WouldBlock,
+                            format!(
+                                "session '{}' is currently owned by an active child worker",
+                                loaded_info.id.0
+                            ),
+                        ));
+                    }
+                    opening.retire().await;
+                    if storage.load_summary(&loaded_info).await.is_ok() {
+                        storage.open_writer(&loaded_info).await?;
+                        break storage.load_session_without_updates(&loaded_info).await?;
+                    }
+                }
+                if crate::session::tombstone::is_deleted(info.id.0.as_ref()) {
+                    return Err(deleted_session_error(info.id.0.as_ref()));
+                }
+                match crate::remote::pull::hydrate_fetched_session(fetched).await {
+                    Ok(pulled_info) => {
+                        loaded_info = pulled_info;
+                    }
+                    Err(e) => {
+                        tracing::warn!(session_id = %info.id, error = %e, "Backend pull hydration failed");
+                        return Err(error);
+                    }
                 }
             }
         }
@@ -2656,7 +2799,7 @@ async fn load_session_owner(
     input.search_index = search_index;
     input.spawn(legacy_sync_registration, opening.publish(&handle));
 
-    Ok((persisted_info, handle))
+    Ok((persisted_info, handle, false))
 }
 
 /// List session summaries, optionally filtered by cwd (absolute path string).
@@ -2768,11 +2911,20 @@ pub async fn delete_session_history(
 
     let removed = match local_info {
         Some(info) => {
-            JsonlStorageAdapter::with_root(root)
-                .delete_session(&info)
+            // F7: Reserve the session directory and retire any live SessionStoreActor
+            // before removing files on disk so background I/O cannot race remove_dir_all.
+            let mut opening = store_actor::Opening::reserve(&session_dir(&info))
                 .await
                 .map_err(DeleteSessionError::Local)
                 .map_err(DeleteSessionError::incomplete)?;
+            opening.retire().await;
+            let delete_res = JsonlStorageAdapter::with_root(root)
+                .delete_session(&info)
+                .await
+                .map_err(DeleteSessionError::Local)
+                .map_err(DeleteSessionError::incomplete);
+            drop(opening);
+            delete_res?;
             Some(info)
         }
         None => None,
@@ -3022,7 +3174,9 @@ fn cleanup_stale_sessions_inner(
                 continue;
             }
         };
-        if entry.file_name().to_string_lossy().starts_with('.') {
+        let entry_name = entry.file_name();
+        let entry_name_str = entry_name.to_string_lossy();
+        if entry_name_str.starts_with('.') && !entry_name_str.starts_with(".expiring-") {
             continue;
         }
         let path = entry.path();
@@ -3071,6 +3225,10 @@ fn cleanup_stale_sessions_inner(
             }
         } else if let Ok(mtime) = metadata.modified()
             && is_stale(mtime, ttl_days)
+            && !path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|name| name.starts_with(".lock-"))
         {
             remove_stale_file(&path, &mut stats);
         }
@@ -3081,6 +3239,16 @@ fn cleanup_stale_sessions_inner(
 
 fn cleanup_session_dir(session_dir: &Path, ttl_days: u32) -> CleanupStats {
     let mut stats = CleanupStats::default();
+    if session_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| name.starts_with(".expiring-"))
+    {
+        if std::fs::remove_dir_all(session_dir).is_ok() {
+            stats.sessions_removed += 1;
+        }
+        return stats;
+    }
     let last_activity = match session_last_activity(session_dir) {
         Ok(t) => t,
         Err(error) => {
@@ -3095,12 +3263,63 @@ fn cleanup_session_dir(session_dir: &Path, ttl_days: u32) -> CleanupStats {
         }
     };
     if is_stale(last_activity, ttl_days) {
+        // B1: Serialize expiration with writer acquisition using a stable lock outside
+        // `session_dir`, recheck activity and lease eligibility under the lock, then
+        // atomically move the expired directory aside before recursive removal.
+        let dir_lock =
+            match crate::session::storage::journal_v2::try_lock_session_dir_for_expiration(
+                session_dir,
+            ) {
+                Ok(Some(lock)) => lock,
+                Ok(None) => return stats,
+                Err(error) => {
+                    stats.errors += 1;
+                    tracing::debug!(
+                        target: "xai_grok_shell::session::persistence",
+                        dir = %session_dir.display(),
+                        %error,
+                        "SESSION_CLEANUP_LOCK_ERROR"
+                    );
+                    return stats;
+                }
+            };
+        let rechecked = match session_last_activity(session_dir) {
+            Ok(t) => t,
+            Err(_) => return stats,
+        };
+        if !is_stale(rechecked, ttl_days) {
+            return stats;
+        }
         if !crate::session::storage::journal_v2::eligible_for_expiration(session_dir)
             .unwrap_or(false)
         {
             return stats;
         }
-        match std::fs::remove_dir_all(session_dir) {
+        let staged = session_dir.parent().and_then(|parent| {
+            let name = session_dir.file_name()?.to_str()?;
+            Some(parent.join(format!(".expiring-{name}-{}", uuid::Uuid::now_v7())))
+        });
+        let remove_target = if let Some(staged_dir) = staged {
+            match std::fs::rename(session_dir, &staged_dir) {
+                Ok(()) => staged_dir,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return stats,
+                Err(error) => {
+                    stats.errors += 1;
+                    tracing::warn!(
+                        target: "xai_grok_shell::session::persistence",
+                        dir = %session_dir.display(),
+                        %error,
+                        "SESSION_CLEANUP_RM_SESSION_ERROR"
+                    );
+                    return stats;
+                }
+            }
+        } else {
+            session_dir.to_path_buf()
+        };
+        crate::session::storage::journal_v2::cleanup_external_lock(session_dir);
+        drop(dir_lock);
+        match std::fs::remove_dir_all(&remove_target) {
             Ok(()) => {
                 stats.sessions_removed += 1;
                 tracing::info!(
@@ -3113,7 +3332,7 @@ fn cleanup_session_dir(session_dir: &Path, ttl_days: u32) -> CleanupStats {
                 stats.errors += 1;
                 tracing::warn!(
                     target: "xai_grok_shell::session::persistence",
-                    dir = %session_dir.display(),
+                    dir = %remove_target.display(),
                     %error,
                     "SESSION_CLEANUP_RM_SESSION_ERROR"
                 );
@@ -3153,17 +3372,36 @@ fn prune_blob_dirs(session_dir: &Path, ttl_days: u32, stats: &mut CleanupStats) 
     }
 }
 
-/// Newest mtime among the session dir's own regular files (the dir's own mtime if it has none).
-/// `updates.jsonl` grows with every persisted update and `mark_session_live` bumps `summary.json`
-/// on every attach; loading alone rewrites neither.
+/// Newest mtime among the session dir's own regular files and `journal/` segments
+/// (the dir's own mtime if it has none). Including `journal/` ensures sessions whose
+/// best-effort top-level `summary.json` is stale or absent are never expired early (B1/F18).
 fn session_last_activity(session_dir: &Path) -> io::Result<std::time::SystemTime> {
     let mut newest: Option<std::time::SystemTime> = None;
     for entry in std::fs::read_dir(session_dir)? {
-        let metadata = std::fs::symlink_metadata(entry?.path())?;
+        let path = entry?.path();
+        let metadata = std::fs::symlink_metadata(&path)?;
         if metadata.file_type().is_file()
             && let Ok(mtime) = metadata.modified()
         {
             newest = Some(newest.map_or(mtime, |n| n.max(mtime)));
+        }
+    }
+    let journal_dir = session_dir.join("journal");
+    if let Ok(journal_meta) = std::fs::symlink_metadata(&journal_dir)
+        && journal_meta.file_type().is_dir()
+    {
+        if let Ok(mtime) = journal_meta.modified() {
+            newest = Some(newest.map_or(mtime, |n| n.max(mtime)));
+        }
+        if let Ok(entries) = std::fs::read_dir(&journal_dir) {
+            for entry in entries.flatten() {
+                if let Ok(metadata) = std::fs::symlink_metadata(entry.path())
+                    && metadata.file_type().is_file()
+                    && let Ok(mtime) = metadata.modified()
+                {
+                    newest = Some(newest.map_or(mtime, |n| n.max(mtime)));
+                }
+            }
         }
     }
     match newest {

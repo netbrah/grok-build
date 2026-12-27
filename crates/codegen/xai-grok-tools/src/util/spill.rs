@@ -165,27 +165,73 @@ impl SpillContext {
     }
 }
 
-/// Decode JSON escapes before scanning. Keep the original formatting unless a
-/// decoded string actually changed.
+/// Inspect both the decoded keys and their values before scanning the wire text.
+pub fn scrub_json(value: &mut Value) -> bool {
+    match value {
+        Value::Object(map) => {
+            let mut changed = false;
+            for (key, mut field) in std::mem::take(map) {
+                let name = key.to_ascii_lowercase().replace(['-', '_'], "");
+                if matches!(
+                    name.as_str(),
+                    "apikey"
+                        | "accesstoken"
+                        | "refreshtoken"
+                        | "idtoken"
+                        | "token"
+                        | "secret"
+                        | "clientsecret"
+                        | "password"
+                        | "authorization"
+                        | "privatekey"
+                        | "secretaccesskey"
+                        | "cookie"
+                        | "setcookie"
+                ) {
+                    field = Value::String("[REDACTED_SECRET]".into());
+                    changed = true;
+                } else {
+                    changed |= scrub_json(&mut field);
+                }
+                let clean = xai_grok_secrets::redact_secrets(&key);
+                changed |= clean != key;
+                map.insert(clean.into_owned(), field);
+            }
+            changed
+        }
+        Value::Array(items) => {
+            let mut changed = false;
+            for item in items {
+                changed |= scrub_json(item);
+            }
+            changed
+        }
+        Value::String(text) => {
+            let clean = scrub(text);
+            if clean == *text {
+                return false;
+            }
+            *text = clean;
+            true
+        }
+        _ => false,
+    }
+}
+
 pub fn scrub(input: &str) -> String {
-    if matches!(
+    let serialized;
+    let text = if matches!(
         input.trim_start().as_bytes().first(),
         Some(b'{' | b'[' | b'"')
     ) && let Ok(mut json) = serde_json::from_str::<Value>(input)
+        && scrub_json(&mut json)
     {
-        let mut changed = false;
-        xai_grok_secrets::walk_json_strings(&mut json, &mut |s| {
-            let redacted = xai_grok_secrets::redact_secrets(s);
-            if redacted != s.as_str() {
-                *s = redacted.into_owned();
-                changed = true;
-            }
-        });
-        if changed {
-            return json.to_string();
-        }
-    }
-    xai_grok_secrets::redact_secrets(input).into_owned()
+        serialized = json.to_string();
+        &serialized
+    } else {
+        input
+    };
+    xai_grok_secrets::redact_secrets(text).into_owned()
 }
 
 /// Keep a full Wave 1 overlap before committing streamed terminal records.
@@ -205,7 +251,14 @@ pub fn terminal_boundary(bytes: &[u8], live: bool) -> usize {
     };
     let end = last + 1;
     let prefix = String::from_utf8_lossy(bytes.get(..end).unwrap_or_default());
-    let trimmed = prefix.trim_end();
+    // Snapshot callers still pass raw bytes. Keep the cut in raw offsets.
+    let stripped;
+    let trimmed = if prefix.contains('\x1b') {
+        stripped = strip_ansi_escapes::strip_str(&prefix);
+        stripped.trim_end()
+    } else {
+        prefix.trim_end()
+    };
     // A PEM block, assignment, or authorization header may span lines.
     if trimmed.ends_with([':', '='])
         || trimmed
@@ -472,6 +525,23 @@ pub(crate) mod tests {
             scope.render(json, 1024).await,
             r#"{"nested":["Bearer [REDACTED_SECRET]"]}"#
         );
+    }
+
+    #[tokio::test]
+    async fn spill_scrubs_decoded_keys_and_nested_credentials_before_publication() {
+        let scope = SpillContext::new(Arc::new(Store::default()));
+        let input = r#"{"password":"plain-sentinel","pad":"PAD","rows":[{"clientSecret":["hidden-sentinel"]},{"sk-\u0031234567890123456789012":"Bearer FIXTURE"},{"API_KEY":"short"}]}"#
+            .replace("PAD", &".".repeat(20_000))
+            .replace("FIXTURE", &"abc".repeat(12));
+        let preview = scope.render(&input, 500).await;
+        let stored = scope.read(REFERENCE).await.unwrap();
+        for text in [&preview, &stored] {
+            assert!(text.contains("[REDACTED_SECRET]"));
+            for secret in ["sentinel", "short", "234567890", "abcabcabc"] {
+                assert!(!text.contains(secret));
+            }
+        }
+        assert!(serde_json::from_str::<Value>(&stored).is_ok());
     }
 
     #[tokio::test]

@@ -1446,6 +1446,8 @@ pub(crate) async fn spawn_session_actor(
         // MA-3 (spec Q1.1): the v2 multi-agent feature tier, resolved per
         // session like the sibling feature booleans (ships dark).
         multi_agent_v2_feature: crate::util::config::resolve_multi_agent_v2_feature(),
+        // Wave 4B opt-in Layer 4A agent teams feature (default off).
+        agent_teams_feature: crate::util::config::resolve_agent_teams_feature(),
         // MA-3.1 (M-1): the session-row gate input. Starts at the spawn
         // model; `handle_set_session_model` keeps it current.
         session_model_id: std::sync::Arc::new(std::sync::RwLock::new(session_model_id.clone())),
@@ -2088,6 +2090,7 @@ pub(crate) async fn spawn_session_actor(
         unattributed_background_usage: std::sync::atomic::AtomicBool::new(false),
         current_prompt_id: current_prompt_id.clone(),
         pending_native_agent_messages: std::sync::Mutex::new(Vec::new()),
+        pending_worker_time_reminders: Default::default(),
         active_work: active_work.clone(),
         pending_interactions: pending_interactions.clone(),
         telemetry_enabled,
@@ -2714,6 +2717,51 @@ impl SessionThread {
         match &self.0 {
             SessionExit::Root(thread) => thread.is_finished(),
             SessionExit::Child(exit) => exit.is_closed(),
+        }
+    }
+
+    /// Transfer exit cleanup to a background watcher that runs `on_exit` once the
+    /// underlying session thread/task exits, returning a replacement handle whose
+    /// `is_finished()` stays `false` until both exit and `on_exit` complete (A3/F16).
+    pub fn watch_exit(self, on_exit: impl FnOnce() + Send + 'static) -> Self {
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        match self.0 {
+            SessionExit::Root(handle) => {
+                let on_exit = std::sync::Arc::new(std::sync::Mutex::new(Some(on_exit)));
+                let on_exit_thread = std::sync::Arc::clone(&on_exit);
+                if std::thread::Builder::new()
+                    .name("session-exit-watcher".into())
+                    .spawn(move || {
+                        let _done = done_rx;
+                        let _ = handle.join();
+                        if let Some(f) = on_exit_thread
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .take()
+                        {
+                            f();
+                        }
+                    })
+                    .is_err()
+                {
+                    if let Some(f) = on_exit
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take()
+                    {
+                        f();
+                    }
+                }
+                Self(SessionExit::Child(done_tx))
+            }
+            SessionExit::Child(mut exit) => {
+                tokio::spawn(async move {
+                    let _done = done_rx;
+                    exit.closed().await;
+                    on_exit();
+                });
+                Self(SessionExit::Child(done_tx))
+            }
         }
     }
 
@@ -3745,15 +3793,16 @@ async fn dispatch_user_question_request(
                 match acp_result {
                     Ok(raw) => {
                         let raw_bytes = raw.0.get().as_bytes().to_vec();
-                        let parsed = match serde_json::from_str::<AskUserQuestionExtResponse>(
-                            raw.0.get(),
-                        ) {
-                            Ok(typed) => Ok(typed.into_response(questions_for_response)),
-                            Err(e) => Err(UserQuestionError::MalformedResponse(
-                                e.to_string(),
-                            )),
-                        };
-                        (parsed, Some(raw_bytes))
+                        match serde_json::from_str::<AskUserQuestionExtResponse>(raw.0.get()) {
+                            Ok(typed) => (
+                                Ok(typed.into_response(questions_for_response)),
+                                Some(raw_bytes),
+                            ),
+                            Err(e) => {
+                                // R20: Do not settle Succeeded on malformed replies.
+                                (Err(UserQuestionError::MalformedResponse(e.to_string())), None)
+                            }
+                        }
                     }
                     Err(e) => (Err(UserQuestionError::TransportError(e.to_string())), None),
                 }

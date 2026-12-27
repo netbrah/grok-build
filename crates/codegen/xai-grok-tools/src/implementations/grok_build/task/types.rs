@@ -244,6 +244,108 @@ register_resource!("grok_build", "AgentMailboxIdentity", AgentMailboxIdentity);
 #[derive(Clone, Copy, Default)]
 pub struct NativeAgentsEnabled(pub bool);
 
+/// Minimum non-zero `wait_agent` timeout in milliseconds (10 seconds).
+pub const MIN_WAIT_TIMEOUT_MS: u64 = 10_000;
+/// Maximum `wait_agent` timeout in milliseconds (1 hour).
+pub const MAX_WAIT_TIMEOUT_MS: u64 = 3_600_000;
+/// Bounded FIFO mailbox depth per agent team member.
+pub const MAX_TEAM_MAILBOX_DEPTH: usize = 64;
+/// Maximum byte length of a single native team inter-agent message body.
+pub const MAX_TEAM_MESSAGE_BYTES: usize = 32_768;
+/// Default maximum resident team workers per root session before LRU disk-park.
+pub const DEFAULT_MAX_RESIDENT_TEAM_WORKERS: usize = 4;
+
+/// Clamp `wait_agent` timeouts into `[10_000, 3_600_000]` ms while preserving `0`
+/// as an explicit non-blocking poll.
+pub const fn clamp_native_wait_timeout_ms(timeout_ms: u64) -> u64 {
+    if timeout_ms == 0 {
+        0
+    } else if timeout_ms < MIN_WAIT_TIMEOUT_MS {
+        MIN_WAIT_TIMEOUT_MS
+    } else if timeout_ms > MAX_WAIT_TIMEOUT_MS {
+        MAX_WAIT_TIMEOUT_MS
+    } else {
+        timeout_ms
+    }
+}
+
+/// Clamp `wait_agent` timeouts with optional `[agent_teams]` min/max overrides while
+/// staying inside the hard `[10_000, 3_600_000]` ms safety rails and preserving `0`
+/// as a non-blocking poll.
+pub fn clamp_native_wait_timeout_ms_with_bounds(
+    timeout_ms: u64,
+    min_override: Option<u64>,
+    max_override: Option<u64>,
+) -> u64 {
+    if timeout_ms == 0 {
+        return 0;
+    }
+    let min_ms = min_override
+        .unwrap_or(MIN_WAIT_TIMEOUT_MS)
+        .clamp(MIN_WAIT_TIMEOUT_MS, MAX_WAIT_TIMEOUT_MS);
+    let max_ms = max_override
+        .unwrap_or(MAX_WAIT_TIMEOUT_MS)
+        .clamp(min_ms, MAX_WAIT_TIMEOUT_MS);
+    clamp_native_wait_timeout_ms(timeout_ms).clamp(min_ms, max_ms)
+}
+
+/// Input to deterministic zero-LLM inbound native team message triage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NativeMessageTriageInput<'a> {
+    pub sender_id: &'a str,
+    pub recipient_id: &'a str,
+    pub recipient_running: bool,
+    pub recipient_idle_parked: bool,
+    pub recipient_draining: bool,
+    pub recipient_active_turns: u32,
+    pub trigger_turn: bool,
+    pub pending_non_urgent_from_sender: usize,
+    pub supersedes_pending_notify: bool,
+}
+
+/// Disposition returned by deterministic inbound native team message triage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeMessageTriageDecision {
+    /// Wake an idle/parked worker or deliver immediately.
+    WakeNow,
+    /// Defer into the recipient's bounded FIFO mailbox without forcing a wake.
+    DeferQueued,
+    /// Suppress a self-loop or redundant bursty non-urgent notification.
+    DropSuperseded { reason: &'static str },
+    /// Explicitly reject delivery (for example, recipient draining/torn down).
+    ExplicitlyRejected { reason: &'static str },
+}
+
+/// Communication topology mode for an opt-in Layer 4A agent team.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum TeamTopologyMode {
+    /// Default: workers communicate only with `/root` (no direct peer-to-peer edges).
+    #[default]
+    HubAndSpoke,
+    /// Opt-in: same-team workers may exchange peer-to-peer messages.
+    PeerMesh,
+}
+
+impl TeamTopologyMode {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "hub_and_spoke" | "hub-and-spoke" | "hubandspoke" => Some(Self::HubAndSpoke),
+            "peer_mesh" | "peer-mesh" | "peermesh" => Some(Self::PeerMesh),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::HubAndSpoke => "hub_and_spoke",
+            Self::PeerMesh => "peer_mesh",
+        }
+    }
+}
+
 register_resource!("grok_build", "NativeAgentsEnabled", NativeAgentsEnabled);
 
 /// Intersect two optional capability modes so a nested spawn can never widen past its spawner's

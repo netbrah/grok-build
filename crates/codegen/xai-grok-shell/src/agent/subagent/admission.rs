@@ -49,6 +49,15 @@ pub(super) struct SubagentContract {
     pub group: Option<String>,
     pub time_limit_ms: Option<u64>,
     pub spawning_turn: Option<String>,
+    /// Explicit team membership scope persisted on first lease for cold-revive contract preservation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_id: Option<String>,
+    /// Team member role persisted on first lease (`ColdReviveContractPreserved`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_role: Option<String>,
+    /// Team topology mode (`"hub_and_spoke"` or `"peer_mesh"`) persisted on first lease.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topology_mode: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -372,14 +381,19 @@ impl ParentStore {
     }
 }
 
-fn subset(new: &SubagentContract, old: &SubagentContract) -> bool {
+pub(super) fn subset(new: &SubagentContract, old: &SubagentContract) -> bool {
     let (Some(now), Some(then)) = (
         new.ceiling.permission_ceiling,
         old.ceiling.permission_ceiling,
     ) else {
         return false;
     };
-    new.depth >= old.depth
+    let depth_ok = if old.team_id.is_some() {
+        new.depth == old.depth
+    } else {
+        new.depth >= old.depth
+    };
+    depth_ok
         && old
             .time_limit_ms
             .is_none_or(|limit| new.time_limit_ms.is_some_and(|next| next <= limit))
@@ -392,6 +406,9 @@ fn subset(new: &SubagentContract, old: &SubagentContract) -> bool {
             .allowed_tools
             .iter()
             .all(|id| old.allowed_tools.contains(id))
+        && new.team_id == old.team_id
+        && new.team_role == old.team_role
+        && new.topology_mode == old.topology_mode
 }
 
 impl ShellCompletionData {
@@ -734,6 +751,27 @@ impl Terminal {
         Ok(())
     }
 
+    fn abandoned() -> Self {
+        let message = "Worker session ended before confirming completion.".to_owned();
+        Self {
+            admission_digest: String::new(),
+            rank: 3,
+            output_digest: digest(message.as_bytes()),
+            output_ref: None,
+            preview: message.clone(),
+            error: Some(message),
+            tokens: 0,
+            total_tokens: 0,
+            output_tokens: 0,
+            output_usage_incomplete: false,
+            turns: 0,
+            tool_calls: 0,
+            duration_ms: 0,
+            remaining_ms: None,
+            time_limit_reminded: false,
+        }
+    }
+
     fn result(&self, contract: &SubagentContract) -> SubagentResult {
         SubagentResult {
             subagent_id: contract.child.clone(),
@@ -886,8 +924,20 @@ pub(crate) async fn recover(
         if backend.inspect(&contract.child).await.is_some() {
             continue;
         }
-        let Some(t) = store.reconcile(&contract, bytes, &index).await? else {
-            continue;
+        let t = match store.reconcile(&contract, bytes, &index).await? {
+            Some(t) => t,
+            None => {
+                // D3: Keep Tier 1 and Tier 2 crash recovery consistent — once an attempt
+                // was admitted or explicitly abandoned, emit one durable indeterminate
+                // completion instead of silently dropping it or letting legacy meta.json
+                // misclassify it as Cancelled.
+                if !index.contains_key(contract.key("admitted").as_str())
+                    && !index.contains_key(contract.key("abandoned").as_str())
+                {
+                    continue;
+                }
+                Terminal::abandoned()
+            }
         };
         let result = t.result(&contract);
         if !index.contains_key(contract.key("observed").as_str())
@@ -925,7 +975,14 @@ pub(crate) async fn recover(
             {
                 persist_running_meta_as_finish(&meta_dir, meta, &finish);
             }
-            if emit_subagent_notification(gateway, &contract.parent, finish, Some(&parent.cmd_tx)) {
+            if super::spawn::emit_subagent_notification_durable(
+                gateway,
+                &contract.parent,
+                finish,
+                Some(&parent.cmd_tx),
+            )
+            .await
+            {
                 store
                     .write(&contract.key("presented"), b"1".to_vec())
                     .await?;

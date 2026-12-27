@@ -113,9 +113,23 @@ impl SessionEmbeddingResolver {
                 let next = bind(other)?;
                 let other = next.route.as_ref()?;
                 let caps = &other.wire_capabilities;
+                // Each row owns a distinct slot and generation, even when
+                // both refer to the same currently trusted named helper.
+                let same_auth = match (&route.helper_scope, &other.helper_scope) {
+                    (Some(a), Some(b)) => {
+                        a.name == b.name
+                            && [a, b].iter().all(|scope| {
+                                xai_grok_config::VerifiedModelCommand::is_current_generation(
+                                    &scope.model_key,
+                                    scope.generation,
+                                )
+                            })
+                    }
+                    (None, None) => sampler.api_key == next.api_key,
+                    _ => false,
+                };
                 if route.provider != other.provider
-                    || route.helper_scope != other.helper_scope
-                    || sampler.api_key != next.api_key
+                    || !same_auth
                     || sampler.base_url != next.base_url
                     || sampler.extra_headers != next.extra_headers
                     || sampler.env_http_headers != next.env_http_headers
@@ -217,6 +231,71 @@ mod tests {
             entry.info.auth_scheme = AuthScheme::XGoogApiKey;
         }
         entry
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn memory_exec_helper_binds_chat_rows_for_embedding_and_effort_slugs() {
+        use xai_grok_sampling_types::ReasoningEffort;
+        use xai_grok_test_support::EnvGuard;
+
+        let home = tempfile::tempdir().unwrap();
+        let _home = EnvGuard::set("GROK_HOME", home.path());
+        let _managed = EnvGuard::set("GROK_MANAGED_CONFIG_PATH", home.path().join("managed.toml"));
+        let _campaign = EnvGuard::set("GROK_CAMPAIGNS_OVERRIDE", "[]");
+        let file = home.path().join("config.toml");
+        let source = r#"
+            [auth_provider.local]
+            command = "printf minted"
+            [model.chat1]
+            base_url = "https://chat.example/v1"
+            auth_provider = "local"
+            [model.chat2]
+            base_url = "https://chat.example/v1"
+            auth_provider = "local"
+        "#;
+        std::fs::write(&file, source).unwrap();
+        let (models, _temp) = manager_with_entries();
+        let resolver = SessionEmbeddingResolver {
+            chat: ChatStateHandle::noop(),
+            models,
+            auth_manager: None,
+            persistence: tokio::sync::mpsc::unbounded_channel().0,
+            session_id: "session".into(),
+        };
+        for key in ["chat1", "chat2"] {
+            let (mut entry, _) = config::resolve_routed_model(key, None, None)
+                .unwrap()
+                .unwrap();
+            assert!(entry.effective_auth_provider().unwrap().scope().is_some());
+            entry.info.wire_capabilities = Some(WireCapabilities {
+                embeddings: Embeddings::VertexPredict,
+                ..Default::default()
+            });
+            entry.info.variants = vec![config::ModelVariant {
+                effort: ReasoningEffort::High,
+                model_id: format!("{key}-high"),
+            }];
+            resolver.models.insert_test_entry(key, entry);
+        }
+        let slug = "projects/test/locations/global/publishers/google/models/text-embedding-005";
+        let mut embedding = resolver.explicit_config("custom", slug, None).unwrap();
+        resolver.authenticate(&mut embedding).await.unwrap();
+        assert_eq!(embedding.api_key.as_deref(), Some("minted"));
+        assert_eq!(embedding.model, slug);
+        // Only one slot has a token. A sibling's empty cache is not a different authority.
+        assert!(resolver.explicit_config("custom", slug, None).is_some());
+        let mut effort = resolver
+            .explicit_config("custom", "chat1-high", None)
+            .unwrap();
+        resolver.authenticate(&mut effort).await.unwrap();
+        assert_eq!(effort.model, "chat1-high");
+        let mut wrong = effort.clone();
+        wrong.base_url = "https://other.example/v1".into();
+        assert!(resolver.authenticate(&mut wrong).await.is_none());
+        std::fs::write(&file, source.replace("printf minted", "printf changed")).unwrap();
+        assert!(resolver.authenticate(&mut effort).await.is_none());
     }
 
     #[tokio::test]

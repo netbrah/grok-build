@@ -125,6 +125,8 @@ pub fn affinity_compatible(
     match kind {
         NativeKind::AnthropicThinking { prefix_binding } => {
             prior_rewrite <= prefix_binding
+                && source.is_complete()
+                && target.is_complete()
                 && source.wire == Wire::Messages
                 && target.wire == Wire::Messages
                 && source.provider_id == target.provider_id
@@ -132,7 +134,8 @@ pub fn affinity_compatible(
                 && source.account_scope == target.account_scope
                 && source.enc_affinity_pin == target.enc_affinity_pin
                 && source.responses_framing == target.responses_framing
-                && source.thinking_enabled == target.thinking_enabled
+                && source.thinking_enabled
+                && target.thinking_enabled
                 && source.replay_affecting_betas == target.replay_affecting_betas
         }
         NativeKind::GeminiThought => gc_sig_compat(source, target),
@@ -569,6 +572,61 @@ mod tests {
             let result = retry.finish(context(&target), http, terminal, &mut current);
             assert_eq!(result.login, http == 401);
             assert_eq!(current.committed().len(), usize::from(http == 200));
+        }
+    }
+
+    #[test]
+    fn anthropic_thinking_requires_complete_identities_and_thinking_enabled() {
+        let base = ReplayAffinity {
+            thinking_enabled: true,
+            ..route("Anthropic", Wire::Messages, "claude-opus")
+        };
+        let kind = NativeKind::AnthropicThinking { prefix_binding: 1 };
+        assert!(affinity_compatible(kind, &base, &base, 1));
+
+        // Both thinking_enabled == false must NOT match (P1-8).
+        let disabled = ReplayAffinity {
+            thinking_enabled: false,
+            ..base.clone()
+        };
+        assert!(!affinity_compatible(kind, &disabled, &disabled, 1));
+        assert!(!affinity_compatible(kind, &base, &disabled, 1));
+        assert!(!affinity_compatible(kind, &disabled, &base, 1));
+
+        // Same-empty and one-empty required identity fields must NOT match (P1-8 / F33).
+        let empty_variants = [
+            ReplayAffinity {
+                provider_id: String::new(),
+                ..base.clone()
+            },
+            ReplayAffinity {
+                endpoint_origin: String::new(),
+                ..base.clone()
+            },
+            ReplayAffinity {
+                wire_model_id: String::new(),
+                ..base.clone()
+            },
+            ReplayAffinity {
+                account_scope: String::new(),
+                ..base.clone()
+            },
+            ReplayAffinity {
+                enc_affinity_pin: String::new(),
+                ..base.clone()
+            },
+            ReplayAffinity {
+                responses_framing: String::new(),
+                ..base.clone()
+            },
+        ];
+        for incomplete in &empty_variants {
+            assert!(
+                !affinity_compatible(kind, incomplete, incomplete, 1),
+                "two incomplete bindings must not match: {incomplete:?}"
+            );
+            assert!(!affinity_compatible(kind, incomplete, &base, 1));
+            assert!(!affinity_compatible(kind, &base, incomplete, 1));
         }
     }
 }

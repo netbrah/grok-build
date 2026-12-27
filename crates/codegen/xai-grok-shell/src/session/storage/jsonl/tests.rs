@@ -2664,3 +2664,286 @@ async fn journal_v2_delete_mixed_case_legacy_only_keeps_legacy_bytes() {
     assert!(guarded.delete_session(&info).await.is_err());
     assert_eq!(std::fs::read(summary).unwrap(), before);
 }
+
+#[tokio::test]
+async fn stale_adapter_cannot_overwrite_sidecars_or_compaction_after_close() {
+    use crate::extensions::notification::CompactionSegmentFile;
+    use crate::session::goal_tracker::GoalTracker;
+    use crate::session::persistence::UserFeedbackEntry;
+    use crate::tools::todo::{TodoId, TodoItem, TodoPriority, TodoStatus};
+
+    let home = TempDir::new().unwrap();
+    let info = create_test_info();
+    let adapter_a = JsonlStorageAdapter::with_root(home.path().to_owned());
+    let adapter_b = JsonlStorageAdapter::with_root(home.path().to_owned());
+    let adapter_c = JsonlStorageAdapter::with_root(home.path().to_owned());
+
+    adapter_a.init_session(&info, default_model_id()).await.unwrap();
+    // Adapter B caches the same gen-1 journal handle via WRITERS.
+    adapter_b.open_writer(&info).await.unwrap();
+    // Adapter A closes the gen-1 journal, fencing it off.
+    adapter_a.close_writer(&info).await.unwrap();
+
+    // Successor Adapter C acquires gen-2 and writes plan, goal, and compaction state.
+    adapter_c.open_writer(&info).await.unwrap();
+    let mut successor_plan = TodoState::default();
+    successor_plan.push(
+        TodoId::from("c1"),
+        TodoItem {
+            content: "successor-plan".into(),
+            status: TodoStatus::Pending,
+            priority: TodoPriority::Medium,
+            meta: None,
+        },
+    );
+    adapter_c.write_plan_state(&info, &successor_plan).await.unwrap();
+    let mut tracker = GoalTracker::new(adapter_c.session_dir(&info));
+    tracker.create_goal(
+        "g1".into(),
+        "keep-me".into(),
+        None,
+        0,
+        "2026-01-01T00:00:00Z".into(),
+        None,
+    );
+    let goal_state = tracker.snapshot().unwrap().clone();
+    adapter_c.write_goal_mode_state(&info, &goal_state).await.unwrap();
+    let seg = |summary: &str| CompactionSegmentFile {
+        items: vec![ConversationItem::user("a")],
+        summary: summary.to_string(),
+        detail: xai_chat_state::CompactionDetail::Verbose,
+        timestamp: "2026-01-01T00:00:00Z".to_string(),
+    };
+    adapter_c.write_compaction_segment(&info, &seg("successor-seg")).await.unwrap();
+
+    // B3 & F17: Stale Adapter B must fail on sidecar publish/unlink and compaction segment writes.
+    assert!(adapter_b.write_plan_state(&info, &TodoState::default()).await.is_err());
+    assert!(adapter_b.delete_goal_mode_state(&info).await.is_err());
+    let fb = crate::session::persistence::LocalFeedbackEntry::UserFeedback(UserFeedbackEntry {
+        submitted_at: chrono::Utc::now(),
+        session_id: info.id.0.to_string(),
+        turn_number: None,
+        solicited: false,
+        request_id: None,
+        dismissed: true,
+        submission: None,
+    });
+    assert!(adapter_b.append_feedback(&info, &fb).await.is_err());
+    assert!(adapter_b.write_compaction_segment(&info, &seg("stale-seg")).await.is_err());
+
+    // Successor C's state remains intact.
+    let loaded = adapter_c.load_session_without_updates(&info).await.unwrap();
+    let plan_contents: Vec<_> = loaded
+        .plan_state
+        .as_ref()
+        .unwrap()
+        .todo_items()
+        .map(|i| i.content.as_str())
+        .collect();
+    assert_eq!(plan_contents, vec!["successor-plan"]);
+    assert_eq!(loaded.goal_mode_state.as_ref().unwrap().objective, "keep-me");
+    let compaction_dir = adapter_c
+        .session_dir(&info)
+        .join(xai_compaction_transcript::COMPACTION_DIR);
+    assert!(compaction_dir.join("segment_000.md").exists());
+    assert!(!compaction_dir.join("segment_001.md").exists());
+    adapter_c.close_writer(&info).await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn frozen_journal_evicted_from_cache_and_recovers_on_next_write() {
+    let home = TempDir::new().unwrap();
+    let info = create_test_info();
+    let adapter = JsonlStorageAdapter::with_root(home.path().to_owned());
+    adapter.init_session(&info, default_model_id()).await.unwrap();
+    adapter
+        .append_chat_message(&info, &ConversationItem::user("before-fault"))
+        .await
+        .unwrap();
+
+    // Force a transient I/O error during a large CAS spill by making blobs/ read-only.
+    let blobs_dir = adapter.session_dir(&info).join("blobs");
+    std::fs::create_dir_all(&blobs_dir).unwrap();
+    set_unix_mode(&blobs_dir, 0o555);
+    let large = ConversationItem::user("x".repeat(32 * 1024));
+    let err = adapter.append_chat_message(&info, &large).await;
+    // Restore permissions before asserting so cleanup always succeeds.
+    set_unix_mode(&blobs_dir, 0o700);
+    // Only assert fault-recovery when running as non-root (root bypasses 0o555).
+    if err.is_err() {
+        // F8: Cached frozen journal must be evicted so the next write recovers in a new generation.
+        adapter
+            .append_chat_message(&info, &ConversationItem::user("after-recovery"))
+            .await
+            .unwrap();
+        let loaded = adapter.load_session_without_updates(&info).await.unwrap();
+        let texts: Vec<_> = loaded.chat_history.iter().map(|i| i.text_content()).collect();
+        assert_eq!(texts, vec!["before-fault", "after-recovery"]);
+    }
+    adapter.close_writer(&info).await.unwrap();
+}
+
+#[tokio::test]
+async fn read_only_load_preserves_legacy_v1_workflow_runs() {
+    use crate::session::workflow::store::{
+        script_revision_path, WorkflowRunManifest, WORKFLOW_RUN_MANIFEST_VERSION,
+    };
+    use crate::session::workflow::tracker::WorkflowTracker;
+
+    let home = TempDir::new().unwrap();
+    let info = create_test_info();
+    let old = legacy_dir(home.path(), &info);
+    std::fs::write(
+        old.join("chat_history.jsonl"),
+        format!(
+            "{}\n",
+            serde_json::to_string(&ConversationItem::user("legacy-turn")).unwrap()
+        ),
+    )
+    .unwrap();
+    let mut tracker = WorkflowTracker::default();
+    let state = tracker.start_run(
+        "wf_legacy".into(),
+        "demo".into(),
+        "ship".into(),
+        Vec::new(),
+        None,
+        Some("workflows/wf_legacy/journal.jsonl".into()),
+    );
+    let run_dir = old.join("workflows/wf_legacy");
+    std::fs::create_dir_all(run_dir.join("scripts")).unwrap();
+    std::fs::write(script_revision_path(&run_dir, 0), "complete(\"ok\");").unwrap();
+    std::fs::write(run_dir.join("args.json"), r#"{"objective":"ship"}"#).unwrap();
+    let manifest = WorkflowRunManifest {
+        version: WORKFLOW_RUN_MANIFEST_VERSION,
+        state,
+        script_revision: 0,
+    };
+    std::fs::write(
+        run_dir.join("state.json"),
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    let adapter = JsonlStorageAdapter::with_root(home.path().to_owned());
+    assert!(!adapter.session_dir(&info).exists());
+
+    // F19: Both read-only loaders must surface legacy v1 workflow_runs without creating sessions-v2/.
+    let loaded_no_updates = adapter.load_session_without_updates(&info).await.unwrap();
+    assert_eq!(loaded_no_updates.workflow_runs.len(), 1);
+    assert_eq!(loaded_no_updates.workflow_runs[0].manifest.state.run_id, "wf_legacy");
+    assert!(!adapter.session_dir(&info).exists());
+
+    let loaded_full = adapter.load_session(&info).await.unwrap();
+    assert_eq!(loaded_full.workflow_runs.len(), 1);
+    assert_eq!(loaded_full.workflow_runs[0].manifest.state.run_id, "wf_legacy");
+    assert!(!adapter.session_dir(&info).exists());
+}
+
+#[tokio::test]
+async fn f09_r13_load_workflow_runs_honors_cleared_tombstone_and_higher_revision() {
+    use crate::session::persistence::store_actor;
+    use crate::session::script_replay_host::SessionScriptReplayHost;
+    use crate::session::workflow::store::{
+        WORKFLOW_RUN_MANIFEST_VERSION, WorkflowRunManifest, WorkflowStateDoc, script_revision_path,
+    };
+    use crate::session::workflow::tracker::WorkflowTracker;
+
+    let home = TempDir::new().unwrap();
+    let info = create_test_info();
+    let adapter = JsonlStorageAdapter::with_root(home.path().to_owned());
+    let dir = adapter.session_dir(&info);
+
+    let mut tracker = WorkflowTracker::default();
+    let mut cleared_state = tracker.start_run(
+        "wf_cleared".into(),
+        "demo".into(),
+        "cleared-run".into(),
+        Vec::new(),
+        None,
+        None,
+    );
+    cleared_state.revision = 1;
+    let cleared_manifest = WorkflowRunManifest {
+        version: WORKFLOW_RUN_MANIFEST_VERSION,
+        state: cleared_state,
+        script_revision: 0,
+    };
+
+    let mut rev_state = tracker.start_run(
+        "wf_rev".into(),
+        "demo".into(),
+        "rev-run".into(),
+        Vec::new(),
+        None,
+        None,
+    );
+    rev_state.revision = 1;
+    let stale_manifest = WorkflowRunManifest {
+        version: WORKFLOW_RUN_MANIFEST_VERSION,
+        state: rev_state.clone(),
+        script_revision: 0,
+    };
+    rev_state.revision = 5;
+    let newer_manifest = WorkflowRunManifest {
+        version: WORKFLOW_RUN_MANIFEST_VERSION,
+        state: rev_state,
+        script_revision: 0,
+    };
+
+    // Write StateDocUpdated for both runs (rev 1) into journal_v2.
+    let handle = store_actor::tests::reopen_test_store(&dir).await;
+    let host = SessionScriptReplayHost::new(handle.tx.clone());
+    let script_blob = host.put_blob(b"complete(\"ok\");").await.unwrap();
+    let args_blob = host.put_blob(br#"{"objective":"ship"}"#).await.unwrap();
+    let cleared_doc = WorkflowStateDoc {
+        version: WORKFLOW_RUN_MANIFEST_VERSION,
+        manifest: cleared_manifest.clone(),
+        script_blob,
+        args_blob,
+        effort: None,
+        cleared: false,
+    };
+    let stale_doc = WorkflowStateDoc {
+        version: WORKFLOW_RUN_MANIFEST_VERSION,
+        manifest: stale_manifest.clone(),
+        script_blob,
+        args_blob,
+        effort: None,
+        cleared: false,
+    };
+    host.update_state_doc(
+        "workflow:wf_cleared",
+        &serde_json::to_vec(&cleared_doc).unwrap(),
+    )
+    .await
+    .unwrap();
+    host.update_state_doc("workflow:wf_rev", &serde_json::to_vec(&stale_doc).unwrap())
+        .await
+        .unwrap();
+    store_actor::retire_writer(&handle.tx);
+    drop(handle);
+
+    // Place a filesystem cleared tombstone for wf_cleared and a higher-revision manifest (rev 5) for wf_rev.
+    for (run_id, manifest) in [("wf_cleared", &cleared_manifest), ("wf_rev", &newer_manifest)] {
+        let run_dir = dir.join("workflows").join(run_id);
+        std::fs::create_dir_all(run_dir.join("scripts")).unwrap();
+        std::fs::write(script_revision_path(&run_dir, 0), "complete(\"ok\");").unwrap();
+        std::fs::write(run_dir.join("args.json"), r#"{"objective":"ship"}"#).unwrap();
+        std::fs::write(
+            run_dir.join("state.json"),
+            serde_json::to_vec_pretty(manifest).unwrap(),
+        )
+        .unwrap();
+    }
+    std::fs::write(dir.join("workflows/wf_cleared/cleared"), b"cleared").unwrap();
+
+    let loaded = adapter.load_workflow_runs_sync(&info, None).unwrap();
+    assert_eq!(loaded.len(), 1, "cleared run must be suppressed");
+    assert_eq!(loaded[0].manifest.state.run_id, "wf_rev");
+    assert_eq!(
+        loaded[0].manifest.state.revision, 5,
+        "higher manifest revision must win over stale journal StateDocUpdated"
+    );
+}

@@ -22,6 +22,15 @@ pub(super) struct Passes<'a> {
     pub lossy: bool,
 }
 
+fn validate_note(output: CompactOutput) -> Result<CompactOutput, CompactFailure> {
+    if output.truncated || is_degenerate_summary(&output.content) {
+        return Err(CompactFailure::Transient(
+            acp::Error::internal_error().data("incomplete compaction note"),
+        ));
+    }
+    Ok(output)
+}
+
 impl Passes<'_> {
     async fn sample(
         &mut self,
@@ -64,6 +73,16 @@ impl Passes<'_> {
         result
     }
 
+    pub(super) async fn older_note(
+        &mut self,
+        older: &[ConversationItem],
+    ) -> Result<String, CompactFailure> {
+        Ok(self
+            .cold_pass(older.to_vec(), "Summarize the older history.")
+            .await?
+            .content)
+    }
+
     async fn cold_pass(
         &mut self,
         mut items: Vec<ConversationItem>,
@@ -99,6 +118,7 @@ impl Passes<'_> {
             }
             result => result,
         }
+        .and_then(validate_note)
     }
 
     async fn warm(&mut self, source: &ReplayAffinity) -> Result<Option<Summary>, CompactFailure> {
@@ -223,10 +243,13 @@ impl Passes<'_> {
         if let Some(summary) = warm {
             return Ok(summary);
         }
-        let split = pin
-            .branch
-            .split(&pin.items)
-            .map_err(|_| CompactFailure::Deterministic(SessionActor::unacked_compaction_error()))?;
+        let cached = pin.cached_older(&self.prompt);
+        let split = match cached {
+            Some(note) => note.prefix.len,
+            None => pin.branch.split(&pin.items).map_err(|_| {
+                CompactFailure::Deterministic(SessionActor::unacked_compaction_error())
+            })?,
+        };
         let (older, recent) = pin.items.split_at(split);
         let systems = || {
             older
@@ -235,9 +258,10 @@ impl Passes<'_> {
                 .cloned()
                 .collect::<Vec<_>>()
         };
-        let older_note = self
-            .cold_pass(older.to_vec(), "Summarize the older history.")
-            .await?;
+        let older_note = match cached {
+            Some(note) => note.content.clone(),
+            None => self.older_note(older).await?,
+        };
         let mut recent_items = systems();
         recent_items.extend_from_slice(recent);
         let recent_note = self
@@ -248,15 +272,26 @@ impl Passes<'_> {
             .await?
             .content;
         let mut merge = systems();
-        merge.push(ConversationItem::user_meta(older_note.content));
+        let system_len = merge.len();
+        merge.push(ConversationItem::user_meta(older_note));
         merge.push(ConversationItem::user_meta(recent_note.clone()));
-        let mut output = self.cold_pass(merge, "Merge the older history using the recent note to resolve conflicts. The recent note will be appended verbatim.").await?;
-        let cleaned = xai_chat_state::compaction_utils::format_compact_summary(&output.content);
-        if cleaned.trim().is_empty() {
-            return Err(CompactFailure::Deterministic(
-                acp::Error::internal_error().data("empty merged summary"),
+        // The checkpoint covers both notes. Never suffix-fit a merge, even
+        // on overflow: leave the branch active if the whole pair cannot fit.
+        let prompt = format!(
+            "Merge the older history using the recent note to resolve conflicts. The recent note will be appended verbatim.\n\n{}",
+            self.prompt
+        );
+        merge.push(ConversationItem::user(prompt));
+        let window = pin.turn.binding.config.context_window.get();
+        if xai_chat_state::estimate_conversation_tokens(&merge[system_len..])
+            > lossy_input_budget(window, self.tool_tokens)
+        {
+            return Err(CompactFailure::Overflow(
+                acp::Error::internal_error().data("both compaction notes must fit in the merge"),
             ));
         }
+        let mut output = validate_note(self.sample(merge, false).await?)?;
+        let cleaned = xai_chat_state::compaction_utils::format_compact_summary(&output.content);
         output.content = xai_grok_session_kernel::compaction::cold_summary(&cleaned, &recent_note);
         Ok(Summary {
             output,

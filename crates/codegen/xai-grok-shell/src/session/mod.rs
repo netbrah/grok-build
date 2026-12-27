@@ -142,7 +142,10 @@ impl PromptOrigin {
             Self::TaskCompleted {
                 task_id: task_id.to_string(),
             }
-        } else if let Some(subagent_id) = prompt_id.strip_prefix("subagent-completed-") {
+        } else if let Some(subagent_id) = prompt_id
+            .strip_prefix("subagent-completed-")
+            .or_else(|| prompt_id.strip_prefix("worker-group-"))
+        {
             Self::SubagentCompleted {
                 subagent_id: subagent_id.to_string(),
             }

@@ -1691,6 +1691,7 @@ struct FakeMcpOptions {
     /// When set, `tools/list` never answers: the server connects, then stalls.
     list_tools_hangs: bool,
     hold_initialize: Option<Arc<tokio::sync::Notify>>,
+    stream_elicitation: Option<Arc<tokio::sync::Notify>>,
 }
 
 #[derive(Clone)]
@@ -1817,6 +1818,37 @@ async fn fake_handle_post(
                 )
                     .into_response(),
             }
+        }
+        Some(method @ ("tools/call" | "resources/read"))
+            if state.options.stream_elicitation.is_some() =>
+        {
+            use futures::StreamExt;
+            let answered = state.options.stream_elicitation.unwrap();
+            let ask = serde_json::json!({
+                "jsonrpc": "2.0", "id": "server-ask", "method": "elicitation/create",
+                "params": {"message": method, "requestedSchema": {"type":"object","properties":{}}}
+            });
+            let result = if method == "tools/call" {
+                ok()
+            } else {
+                serde_json::json!({"jsonrpc":"2.0", "id": id, "result": {"contents":[]}})
+            };
+            let stream = futures::stream::iter([Ok::<_, std::io::Error>(format!(
+                "data: {ask}\n\n"
+            ))])
+            .chain(futures::stream::once(async move {
+                answered.notified().await;
+                Ok(format!("data: {result}\n\n"))
+            }));
+            (
+                [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                axum::body::Body::from_stream(stream),
+            )
+                .into_response()
+        }
+        None if id == "server-ask" => {
+            state.options.stream_elicitation.unwrap().notify_one();
+            axum::http::StatusCode::ACCEPTED.into_response()
         }
         Some("tools/list") => {
             if state.options.list_tools_hangs {
@@ -2979,6 +3011,48 @@ fn max_startup_within_deadline_fits_the_probe_phase() {
     for deadline in 0..McpClient::MIN_HANDSHAKE_DEADLINE_SECS {
         assert_eq!(budget(deadline), McpClient::MIN_HANDSHAKE_DEADLINE_SECS);
     }
+}
+
+#[tokio::test]
+async fn direct_tool_and_resource_sends_route_stream_elicitations() {
+    use crate::elicitation::{ElicitationInbox, decline_result};
+
+    let (url, _) = spawn_fake_mcp_with(
+        CallToolBehavior::StructuredOk,
+        FakeMcpOptions {
+            stream_elicitation: Some(Arc::default()),
+            ..Default::default()
+        },
+    )
+    .await;
+    let client = fake_http_client(&url, 5);
+    client.set_advertise_elicitation(true);
+    let inbox = ElicitationInbox::new();
+    let answer = async {
+        for method in ["tools/call", "resources/read"] {
+            let job = inbox.recv().await.unwrap();
+            assert_eq!(job.fields.message, method);
+            job.response_tx.send(decline_result()).unwrap();
+        }
+    };
+    let calls = async {
+        client
+            .call_tool("echo", serde_json::json!({}), Some(inbox.clone()))
+            .await
+            .unwrap();
+        client
+            .read_resource(
+                rmcp::model::ReadResourceRequestParams::new("test://demo"),
+                Some(inbox.clone()),
+            )
+            .await
+            .unwrap();
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(calls, answer);
+    })
+    .await
+    .expect("both request streams must reach the caller's inbox");
 }
 
 #[tokio::test]

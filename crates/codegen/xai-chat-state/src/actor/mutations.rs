@@ -226,15 +226,14 @@ impl ChatStateActor {
         &mut self,
         mut items: Vec<ConversationItem>,
         usage_reported: bool,
-    ) -> bool {
+        fence: crate::persistence::AttemptFence,
+    ) -> std::io::Result<()> {
         items.retain(|item| !self.is_late_tool_result(item));
-        if !items.is_empty()
-            && !matches!(
-                self.persistence.persist_attempt_and_ack(&items).await,
-                Ok(Ok(()))
-            )
-        {
-            return false;
+        if !items.is_empty() {
+            self.persistence
+                .persist_attempt_and_ack(&items, fence)
+                .await
+                .map_err(std::io::Error::other)??;
         }
         for item in items {
             if !usage_reported
@@ -248,7 +247,7 @@ impl ChatStateActor {
             self.state.conversation.push(item);
             self.note_history_change();
         }
-        true
+        Ok(())
     }
     /// Repair dangling tool calls (assistant call IDs with no `ToolResult`) and persist.
     /// Idempotent. Only call at write boundaries where the previous turn is over.
@@ -437,6 +436,7 @@ impl ChatStateActor {
         &mut self,
         item: ConversationItem,
         position: crate::commands::ToolCallPosition,
+        stop: Box<dyn crate::persistence::ToolResultFence>,
     ) -> std::io::Result<bool> {
         let ConversationItem::ToolResult(result) = &item else {
             return Ok(false);
@@ -463,10 +463,11 @@ impl ChatStateActor {
         if latest != Some((position.entry, position.ordinal)) {
             return Ok(false);
         }
-        if !self.accept_attempt(vec![item], false).await {
-            return Err(std::io::Error::other("tool result was not acknowledged"));
+        match self.accept_attempt(vec![item], false, Some(stop)).await {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => Ok(false),
+            Err(error) => Err(error),
         }
-        Ok(true)
     }
 
     /// The keep-first check shared by every append path that can carry a

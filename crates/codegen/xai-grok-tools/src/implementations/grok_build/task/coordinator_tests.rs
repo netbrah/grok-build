@@ -26,6 +26,7 @@ struct TestControl {
     admission_gate: Option<AdmissionGate>,
     admitted_messages: Option<mpsc::UnboundedSender<(ActiveAgentMessageOperation, String)>>,
     followups: mpsc::UnboundedSender<AgentMailboxMessage>,
+    refuse_live_followups: std::sync::Arc<std::sync::atomic::AtomicBool>,
     interruptions: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
@@ -88,6 +89,12 @@ impl ChildControl for TestControl {
     }
 
     fn deliver_followup(&self, message: &AgentMailboxMessage) -> bool {
+        if self
+            .refuse_live_followups
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return false;
+        }
         self.followups.send(message.clone()).is_ok()
     }
 }
@@ -118,6 +125,12 @@ pub(in crate::implementations::grok_build::task::coordinator) struct RunnerBehav
         Option<fn(&str) -> DurableResumeMetadata>,
     pub(in crate::implementations::grok_build::task::coordinator) resolve_ceiling:
         Option<fn(&SubagentRequest) -> SubagentInheritedCeiling>,
+    pub(in crate::implementations::grok_build::task::coordinator) team_topology:
+        Option<crate::implementations::grok_build::task::types::TeamTopologyMode>,
+    pub(in crate::implementations::grok_build::task::coordinator) team_wait_timeout_bounds:
+        (Option<u64>, Option<u64>),
+    pub(in crate::implementations::grok_build::task::coordinator) team_max_resident_workers:
+        Option<usize>,
 }
 
 struct TestRunner {
@@ -140,9 +153,13 @@ struct TestRunner {
     admitted_messages: Option<mpsc::UnboundedSender<(ActiveAgentMessageOperation, String)>>,
     admission_gate: Option<AdmissionGate>,
     followups: mpsc::UnboundedSender<AgentMailboxMessage>,
+    refuse_live_followups: std::sync::Arc<std::sync::atomic::AtomicBool>,
     interruptions: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     registry:
         std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<NativeAgentRecord>>>>,
+    residencies: std::sync::Arc<
+        std::sync::Mutex<std::collections::HashMap<String, std::collections::VecDeque<String>>>,
+    >,
 }
 
 impl ChildRunner for TestRunner {
@@ -175,6 +192,7 @@ impl ChildRunner for TestRunner {
         let admitted_messages = self.admitted_messages.clone();
         let admission_gate = self.admission_gate.clone();
         let followups = self.followups.clone();
+        let refuse_live_followups = self.refuse_live_followups.clone();
         let interruptions = self.interruptions.clone();
         let failed_wake_teardown_ready = self.failed_wake_teardown_ready.clone();
         Box::pin(async move {
@@ -284,6 +302,7 @@ impl ChildRunner for TestRunner {
                         None
                     },
                     followups,
+                    refuse_live_followups,
                     interruptions,
                 },
             };
@@ -443,6 +462,90 @@ impl ChildRunner for TestRunner {
     fn deliver_root_followup(&self, _root_session_id: &str, message: &AgentMailboxMessage) -> bool {
         message.native.is_some() && self.followups.send(message.clone()).is_ok()
     }
+
+    fn team_topology(
+        &self,
+        _team: &str,
+    ) -> Option<crate::implementations::grok_build::task::types::TeamTopologyMode> {
+        self.behavior.team_topology
+    }
+
+    fn team_wait_timeout_bounds(&self, _team: &str) -> (Option<u64>, Option<u64>) {
+        self.behavior.team_wait_timeout_bounds
+    }
+
+    fn team_max_resident_workers(&self, _team: &str) -> Option<usize> {
+        self.behavior.team_max_resident_workers
+    }
+
+    fn admit_team_worker_residency(
+        &self,
+        team: &str,
+        worker_id: &str,
+        replacing_worker_id: Option<&str>,
+        active_worker_ids: &std::collections::HashSet<String>,
+    ) -> Result<Option<String>, String> {
+        let Some(cap) = self.behavior.team_max_resident_workers else {
+            return Ok(None);
+        };
+        let cap = cap.max(1);
+        let mut map = self.residencies.lock().unwrap();
+        let order = map.entry(team.to_owned()).or_default();
+        let prev = order.clone();
+        if let Some(old_id) = replacing_worker_id
+            && let Some(pos) = order.iter().position(|id| id == old_id)
+        {
+            order.remove(pos);
+        }
+        if let Some(pos) = order.iter().position(|id| id == worker_id) {
+            if let Some(id) = order.remove(pos) {
+                order.push_back(id);
+            }
+            return Ok(None);
+        }
+        if order.len() < cap {
+            order.push_back(worker_id.to_owned());
+            return Ok(None);
+        }
+        let Some(evict_pos) = order
+            .iter()
+            .position(|candidate| !active_worker_ids.contains(candidate))
+        else {
+            *order = prev;
+            return Err(format!(
+                "resident worker cap ({cap}) reached with no idle evictable worker"
+            ));
+        };
+        let evicted = order.remove(evict_pos);
+        order.push_back(worker_id.to_owned());
+        Ok(evicted)
+    }
+
+    fn touch_team_worker_residency(&self, team: &str, worker_id: &str) {
+        let mut map = self.residencies.lock().unwrap();
+        if let Some(order) = map.get_mut(team)
+            && let Some(pos) = order.iter().position(|id| id == worker_id)
+            && let Some(id) = order.remove(pos)
+        {
+            order.push_back(id);
+        }
+    }
+
+    fn release_team_worker_residency(&self, team: &str, worker_id: Option<&str>) {
+        let mut map = self.residencies.lock().unwrap();
+        match worker_id {
+            Some(id) => {
+                if let Some(order) = map.get_mut(team)
+                    && let Some(pos) = order.iter().position(|existing| existing == id)
+                {
+                    order.remove(pos);
+                }
+            }
+            None => {
+                map.remove(team);
+            }
+        }
+    }
 }
 
 fn finished_result(request: &SubagentRequest) -> SubagentResult {
@@ -537,10 +640,15 @@ pub(in crate::implementations::grok_build::task::coordinator) struct Harness {
         mpsc::UnboundedReceiver<(ActiveAgentMessageOperation, String)>,
     pub(in crate::implementations::grok_build::task::coordinator) followups:
         mpsc::UnboundedReceiver<AgentMailboxMessage>,
+    pub(in crate::implementations::grok_build::task::coordinator) refuse_live_followups:
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub(in crate::implementations::grok_build::task::coordinator) interruptions:
         std::sync::Arc<std::sync::atomic::AtomicUsize>,
     pub(in crate::implementations::grok_build::task::coordinator) registry:
         std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<NativeAgentRecord>>>>,
+    pub(in crate::implementations::grok_build::task::coordinator) residencies: std::sync::Arc<
+        std::sync::Mutex<std::collections::HashMap<String, std::collections::VecDeque<String>>>,
+    >,
     pub(in crate::implementations::grok_build::task::coordinator) actor: tokio::task::JoinHandle<()>,
 }
 
@@ -590,8 +698,10 @@ pub(in crate::implementations::grok_build::task::coordinator) fn harness_with_op
     let (wake_run_tx, wake_runs) = mpsc::unbounded_channel();
     let (admitted_message_tx, admitted_messages) = mpsc::unbounded_channel();
     let (followup_tx, followups) = mpsc::unbounded_channel();
+    let refuse_live_followups = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let interruptions = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let registry = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    let residencies = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
     let actor = tokio::spawn(
         SubagentCoordinator::from_channel(
             command_rx,
@@ -613,8 +723,10 @@ pub(in crate::implementations::grok_build::task::coordinator) fn harness_with_op
                 admitted_messages: Some(admitted_message_tx),
                 admission_gate: None,
                 followups: followup_tx,
+                refuse_live_followups: refuse_live_followups.clone(),
                 interruptions: interruptions.clone(),
                 registry: registry.clone(),
+                residencies: residencies.clone(),
             },
             config,
         )
@@ -640,8 +752,10 @@ pub(in crate::implementations::grok_build::task::coordinator) fn harness_with_op
         wake_runs,
         admitted_messages,
         followups,
+        refuse_live_followups,
         interruptions,
         registry,
+        residencies,
         actor,
     }
 }
@@ -672,8 +786,10 @@ fn harness_with_admission_gate(
     let (wake_run_tx, wake_runs) = mpsc::unbounded_channel();
     let (admitted_message_tx, admitted_messages) = mpsc::unbounded_channel();
     let (followup_tx, followups) = mpsc::unbounded_channel();
+    let refuse_live_followups = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let interruptions = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let registry = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    let residencies = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
     let (entered_tx, admission_entered) = mpsc::unbounded_channel();
     let (admission_release, _) = tokio::sync::broadcast::channel(4);
     let gate = AdmissionGate {
@@ -704,8 +820,10 @@ fn harness_with_admission_gate(
                 admitted_messages: Some(admitted_message_tx),
                 admission_gate: Some(gate),
                 followups: followup_tx,
+                refuse_live_followups: refuse_live_followups.clone(),
                 interruptions: interruptions.clone(),
                 registry: registry.clone(),
+                residencies: residencies.clone(),
             },
             config,
         )
@@ -729,8 +847,10 @@ fn harness_with_admission_gate(
             wake_runs,
             admitted_messages,
             followups,
+            refuse_live_followups,
             interruptions,
             registry,
+            residencies,
             actor,
         },
         admission_entered,
@@ -5317,5 +5437,137 @@ async fn observe_worker_query_returns_indeterminate_snapshot_for_abandoned_activ
         ),
         "abandoned pending worker must not report initializing, got {:?}",
         snapshot2.status
+    );
+}
+
+#[tokio::test]
+async fn f15_advance_retirement_skips_already_abandoned_descendants() {
+    use super::active_message::tests::{fixture, insert_child};
+    use super::graph::NestedSpawner;
+    let (mut coordinator, _sender, admissions, _rx) = fixture();
+    insert_child(&mut coordinator, admissions.clone(), "parent-a", "root");
+    insert_child(&mut coordinator, admissions, "grandchild-b", "root");
+    coordinator.graph.remove("grandchild-b");
+    coordinator
+        .graph
+        .insert_nested(
+            "grandchild-b",
+            "root",
+            NestedSpawner {
+                child_id: "parent-a".into(),
+                session_id: "parent-a".into(),
+                surface_completion: true,
+            },
+        )
+        .unwrap();
+
+    // Retire and abandon grandchild-b (stays in self.retiring with abandoned = true).
+    coordinator.retire(|r| r.id == "grandchild-b", true, false, false);
+    coordinator.retiring.get_mut("grandchild-b").unwrap().abandoned = true;
+
+    // Retiring parent-a must NOT stall waiting on already-abandoned grandchild-b.
+    coordinator.retire(|r| r.id == "parent-a", true, false, false);
+    assert!(
+        coordinator
+            .active
+            .get("parent-a")
+            .is_some_and(|child| child.cancellation.is_cancelled()),
+        "parent-a must be signalled immediately when descendant is already abandoned"
+    );
+}
+
+#[tokio::test]
+async fn f14_indeterminate_pre_start_wake_does_not_restore_prior_completed_record() {
+    use super::active_message::tests::{fixture, insert_child};
+    use crate::implementations::grok_build::task::coordinator_state::{
+        DisplacedCompletedChild, PendingChild, PendingDisposition,
+    };
+    let (mut coordinator, _sender, admissions, _rx) = fixture();
+    insert_child(&mut coordinator, admissions, "child-1", "parent");
+    coordinator
+        .sealing
+        .insert("child-1".into(), super::Ending::Completed);
+    coordinator.finish_receipt(
+        "child-1",
+        Some(ChildRunOutput {
+            result: SubagentResult {
+                subagent_id: "child-1".into(),
+                child_session_id: "child-1".into(),
+                success: true,
+                output: std::sync::Arc::from("prior ok"),
+                ..Default::default()
+            },
+            completion_data: (),
+            snapshot_ref: None,
+        }),
+    );
+    let completed = coordinator.completed.remove("child-1").expect("completed");
+    let req = completed.request.clone();
+    coordinator.pending.insert(
+        "child-1".into(),
+        PendingChild {
+            request: req,
+            started_at: std::time::Instant::now(),
+            cancellation: CancellationToken::new(),
+            spawn_reply: None,
+            foreground_deadline: None,
+            handle_only: true,
+            explicitly_killed: false,
+            disposition: PendingDisposition::Live,
+            launched: false,
+            attempt_id: xai_message_delivery_core::AttemptId::mint(99),
+            generation: ActiveChildGeneration::new(),
+            agent_address: None,
+            spawner_session_id: None,
+            wake_of: Some(DisplacedCompletedChild {
+                completed: Box::new(completed),
+            }),
+        },
+    );
+    coordinator
+        .sealing
+        .insert("child-1".into(), super::Ending::Abandoned);
+    coordinator.finish_receipt(
+        "child-1",
+        Some(ChildRunOutput {
+            result: SubagentResult::indeterminate("child-1", "child-1", "pre-start wake abandoned"),
+            completion_data: (),
+            snapshot_ref: None,
+        }),
+    );
+    let final_record = coordinator.completed.get("child-1").expect("terminal record");
+    assert!(
+        final_record.result.is_indeterminate(),
+        "indeterminate pre-start wake must not downgrade back to prior Completed record"
+    );
+}
+
+#[tokio::test]
+async fn f20_r39_native_ops_reject_non_team_tasks_and_hub_blocks_peer_interrupt() {
+    use super::active_message::tests::{fixture, insert_child};
+    use crate::implementations::grok_build::task::types::{
+        AgentMailboxIdentity, NativeAgentOperation, NativeAgentRequest,
+    };
+
+    let (mut coordinator, _sender, admissions, _rx) = fixture();
+    // Plain non-team Task child (native_agent = None).
+    insert_child(&mut coordinator, admissions, "plain-task-1", "root");
+
+    // R39: Root addressing plain non-team task via native Interrupt must fail.
+    let (tx, rx) = oneshot::channel();
+    coordinator.handle_native_agent(NativeAgentRequest {
+        identity: AgentMailboxIdentity {
+            team_scope_id: "root".into(),
+            agent_id: "root".into(),
+        },
+        operation: NativeAgentOperation::Interrupt {
+            target: "plain-task-1".into(),
+        },
+        respond_to: tx,
+    });
+    let err = rx.await.unwrap().unwrap_err();
+    assert!(
+        err.contains("not an admitted native team member"),
+        "expected non-team rejection, got: {err}"
     );
 }

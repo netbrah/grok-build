@@ -24,6 +24,7 @@ pub(super) const SIDECARS: &[&str] = &[
     "title_refresh_idx",
     "system_prompt.txt",
     "prompt_context.json",
+    "feedback.jsonl",
 ];
 
 pub(super) fn source(dir: &Path) -> Option<PathBuf> {
@@ -608,7 +609,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn sidecar_symlink_socket_and_hardlink_refuse_publication() {
-        let home = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir_in("/tmp").unwrap();
         let (_, old, new) = fixture(home.path());
         let name = old.join("workflows/run/unsafe");
         std::os::unix::fs::symlink(old.join("plan.json"), &name).unwrap();
@@ -704,5 +705,28 @@ mod tests {
         assert!(SessionTranscriptReader::open(&new).is_err());
         assert!(super::super::Journal::acquire(&new).is_err());
         assert_eq!(snapshot(&old), before);
+    }
+
+    #[tokio::test]
+    async fn feedback_jsonl_preserved_in_cow_and_trace_files() {
+        let home = tempfile::tempdir().unwrap();
+        let (info, old, new) = fixture(home.path());
+        let feedback = b"{\"rating\":\"up\",\"note\":\"great\"}\n";
+        disk::write(old.join("feedback.jsonl"), feedback).unwrap();
+
+        // Read-only reader surfaces feedback.jsonl in trace_files() and bytes().
+        let reader = SessionTranscriptReader::open(&new).unwrap();
+        assert!(reader.trace_files().any(|(name, _)| name == "feedback.jsonl"));
+        assert_eq!(reader.bytes("feedback.jsonl"), Some(feedback.as_slice()));
+
+        // CoW import preserves feedback.jsonl into sessions-v2/.
+        let storage = JsonlStorageAdapter::with_root(home.path().to_owned());
+        storage.open_writer(&info).await.unwrap();
+        assert_eq!(disk::read(new.join("feedback.jsonl")).unwrap(), feedback);
+        storage.close_writer(&info).await.unwrap();
+
+        let after = SessionTranscriptReader::open(&new).unwrap();
+        assert!(after.trace_files().any(|(name, _)| name == "feedback.jsonl"));
+        assert_eq!(after.bytes("feedback.jsonl"), Some(feedback.as_slice()));
     }
 }

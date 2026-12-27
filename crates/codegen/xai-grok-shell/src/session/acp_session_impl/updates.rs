@@ -665,8 +665,23 @@ impl SessionActor {
     /// Exception: `SubagentProgress` ticks are transient and return before the store.
     pub(super) async fn handle_xai_session_notification(
         &self,
-        mut notification: XaiSessionNotification,
+        notification: XaiSessionNotification,
     ) {
+        let _ = self.handle_xai_session_notification_inner(notification, false).await;
+    }
+
+    pub(super) async fn handle_xai_session_notification_durable(
+        &self,
+        notification: XaiSessionNotification,
+    ) -> bool {
+        self.handle_xai_session_notification_inner(notification, true).await
+    }
+
+    async fn handle_xai_session_notification_inner(
+        &self,
+        mut notification: XaiSessionNotification,
+        durable: bool,
+    ) -> bool {
         if !matches!(
             notification.update,
             XaiSessionUpdate::SubagentProgress { .. }
@@ -724,7 +739,7 @@ impl SessionActor {
                                 attempt_id,
                                 "duplicate subagent spawn; dropped"
                             );
-                            return;
+                            return true;
                         }
                         SubagentSpawnOutcome::Stale => {
                             tracing::debug!(
@@ -736,7 +751,7 @@ impl SessionActor {
                                     .and_then(|active| active.attempt_id.as_deref()),
                                 "spawn for a different live subagent attempt; dropped"
                             );
-                            return;
+                            return true;
                         }
                     }
                 }
@@ -823,7 +838,7 @@ impl SessionActor {
                             attempt_id,
                             "duplicate finish for completed subagent attempt; dropped"
                         );
-                        return;
+                        return true;
                     }
                     Some(SubagentFinishOutcome::Stale) => {
                         tracing::debug!(
@@ -831,7 +846,7 @@ impl SessionActor {
                             attempt_id,
                             "finish for stale subagent attempt; dropped"
                         );
-                        return;
+                        return true;
                     }
                     None => {
                         tracing::debug!(
@@ -924,16 +939,28 @@ impl SessionActor {
                         );
                     }
                 }
-                return;
+                return true;
             }
             _ => {}
         }
-        let _ = self
-            .notifications
-            .persistence_tx
-            .send(PersistenceMsg::Update(
-                crate::session::storage::SessionUpdate::Xai(Box::new(notification)),
-            ));
+        let update = crate::session::storage::SessionUpdate::Xai(Box::new(notification));
+        if durable {
+            let (respond_to, response) = tokio::sync::oneshot::channel();
+            if self
+                .notifications
+                .persistence_tx
+                .send(PersistenceMsg::AppendUpdateDurablyAndAck { update, respond_to })
+                .is_err()
+            {
+                return false;
+            }
+            matches!(response.await, Ok(Ok(())))
+        } else {
+            self.notifications
+                .persistence_tx
+                .send(PersistenceMsg::Update(update))
+                .is_ok()
+        }
     }
     /// Persist an xAI extension notification to `updates.jsonl` **without** sending it to the gateway/UI.
     /// Used for internal bookkeeping updates like `CompactionCheckpoint` and `RewindMarker` that are only relevant during replay.

@@ -457,6 +457,16 @@ impl MvpAgent {
             parent_permission_capabilities,
             parent_pending_interactions,
             interaction_routing_session_id,
+            team_topology_mode: self
+                .cfg
+                .borrow()
+                .agent_teams
+                .topology_mode
+                .as_deref()
+                .and_then(
+                    xai_grok_tools::implementations::grok_build::task::types::TeamTopologyMode::parse,
+                )
+                .unwrap_or_default(),
         };
         ctx.parent_compaction =
             crate::agent::subagent::SubagentSpawnContext::snapshot_parent_compaction_pins(

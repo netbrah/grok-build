@@ -360,12 +360,22 @@ async fn settle(
             slot.as_mut()
         }
     };
+    let mut force_prompt = gate == PromptGate::Explicit || (patch.is_some() && folder.is_none());
     if let Some(folder) = &mut folder {
         if let Some(plan) = patch {
             for edit in plan.permission_accesses() {
-                if let Some(Err(reason)) = folder.pre_decision(&edit, policy).await {
-                    count("grant_deny");
-                    return Err(permission_denied(reason));
+                if let AccessKind::Edit(path) = &edit {
+                    force_prompt |= Path::new(path)
+                        .iter()
+                        .any(|part| part.eq_ignore_ascii_case(".grok"));
+                }
+                match folder.pre_decision(&edit, policy).await {
+                    Some(Err(reason)) => {
+                        count("grant_deny");
+                        return Err(permission_denied(reason));
+                    }
+                    Some(Ok(())) => {}
+                    None => force_prompt = true,
                 }
             }
             if folder.state.edit_policy == crate::permission::types::EditPolicy::Reject {
@@ -374,7 +384,7 @@ async fn settle(
             }
         }
         match folder.pre_decision(&access, policy).await {
-            Some(Ok(())) if gate == PromptGate::Explicit => {}
+            Some(Ok(())) if force_prompt => {}
             Some(Ok(())) => {
                 count("grant_allow");
                 return Ok(());
@@ -389,10 +399,13 @@ async fn settle(
     // SECURITY: only the prompt is the sandbox card's; a deny row above refused the call already,
     // and `always_prompt` keeps the pre-run prompt (its ceiling records no answer the card could
     // stand in for)
-    if unattended {
+    if unattended && !force_prompt {
         return Ok(());
     }
-    if gate == PromptGate::SandboxCard && policy != ToolApprovalPolicy::AlwaysPrompt {
+    if !force_prompt
+        && gate == PromptGate::SandboxCard
+        && policy != ToolApprovalPolicy::AlwaysPrompt
+    {
         count("sandbox_card");
         return Ok(());
     }

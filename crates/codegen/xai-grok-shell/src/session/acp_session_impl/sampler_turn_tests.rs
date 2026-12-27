@@ -4665,8 +4665,23 @@ async fn interim_messages_discovery_compaction_lifecycle() {
             let prefire = surface == "two-pass";
             tokio::time::timeout(std::time::Duration::from_secs(300), async {
                 if prefire {
-                    let pin = fixture.actor.pin_compaction().await;
-                    fixture.actor.run_prefire_pinned(pin).await.expect("prefire compaction");
+                    let chat = &actor.chat_state_handle;
+                    let window = fixture.binding.config.context_window.get();
+                    actor.compaction.threshold_percent.set(90);
+                    chat.record_token_usage(window * 81 / 100);
+                    assert!(actor.should_prefire_two_pass().await);
+                    assert!(actor.check_auto_compact_needed().await.is_none());
+                    let before = xai_chat_state::CompactionSnapshot::of(&chat.get_conversation().await);
+                    let pin = actor.pin_compaction().await;
+                    let note = actor.run_prefire_pinned(pin).await.expect("prefire note");
+                    assert_eq!(fixture.wire.exchanges.borrow().len(), 1);
+                    assert!(before.matches(&chat.get_conversation().await));
+                    actor.compaction.prefire.set_handle(tokio::task::spawn_local(async move { Ok(note) }));
+                    chat.record_token_usage(window * 91 / 100);
+                    let trigger = actor.check_auto_compact_needed().await.expect("crossed threshold");
+                    actor.run_compact_only(trigger, false).await.expect("apply cached note");
+                    assert!(!actor.compaction.prefire.has_handle());
+                    assert!(!before.matches(&chat.get_conversation().await));
                 } else {
                     fixture.actor.run_compact().await.expect("manual compaction");
                 }

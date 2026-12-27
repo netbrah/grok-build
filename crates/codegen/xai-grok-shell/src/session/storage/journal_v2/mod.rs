@@ -111,10 +111,83 @@ pub(crate) fn validate_id(id: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// External per-session lock file placed outside `dir` (`<parent>/.lock-<session_id>`)
+/// so whole-session TTL expiration and writer acquisition serialize cleanly across processes (B1).
+fn external_lock_path(dir: &Path) -> Option<PathBuf> {
+    let parent = dir.parent()?;
+    let name = dir.file_name()?.to_str()?;
+    if name.is_empty() || name.starts_with('.') {
+        return None;
+    }
+    Some(parent.join(format!(".lock-{name}")))
+}
+
+fn open_external_lock_file(dir: &Path) -> io::Result<Option<std::fs::File>> {
+    let Some(lock_path) = external_lock_path(dir) else {
+        return Ok(None);
+    };
+    if let Some(parent) = lock_path.parent()
+        && !parent.exists()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    Ok(Some(file))
+}
+
+/// Remove the external session lock file after the expired session directory has been
+/// renamed away while still holding the lock (B1).
+pub(crate) fn cleanup_external_lock(dir: &Path) {
+    if let Some(lock_path) = external_lock_path(dir) {
+        let _ = std::fs::remove_file(lock_path);
+    }
+}
+
+/// Acquire the cross-process external session lock (blocking) for writer acquisition (B1).
+pub(crate) fn lock_session_dir_for_acquire(dir: &Path) -> io::Result<Option<std::fs::File>> {
+    let Some(file) = open_external_lock_file(dir)? else {
+        return Ok(None);
+    };
+    fs2::FileExt::lock_exclusive(&file)?;
+    Ok(Some(file))
+}
+
+/// Try to acquire the cross-process external session lock (non-blocking) for TTL expiration (B1).
+/// Returns `Ok(None)` if another process is actively acquiring or expiring this session.
+pub(crate) fn try_lock_session_dir_for_expiration(dir: &Path) -> io::Result<Option<std::fs::File>> {
+    let Some(file) = open_external_lock_file(dir)? else {
+        return Ok(None);
+    };
+    match fs2::FileExt::try_lock_exclusive(&file) {
+        Ok(()) => Ok(Some(file)),
+        Err(err) if err.kind() == io::ErrorKind::WouldBlock => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+pub(crate) fn has_live_writer(dir: &Path) -> bool {
+    store::has_live_writer(dir)
+}
+
+/// Legacy v1 `workflows/` directory for an un-imported session under `sessions-v2/` (F19).
+pub(crate) fn legacy_workflows_dir(dir: &Path) -> Option<PathBuf> {
+    compat_v1::source(dir)
+        .filter(|source| source != dir)
+        .map(|source| source.join("workflows"))
+}
+
 /// A cache timestamp cannot authorize removal of a live writer or
 /// resurrection of an older v1 copy. Whole-session expiration is separate
 /// from collecting individual CAS objects, which are never swept here.
 pub(crate) fn eligible_for_expiration(dir: &Path) -> io::Result<bool> {
+    if has_live_writer(dir) {
+        return Ok(false);
+    }
     if dir
         .parent()
         .and_then(Path::parent)

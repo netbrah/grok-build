@@ -150,7 +150,12 @@ pub(crate) fn preflight_with(scopes: &[&Path], probe: Probe<'_>) -> Result<()> {
         let mut pending = vec![scope.to_owned()];
         let mut remaining = MAX_DIRECTORY_ENTRIES;
         while let Some(dir) = pending.pop() {
-            let entries = std::fs::read_dir(&dir).map_err(|err| inspect_error(&dir, err))?;
+            let entries = match std::fs::read_dir(&dir) {
+                Ok(entries) => entries,
+                // A concurrent scope clear can remove a directory after the mount probe.
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(inspect_error(&dir, err)),
+            };
             for entry in entries {
                 remaining =
                     remaining
@@ -211,6 +216,21 @@ mod tests {
         );
         assert!(!global.exists());
         assert!(!workspace.exists());
+    }
+
+    #[test]
+    fn concurrent_clear_after_mount_probe_does_not_disable_memory() {
+        let temp = tempfile::tempdir().unwrap();
+        let nested = temp.path().join("topics");
+        std::fs::create_dir(&nested).unwrap();
+        preflight_with(&[temp.path()], &|path| {
+            if path == nested {
+                std::fs::remove_dir(path)?;
+            }
+            Ok(false)
+        })
+        .unwrap();
+        assert!(!nested.exists());
     }
 
     #[test]

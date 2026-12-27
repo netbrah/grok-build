@@ -24,7 +24,7 @@ use super::store::WorkflowRunStore;
 use super::tracker::{WorkflowRunState, WorkflowRunStatus, WorkflowTracker, folded_agents_used};
 use crate::agent::remote_config::task_model_policy::LatchedTaskModelSelection;
 use crate::session::script_replay_host::{
-    ScriptReplayHost, SessionScriptReplayHost, StepIntentRequest,
+    ScriptReplayHost, SessionScriptReplayHost, StepDispatchDecision, StepIntentRequest,
 };
 
 pub(crate) const WORKFLOW_MAX_ACTIVE_RUNS_PER_SESSION: usize = 4;
@@ -117,18 +117,8 @@ impl WorkflowReplaySink for ScriptReplayWorkflowSink {
         let fold = self
             .runtime
             .block_on(async move {
-                host.intend_and_start(StepIntentRequest {
-                    step_id: step_id.clone(),
-                    turn_id: 1,
-                    parent_step_id: None,
-                    detached: false,
-                    effect,
-                    tool_allows_safe: false,
-                    caller_requests_safe: false,
-                    budget_lease: None,
-                    args_bytes,
-                })
-                .await?;
+                // F-01: Persist CAS outcome payload BEFORE intending/starting the step so
+                // a CAS failure or crash never leaves a running Never step unsettled.
                 let outcome = if is_host_error {
                     let message = entry_result
                         .get(HOST_ERROR_KEY)
@@ -143,7 +133,43 @@ impl WorkflowReplaySink for ScriptReplayWorkflowSink {
                 } else {
                     host.succeeded_outcome(&result_bytes).await?
                 };
-                host.settle_or_drain(step_id, outcome).await?;
+                match host
+                    .intend_and_start(StepIntentRequest {
+                        step_id: step_id.clone(),
+                        turn_id: 1,
+                        parent_step_id: None,
+                        detached: false,
+                        effect,
+                        tool_allows_safe: false,
+                        caller_requests_safe: false,
+                        budget_lease: None,
+                        args_bytes,
+                    })
+                    .await?
+                {
+                    StepDispatchDecision::ExecuteLive { .. } => {
+                        host.settle_or_drain(step_id, outcome).await?;
+                    }
+                    StepDispatchDecision::ReplaySettled(existing_outcome) => {
+                        if existing_outcome != outcome {
+                            return Err(
+                                crate::session::script_replay_host::ScriptHostError::ReplayDivergence {
+                                    step_id: step_id.0,
+                                    reason: "workflow step already settled with conflicting outcome"
+                                        .to_owned(),
+                                },
+                            );
+                        }
+                    }
+                    StepDispatchDecision::ResumeParked { .. } => {
+                        return Err(
+                            crate::session::script_replay_host::ScriptHostError::InvalidState {
+                                step_id: step_id.0,
+                                reason: "workflow call step is unexpectedly parked".to_owned(),
+                            },
+                        );
+                    }
+                }
                 host.fold_state().await
             })
             .map_err(|error| JournalError::Io(std::io::Error::other(error)))?;
@@ -206,6 +232,79 @@ impl WorkflowReplaySink for ScriptReplayWorkflowSink {
         *self.replay_state.lock() = fold;
         Ok(())
     }
+
+    fn record_parallel_lane_outcome(
+        &mut self,
+        workflow_run_id: &str,
+        seq: u64,
+        req_hash: &str,
+        result: &serde_json::Value,
+    ) -> Result<(), JournalError> {
+        let step_id = StepId::new(format!("wf:{workflow_run_id}:lane:{seq}:{req_hash}"));
+        let result_bytes = serde_json::to_vec(result)
+            .map_err(|error| JournalError::Io(std::io::Error::other(error)))?;
+        let cas_cache = (result_bytes.len() > xai_grok_session_kernel::frame::INLINE_LIMIT)
+            .then(|| (*blake3::hash(&result_bytes).as_bytes(), result_bytes.clone()));
+        let host = self.host.clone();
+        let call_id = format!("wf-lane:{workflow_run_id}:{seq}:{req_hash}");
+        let fold = self
+            .runtime
+            .block_on(async move {
+                let outcome = host.succeeded_outcome(&result_bytes).await?;
+                match host
+                    .intend_and_start(StepIntentRequest {
+                        step_id: step_id.clone(),
+                        turn_id: 1,
+                        parent_step_id: None,
+                        detached: false,
+                        effect: StepEffect::HostTool {
+                            call_id,
+                            tool_name: "workflow_parallel_lane".to_owned(),
+                        },
+                        tool_allows_safe: false,
+                        caller_requests_safe: false,
+                        budget_lease: None,
+                        args_bytes: b"{}".to_vec(),
+                    })
+                    .await?
+                {
+                    StepDispatchDecision::ExecuteLive { .. } => {
+                        host.settle_or_drain(step_id, outcome).await?;
+                    }
+                    StepDispatchDecision::ReplaySettled(_) => {}
+                    StepDispatchDecision::ResumeParked { .. } => {}
+                }
+                host.fold_state().await
+            })
+            .map_err(|error| JournalError::Io(std::io::Error::other(error)))?;
+        if let Some((hash, bytes)) = cas_cache {
+            self.blob_cache.lock().insert(hash, bytes);
+        }
+        *self.replay_state.lock() = fold;
+        Ok(())
+    }
+
+    fn lookup_parallel_lane_outcome(
+        &self,
+        workflow_run_id: &str,
+        seq: u64,
+        req_hash: &str,
+    ) -> Option<serde_json::Value> {
+        let step_id = StepId::new(format!("wf:{workflow_run_id}:lane:{seq}:{req_hash}"));
+        let fold = self.replay_state.lock();
+        let record = fold.steps.get(&step_id)?;
+        let StepOutcome::Succeeded { result: Some(payload) } = record.outcome.as_ref()? else {
+            return None;
+        };
+        let bytes = match payload {
+            Payload::Inline(b) => b.clone(),
+            Payload::Cas(reference) => {
+                let hash = blake3::Hash::from_hex(&reference.blake3).ok()?;
+                self.blob_cache.lock().get(hash.as_bytes()).cloned()?
+            }
+        };
+        serde_json::from_slice(&bytes).ok()
+    }
 }
 
 fn hydrate_entries_from_fold(
@@ -220,7 +319,10 @@ fn hydrate_entries_from_fold(
     let mut entries = Vec::with_capacity(wf.settled_calls.len());
     for record in wf.settled_calls.values() {
         let Some(outcome) = &record.outcome else {
-            break;
+            return Err(LaunchError::Journal(format!(
+                "workflow call seq {} has an unsettled Never step and cannot be safely re-executed",
+                record.workflow_seq
+            )));
         };
         let result = match outcome {
             StepOutcome::Succeeded { result: Some(payload) } => {
@@ -252,7 +354,12 @@ fn hydrate_entries_from_fold(
             StepOutcome::Failed { message, .. } => {
                 serde_json::json!({ HOST_ERROR_KEY: message })
             }
-            _ => continue,
+            other => {
+                return Err(LaunchError::Journal(format!(
+                    "workflow call seq {} ended with non-replayable outcome {other:?}; start a new run",
+                    record.workflow_seq
+                )));
+            }
         };
         entries.push(JournalEntry {
             seq: record.workflow_seq,
@@ -333,17 +440,28 @@ impl WorkflowManager {
         }
     }
 
-    fn current_fold_state(&self) -> StepFoldState {
-        if let Some(dir) = &self.session_dir
-            && let Ok(disk) = crate::session::storage::journal_v2::read_step_state(
+    fn current_fold_state(&self) -> Result<StepFoldState, LaunchError> {
+        if let Some(dir) = &self.session_dir {
+            match crate::session::storage::journal_v2::read_step_state(
                 dir,
                 crate::session::storage::journal_v2::DEFAULT_MAX_CRASH_RESTARTS,
-            )
-            && (!disk.steps.is_empty() || !disk.workflows.is_empty())
-        {
-            return disk;
+            ) {
+                Ok(disk) => {
+                    if !disk.steps.is_empty() || !disk.workflows.is_empty() {
+                        *self.replay_state.lock() = disk.clone();
+                        return Ok(disk);
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    // R12: Never silently turn a failed fold scan into an empty replay history.
+                    return Err(LaunchError::Journal(format!(
+                        "failed to read workflow replay fold: {error}"
+                    )));
+                }
+            }
         }
-        self.replay_state.lock().clone()
+        Ok(self.replay_state.lock().clone())
     }
 
     fn make_replay_sink(&self) -> Option<Box<dyn WorkflowReplaySink>> {
@@ -413,7 +531,19 @@ impl WorkflowManager {
                 execution_script = self.store.script_for(run_id).ok_or_else(|| {
                     LaunchError::Store("immutable workflow script is missing".into())
                 })?;
-                let fold = self.current_fold_state();
+                let fold = self.current_fold_state()?;
+                // R11: Refuse silent re-execution of legacy v4 paused runs that have a
+                // non-empty legacy journal.jsonl on disk but no Layer 4A workflow fold.
+                if !fold.workflows.contains_key(run_id)
+                    && let Some(dir) = &self.session_dir
+                {
+                    let legacy_journal = dir.join("workflows").join(run_id).join("journal.jsonl");
+                    if std::fs::metadata(&legacy_journal).is_ok_and(|meta| meta.len() > 0) {
+                        return Err(LaunchError::NotResumable(
+                            "legacy v4 workflow run cannot be safely resumed without migration; start a new run".into(),
+                        ));
+                    }
+                }
                 let entries = hydrate_entries_from_fold(
                     run_id,
                     &fold,
@@ -1596,7 +1726,7 @@ mod tests {
             !legacy_journal_path.exists(),
             "workflows/<id>/journal.jsonl must be retired"
         );
-        let fold_after_fail = manager.current_fold_state();
+        let fold_after_fail = manager.current_fold_state().unwrap();
         assert!(
             fold_after_fail
                 .steps
@@ -1640,7 +1770,7 @@ mod tests {
             !legacy_journal_path.exists(),
             "no legacy journal.jsonl file may be written on resume"
         );
-        let fold_after_complete = manager.current_fold_state();
+        let fold_after_complete = manager.current_fold_state().unwrap();
         assert_eq!(
             fold_after_complete.workflows[&run_id].next_seq, 1,
             "resumed host call must commit durably at seq 0"
@@ -2367,6 +2497,7 @@ mod tests {
         let script = r#"
             let meta = #{ name: "schema-retry", description: "d" };
             let r = agent("produce json", #{
+                capability_mode: "read-only",
                 output_schema: #{
                     type: "object",
                     properties: #{ answer: #{ type: "string" } },
@@ -2456,5 +2587,114 @@ mod tests {
         while let Ok(SubagentEvent::Cancel(req)) = subagent_rx.try_recv() {
             let _ = req.respond_to.send(SubagentCancelOutcome::Cancelled);
         }
+    }
+
+    #[test]
+    fn f01_hydrate_entries_from_fold_refuses_interrupted_workflow_call() {
+        let mut fold = StepFoldState::default();
+        let req_hash = *blake3::hash(b"req").as_bytes();
+        let lane_key = xai_grok_session_kernel::frame::workflow_lane_key(
+            xai_grok_session_kernel::frame::workflow_root_lane_key("wf-int"),
+            0,
+            "spawn_agent",
+            req_hash,
+        );
+        fold.workflows.insert(
+            "wf-int".into(),
+            xai_grok_session_kernel::step_fold::WorkflowReplayState {
+                next_seq: 1,
+                lane_key,
+                settled_calls: std::collections::BTreeMap::from([(
+                    0,
+                    xai_grok_session_kernel::step_fold::WorkflowCallRecord {
+                        step_id: StepId::new("wf:wf-int:seq:0"),
+                        workflow_seq: 0,
+                        call_kind: "spawn_agent".into(),
+                        request_hash: req_hash,
+                        lane_key,
+                        outcome: Some(StepOutcome::Interrupted {
+                            partial_blob: None,
+                            attempts: 1,
+                        }),
+                    },
+                )]),
+            },
+        );
+        let err = hydrate_entries_from_fold("wf-int", &fold, None, &HashMap::new()).unwrap_err();
+        assert!(matches!(err, LaunchError::Journal(_)));
+    }
+
+    #[test]
+    fn r14_folded_agents_used_excludes_cancelled_released_but_keeps_charged_and_succeeded() {
+        use xai_grok_session_kernel::frame::{BudgetLease, ReplayPolicy};
+        use xai_grok_session_kernel::step_fold::{LeaseStatus, StepPhase, StepRecord};
+
+        let mut fold = StepFoldState::default();
+        let mk_record = |id: &str, lease_id: &str, lease_status: LeaseStatus, outcome: StepOutcome| {
+            StepRecord {
+                step_id: StepId::new(id),
+                turn_id: 1,
+                parent_step_id: None,
+                detached: false,
+                effect: StepEffect::SubagentInvocation {
+                    child_session_id: id.into(),
+                    detached: false,
+                },
+                replay: ReplayPolicy::Never,
+                phase: StepPhase::Settled,
+                attempts: 1,
+                active_attempt: None,
+                crash_restarts: 0,
+                output_count: 0,
+                cancel_requested: false,
+                budget_lease: Some(BudgetLease {
+                    lease_id: lease_id.into(),
+                    agent_spawn_grant: 1,
+                }),
+                lease_status,
+                args_digest: [0u8; 32],
+                park_reason: None,
+                wake_at_ms: None,
+                signal_keys: Vec::new(),
+                ready_to_resume: false,
+                last_checkpoint_blob: None,
+                pending_outcome: None,
+                outcome: Some(outcome),
+            }
+        };
+        // Cancelled + Released must NOT count against resumed budget.
+        fold.steps.insert(
+            StepId::new("wf:r1:agent:c1"),
+            mk_record(
+                "wf:r1:agent:c1",
+                "wf:r1:lease:c1",
+                LeaseStatus::Released,
+                StepOutcome::Cancelled,
+            ),
+        );
+        // Succeeded + Released counts once.
+        fold.steps.insert(
+            StepId::new("wf:r1:agent:s1"),
+            mk_record(
+                "wf:r1:agent:s1",
+                "wf:r1:lease:s1",
+                LeaseStatus::Released,
+                StepOutcome::Succeeded { result: None },
+            ),
+        );
+        // Interrupted + Charged counts once.
+        fold.steps.insert(
+            StepId::new("wf:r1:agent:i1"),
+            mk_record(
+                "wf:r1:agent:i1",
+                "wf:r1:lease:i1",
+                LeaseStatus::Charged,
+                StepOutcome::Interrupted {
+                    partial_blob: None,
+                    attempts: 1,
+                },
+            ),
+        );
+        assert_eq!(folded_agents_used("r1", &fold), 2);
     }
 }

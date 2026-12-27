@@ -1,0 +1,39 @@
+{
+  "model": "SubagentTopology",
+  "events": [
+    {
+      "op": "config",
+      "topology": "HubAndSpoke",
+      "max_depth": 2,
+      "max_resident": 1,
+      "root_team": "t1"
+    },
+    {
+      "op": "spawn",
+      "worker": "a1",
+      "parent": "root",
+      "plane": "Team",
+      "team_scope": "t1",
+      "cap_mode": "ReadOnly",
+      "depth": 1,
+      "has_team_tools": false,
+      "group_id": null
+    },
+    {
+      "op": "finish_turn",
+      "worker": "a1"
+    },
+    {
+      "op": "evict",
+      "worker": "a1",
+      "active_turns": 0,
+      "dropped_msg_ids": []
+    },
+    {
+      "op": "reload",
+      "worker": "a1",
+      "depth": 1,
+      "cap_mode": "Write"
+    }
+  ]
+}

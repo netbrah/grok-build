@@ -575,3 +575,42 @@ fn wait_for_target_is_extracted_and_not_rewritten_as_task_ids() {
     assert!(target_args.get("task_ids").is_none());
     assert_eq!(target_args.get("target").unwrap(), "worker-1");
 }
+
+#[test]
+fn d6_missing_worker_bare_id_clears_remembered_without_poisoning_list_wait() {
+    let state = BlockingWaitState::new();
+    state.note_interrupted_wait(ids(&["worker-a"]));
+
+    // D6: Bare TaskNotFound ID clears "worker-a" from remembered interrupted waits.
+    let not_found_bare = ToolRunResult {
+        output: ToolOutput::TaskOutput(TaskOutputOutput::TaskNotFound("worker-a".into())),
+        prompt_text: "Worker worker-a not found.".into(),
+        effective_tool_name: None,
+    };
+    let finished = finished_wait_ids(&not_found_bare);
+    assert_eq!(finished, ids(&["worker-a"]));
+    record_interruptible_wait_outcome(&state, state.generation(), ids(&["worker-a"]), false, &finished);
+
+    // Subsequent list-based wait for ["worker-a", "worker-b"] must NOT drop "worker-b".
+    let mut list_args = serde_json::json!({ "task_ids": ["worker-a", "worker-b"] });
+    assert_eq!(
+        apply_interrupted_wait_filter(&state, &mut list_args),
+        InterruptedWaitFilter::Unchanged
+    );
+    assert_eq!(
+        wait_task_ids_from_args(&list_args),
+        ids(&["worker-a", "worker-b"])
+    );
+}
+
+#[test]
+fn f13_worker_group_prompt_id_is_not_classified_as_human_user_origin() {
+    let origin = crate::session::PromptOrigin::from_prompt_id("worker-group-cohort-42");
+    assert!(matches!(
+        origin,
+        crate::session::PromptOrigin::SubagentCompleted { .. }
+    ));
+    assert!(origin.is_synthetic());
+    assert!(origin.is_auto_wake());
+    assert!(origin.hide_user_echo_from_scrollback());
+}

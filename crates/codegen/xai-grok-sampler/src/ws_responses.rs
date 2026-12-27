@@ -27,13 +27,16 @@ use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream, connect_asyn
 use tokio_util::sync::CancellationToken;
 use url::Url;
 use xai_grok_sampling_types::{
-    ApiBackend, ApiErrorCode, SamplingError, error::Result, is_check_event,
+    ApiBackend, ApiErrorCode, PatchMode, SamplingError,
+    error::{Result, parse_error_code, user_facing_api_error_message},
+    is_check_event,
 };
 use xai_grok_shell_base::provider::{AuthMethod, RouteProfile};
 
 use crate::client::{
-    GrokRequestHeaders, PreparedResponsesStream, SamplingClient, auth_rejected,
-    decode_responses_sse_frame_for_model, responses_wire_attempt,
+    GrokRequestHeaders, PreparedResponsesStream, SamplingClient, auth_rejected, classify_rejection,
+    decode_responses_sse_frame_for_model, extract_model_metadata, extract_retry_after,
+    extract_should_retry, responses_wire_attempt,
 };
 use crate::config::ResponsesWsConfig;
 use crate::doom_loop::DoomLoopSignalCollector;
@@ -105,6 +108,7 @@ impl WsTurnBudget {
 pub enum NonIncrementalReason {
     NoPriorTurn,
     EmptyResponseId,
+    EmptyLiveSuffix,
     NonArrayInput,
     UnknownExtraField(String),
     NonInputFieldChanged(&'static str),
@@ -354,6 +358,11 @@ pub(crate) fn plan_ws_send_with_mode(
         .get(expected_prefix_len..)
         .map(<[Value]>::to_vec)
         .unwrap_or_default();
+    if !prev_resp.from_warmup && suffix_items.is_empty() {
+        return WsSendPlan::Full {
+            reason: NonIncrementalReason::EmptyLiveSuffix,
+        };
+    }
     WsSendPlan::Incremental {
         previous_response_id: prev_resp.response_id.clone(),
         suffix_items,
@@ -397,7 +406,14 @@ fn normalize_item_for_comparison(item: &Value, strip_reasoning_content: bool) ->
     for (key, value) in obj {
         match key.as_str() {
             // Volatile transport-owned metadata ignored across emitted -> replayed items.
-            "id" | "status" => continue,
+            "id" | "status"
+                if matches!(
+                    item_type,
+                    "message" | "function_call" | "custom_tool_call" | "reasoning"
+                ) =>
+            {
+                continue;
+            }
             "phase" if item_type == "message" && value.is_null() => continue,
             "content" if item_type == "message" => {
                 out.insert(key.clone(), normalize_message_content(value));
@@ -544,49 +560,36 @@ impl IdleSocketHolder {
             };
 
             loop {
-                tokio::select! {
+                let outgoing = tokio::select! {
                     biased;
                     reply = &mut checkout_rx => {
                         if let Ok(reply_tx) = reply {
                             let _ = reply_tx.send(Some(ws));
-                        } else {
-                            let _ = ws.close(None).await;
                         }
                         return;
                     }
-                    _ = &mut sleep => {
-                        let _ = ws.close(None).await;
-                        return;
-                    }
+                    _ = &mut sleep => return,
                     _ = async {
                         if let Some(iv) = ping_interval.as_mut() {
                             iv.tick().await;
                         } else {
                             std::future::pending::<()>().await;
                         }
-                    } => {
-                        if ws.send(Message::Ping(Vec::new().into())).await.is_err() {
-                            return;
-                        }
+                    } => Message::Ping(Vec::new().into()),
+                    incoming = ws.next() => match incoming {
+                        Some(Ok(Message::Ping(payload))) => Message::Pong(payload),
+                        Some(Ok(Message::Pong(_))) => continue,
+                        // Close, transport failure or unexpected data while idle.
+                        _ => return,
                     }
-                    incoming = ws.next() => {
-                        match incoming {
-                            Some(Ok(Message::Ping(payload))) => {
-                                if ws.send(Message::Pong(payload)).await.is_err() {
-                                    return;
-                                }
-                            }
-                            Some(Ok(Message::Pong(_))) => {}
-                            Some(Ok(Message::Close(_))) | Some(Err(_)) | None => {
-                                return;
-                            }
-                            Some(Ok(_)) => {
-                                // Unexpected stray data while idle; drop socket so next turn starts clean.
-                                let _ = ws.close(None).await;
-                                return;
-                            }
-                        }
-                    }
+                };
+                // Never hand off a partially written socket or make checkout
+                // wait behind a blocked keepalive.
+                tokio::select! {
+                    biased;
+                    _ = &mut checkout_rx => return,
+                    _ = &mut sleep => return,
+                    result = ws.send(outgoing) => if result.is_err() { return; },
                 }
             }
         });
@@ -603,7 +606,15 @@ impl IdleSocketHolder {
     }
 }
 
+struct WsCheckout {
+    generation: u64,
+    socket: Option<WsStream>,
+    last_request: Option<WsRequestEnvelope>,
+    last_response: Option<WsLastResponse>,
+}
+
 struct WsSessionState {
+    generation: u64,
     key: Option<WsConnectionKey>,
     last_request: Option<WsRequestEnvelope>,
     last_response: Option<WsLastResponse>,
@@ -615,6 +626,7 @@ struct WsSessionState {
 impl Default for WsSessionState {
     fn default() -> Self {
         Self {
+            generation: 0,
             key: None,
             last_request: None,
             last_response: None,
@@ -728,6 +740,7 @@ impl WsResponsesSession {
 
     pub async fn clear_continuation(&self) {
         let mut state = self.inner.lock().await;
+        state.generation = state.generation.wrapping_add(1);
         state.last_request = None;
         state.last_response = None;
     }
@@ -755,9 +768,7 @@ impl WsResponsesSession {
     async fn record_transport_failure(&self, max_failures: u32, reason: &str) {
         let disable_reason = {
             let mut state = self.inner.lock().await;
-            state.cached_socket = None;
-            state.last_request = None;
-            state.last_response = None;
+            // A concurrent checkout may already have published a healthy socket.
             state.transport_failures = state.transport_failures.saturating_add(1);
             (state.transport_failures >= max_failures).then(|| {
                 format!(
@@ -777,57 +788,45 @@ impl WsResponsesSession {
         }
     }
 
-    /// Ensure the cached socket and continuation state match `key`. Any
-    /// mismatch drops the old socket and clears `last_request`/`last_response`.
-    async fn invalidate_if_key_changed(&self, key: &WsConnectionKey) {
-        let mut state = self.inner.lock().await;
-        if state.key.as_ref() != Some(key) {
-            state.cached_socket = None;
-            state.last_request = None;
-            state.last_response = None;
-            state.key = Some(key.clone());
-        }
-    }
-
-    async fn checkout_socket(&self, key: &WsConnectionKey) -> Option<WsStream> {
-        let holder = {
+    // Take the continuation and socket under one lock. No other turn can
+    // acquire this ID, including while the idle task is handing the socket off.
+    async fn checkout_socket(&self, key: &WsConnectionKey) -> WsCheckout {
+        let (generation, holder, last_request, last_response) = {
             let mut state = self.inner.lock().await;
-            if state.key.as_ref() != Some(key) {
-                state.cached_socket = None;
-                state.last_request = None;
-                state.last_response = None;
-                state.key = Some(key.clone());
-                None
+            state.generation = state.generation.wrapping_add(1);
+            let holder = state.cached_socket.take();
+            let request = state.last_request.take();
+            let response = state.last_response.take();
+            if state.key.take().as_ref() == Some(key) {
+                (state.generation, holder, request, response)
             } else {
-                state.cached_socket.take()
+                (state.generation, None, None, None)
             }
         };
-        let checked_out = match holder {
+        let socket = match holder {
             Some(holder) => holder.checkout().await,
             None => None,
         };
-        if checked_out.is_none() {
-            // Continuation state is strictly connection-scoped: if the parked
-            // socket closed while idle or never existed, drop stale prior-turn
-            // response IDs so the fresh connection starts with `ws_full`.
-            let mut state = self.inner.lock().await;
-            if state.key.as_ref() == Some(key) && state.cached_socket.is_none() {
-                state.last_request = None;
-                state.last_response = None;
-            }
+        WsCheckout {
+            generation,
+            last_request: last_request.filter(|_| socket.is_some()),
+            last_response: last_response.filter(|_| socket.is_some()),
+            socket,
         }
-        checked_out
     }
 
     async fn commit_completed_turn(
         &self,
+        generation: u64,
         key: WsConnectionKey,
         envelope: WsRequestEnvelope,
         response: WsLastResponse,
         ws: WsStream,
         cfg: &ResponsesWsConfig,
     ) {
-        if !self.is_active().await {
+        // An empty live response can be retried with the identical prompt.
+        // Only generate=false prewarms may publish an empty continuation.
+        if !response.from_warmup && response.emitted_items.is_empty() {
             return;
         }
         let awaiting_tool_output = response.emitted_items.iter().any(|item| {
@@ -836,13 +835,12 @@ impl WsResponsesSession {
                 Some("function_call" | "custom_tool_call")
             )
         });
-        let holder = IdleSocketHolder::park(ws, awaiting_tool_output, cfg);
         let mut state = self.inner.lock().await;
-        if self.is_active().await {
+        if state.generation == generation && self.is_active().await {
             state.key = Some(key);
             state.last_request = Some(envelope);
             state.last_response = Some(response);
-            state.cached_socket = Some(holder);
+            state.cached_socket = Some(IdleSocketHolder::park(ws, awaiting_tool_output, cfg));
         }
     }
 }
@@ -854,6 +852,8 @@ pub(crate) enum WsTurnDispatch {
         doom_loop: Option<DoomLoopSignalCollector>,
     },
     FallbackToHttp,
+    /// No WS attempt was made. Normal SSE retry policy applies.
+    BypassToHttp,
 }
 
 /// Derive the WebSocket endpoint URL (`wss://.../responses`) from the client's
@@ -1004,12 +1004,72 @@ pub(crate) fn compute_ws_header_digests(
     (credential_digest, header_digest, codex_child_digest)
 }
 
+// One absolute deadline covers upload, keepalives, preambles and any
+// resends. Dropping a timed-out write also drops its owning socket.
+#[derive(Clone, Copy)]
+struct WsDeadline<'a> {
+    cancel: &'a CancellationToken,
+    deadline: Instant,
+    timeout: Duration,
+}
+
+impl<'a> WsDeadline<'a> {
+    fn new(cancel: &'a CancellationToken, timeout: Duration) -> Self {
+        Self {
+            cancel,
+            deadline: Instant::now() + timeout,
+            timeout,
+        }
+    }
+
+    async fn wait<T>(&self, operation: impl std::future::Future<Output = T>) -> Result<T> {
+        tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => Err(SamplingError::EventStreamError("cancelled".to_owned())),
+            _ = tokio::time::sleep_until(self.deadline) => Err(SamplingError::IdleTimeout {
+                elapsed_secs: self.timeout.as_secs(),
+            }),
+            result = operation => Ok(result),
+        }
+    }
+
+    async fn next_message(
+        &self,
+        ws: &mut WsStream,
+        ping: &mut tokio::time::Interval,
+    ) -> Result<Option<std::result::Result<Message, WsError>>> {
+        loop {
+            let incoming = self
+                .wait(async {
+                    tokio::select! {
+                        _ = ping.tick() => None,
+                        msg = ws.next() => Some(msg),
+                    }
+                })
+                .await?;
+            let reply = match incoming {
+                None => Message::Ping(Vec::new().into()),
+                Some(Some(Ok(Message::Ping(payload)))) => Message::Pong(payload),
+                Some(Some(Ok(Message::Pong(_)))) => continue,
+                Some(msg) => return Ok(msg),
+            };
+            if let Err(err) = self.wait(ws.send(reply)).await? {
+                return Ok(Some(Err(err)));
+            }
+        }
+    }
+}
+
+fn ping_interval(cfg: &ResponsesWsConfig) -> tokio::time::Interval {
+    let period = Duration::from_millis(cfg.ping_interval_ms.max(1));
+    let mut interval = tokio::time::interval_at(Instant::now() + period, period);
+    interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    interval
+}
+
 enum ConnectOutcome {
     Connected(Box<WsStream>),
-    Cancelled,
-    Http426,
-    Http401(String),
-    Http400InputFile(String),
+    Rejected(Box<tokio_tungstenite::tungstenite::handshake::client::Response>),
     TransportError(String),
     TimedOut,
 }
@@ -1030,12 +1090,7 @@ fn is_reserved_ws_handshake_header(name: &str) -> bool {
     )
 }
 
-async fn connect_ws_socket(
-    ws_url: &str,
-    headers: &HeaderMap,
-    timeout: Duration,
-    cancel_token: &CancellationToken,
-) -> ConnectOutcome {
+async fn connect_ws_socket(ws_url: &str, headers: &HeaderMap, timeout: Duration) -> ConnectOutcome {
     let mut request = match ws_url.into_client_request() {
         Ok(req) => req,
         Err(e) => return ConnectOutcome::TransportError(format!("invalid ws request: {e}")),
@@ -1061,34 +1116,10 @@ async fn connect_ws_socket(
     };
 
     let connect_fut = connect_async_tls_with_config(request, None, false, connector);
-    let timed = tokio::select! {
-        biased;
-        _ = cancel_token.cancelled() => {
-            return ConnectOutcome::Cancelled;
-        }
-        res = tokio::time::timeout(timeout, connect_fut) => res,
-    };
-
-    match timed {
+    match tokio::time::timeout(timeout, connect_fut).await {
         Err(_) => ConnectOutcome::TimedOut,
         Ok(Ok((ws, _resp))) => ConnectOutcome::Connected(Box::new(ws)),
-        Ok(Err(WsError::Http(resp))) => {
-            let status = resp.status().as_u16();
-            let body_text = resp
-                .body()
-                .as_deref()
-                .map(|b| String::from_utf8_lossy(b).into_owned())
-                .unwrap_or_default();
-            if status == 426 {
-                ConnectOutcome::Http426
-            } else if status == 401 {
-                ConnectOutcome::Http401(body_text)
-            } else if status == 400 && body_text.contains("input_file") {
-                ConnectOutcome::Http400InputFile(body_text)
-            } else {
-                ConnectOutcome::TransportError(format!("ws handshake HTTP {status}: {body_text}"))
-            }
-        }
+        Ok(Err(WsError::Http(resp))) => ConnectOutcome::Rejected(resp),
         Ok(Err(err)) => ConnectOutcome::TransportError(err.to_string()),
     }
 }
@@ -1100,11 +1131,14 @@ struct ParsedWsError {
     message: String,
     status: u16,
     nested_error: Option<Value>,
+    retry_after_secs: Option<u64>,
+    should_retry: Option<bool>,
 }
 
 fn infer_ws_error_status(code: Option<&str>, error_type: Option<&str>) -> u16 {
     for candidate in [code, error_type].into_iter().flatten() {
         match candidate.to_ascii_lowercase().as_str() {
+            "authentication_error" | "invalid_api_key" | "unauthorized" | "401" => return 401,
             "rate_limit_exceeded" | "rate_limit_error" | "resource_exhausted" | "429" => {
                 return 429;
             }
@@ -1160,7 +1194,21 @@ fn parse_ws_error_payload(raw: &Value) -> Option<ParsedWsError> {
         .and_then(parse_valid_http_status)
         .or_else(|| err_obj.get("status").and_then(parse_valid_http_status))
         .unwrap_or_else(|| infer_ws_error_status(code.as_deref(), error_type.as_deref()));
+    let mut headers = HeaderMap::new();
+    if let Some(fields) = raw.get("headers").and_then(Value::as_object) {
+        for (name, value) in fields {
+            if let Some(value) = value.as_str() {
+                for header in ["retry-after", "x-should-retry"] {
+                    if name.eq_ignore_ascii_case(header) {
+                        insert_nonempty_header(&mut headers, header, value);
+                    }
+                }
+            }
+        }
+    }
     Some(ParsedWsError {
+        retry_after_secs: extract_retry_after(&headers),
+        should_retry: extract_should_retry(&headers),
         code,
         error_type,
         message,
@@ -1180,11 +1228,43 @@ fn is_connection_limit_or_pinned_input_file(err: &ParsedWsError) -> bool {
                 || err.message.contains("input_file")))
 }
 
-fn is_pre_output_preamble_event(event_type: &str) -> bool {
-    matches!(
-        event_type,
-        "response.created" | "response.in_progress" | "response.queued" | ""
-    )
+// Status ticks and check frames are liveness signals only. Keep one
+// representative per kind, with a hard byte cap even on large snapshots.
+#[derive(Default)]
+struct WsPreamble {
+    items: Vec<Result<ResponsesStreamItem>>,
+    seen: [bool; 4],
+    bytes: usize,
+}
+
+impl WsPreamble {
+    fn push(&mut self, kind: &str, size: usize, item: ResponsesStreamItem) {
+        const MAX_BYTES: usize = 256 * 1024;
+        let index = match (&item, kind) {
+            (ResponsesStreamItem::Heartbeat, _) => 0,
+            (_, "response.created") => 1,
+            (_, "response.queued") => 2,
+            (_, "response.in_progress") => 3,
+            _ => return,
+        };
+        if !self.seen[index] && size <= MAX_BYTES - self.bytes {
+            self.seen[index] = true;
+            self.bytes += size;
+            self.items.push(Ok(item));
+        }
+    }
+}
+
+fn check_before_output(output: &AtomicBool, cancel: &CancellationToken) -> Result<()> {
+    if cancel.is_cancelled() {
+        return Err(SamplingError::EventStreamError("cancelled".to_owned()));
+    }
+    if output.load(Ordering::Acquire) {
+        return Err(SamplingError::EventStreamError(
+            "refusing WebSocket resend after model output".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 fn extract_completed_response(raw: &Value) -> Option<(String, Vec<Value>)> {
@@ -1192,6 +1272,11 @@ fn extract_completed_response(raw: &Value) -> Option<(String, Vec<Value>)> {
         return None;
     }
     let response = raw.get("response")?;
+    if response.get("status")?.as_str()? != "completed"
+        || response.get("error").is_some_and(|e| !e.is_null())
+    {
+        return None;
+    }
     let id = response
         .get("id")
         .and_then(Value::as_str)
@@ -1247,8 +1332,8 @@ fn ws_error_to_sampling_error(
         status,
         message: err.message.clone(),
         model_metadata: None,
-        retry_after_secs: None,
-        should_retry: None,
+        retry_after_secs: err.retry_after_secs,
+        should_retry: err.should_retry,
         error_code,
     }
 }
@@ -1261,7 +1346,10 @@ fn is_ws_close_1009(frame: &Option<CloseFrame>) -> bool {
 
 impl SamplingClient {
     fn ws_route_admitted(&self, session: &WsResponsesSession) -> bool {
-        if !self.ws_config().enabled || self.api_backend() != ApiBackend::Responses {
+        if !self.ws_config().enabled
+            || self.api_backend() != ApiBackend::Responses
+            || !self.ws_auth_admitted()
+        {
             return false;
         }
         #[cfg(test)]
@@ -1277,6 +1365,85 @@ impl SamplingClient {
         )
     }
 
+    fn ws_grammar_rejected(
+        &self,
+        err: &ParsedWsError,
+        mode: PatchMode,
+        raw: &Value,
+        sent: &Value,
+    ) -> bool {
+        if err.status != 422 || mode != PatchMode::Freeform {
+            return false;
+        }
+        let status = StatusCode::UNPROCESSABLE_ENTITY;
+        let rejection = raw.get("response").unwrap_or(raw).to_string();
+        classify_rejection(ApiBackend::Responses, status, None, rejection.as_bytes()).is_none()
+            && self.reject_patch_grammar(mode, status, rejection.as_bytes(), sent)
+    }
+
+    fn ws_auth_rejected(&self, headers: &HeaderMap, message: String) -> SamplingError {
+        let sent = headers
+            .get(AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.strip_prefix("Bearer "))
+            .map(xai_grok_auth::bearer_suffix);
+        self.record_ws_401(sent);
+        auth_rejected(message, sent)
+    }
+
+    /// Only transport failures and supported upgrade incompatibilities
+    /// return a fallback reason. HTTP rejections follow the SSE policy.
+    async fn connect_for_turn(
+        &self,
+        session: &WsResponsesSession,
+        key: &WsConnectionKey,
+        headers: &HeaderMap,
+        timeout: Duration,
+        timeout_reason: &'static str,
+    ) -> Result<std::result::Result<WsStream, String>> {
+        let reason = match connect_ws_socket(&key.ws_url, headers, timeout).await {
+            ConnectOutcome::Connected(ws) => return Ok(Ok(*ws)),
+            ConnectOutcome::TimedOut => timeout_reason.to_owned(),
+            ConnectOutcome::TransportError(reason) => reason,
+            ConnectOutcome::Rejected(resp) => {
+                let status = resp.status();
+                let bytes = resp.body().as_deref().unwrap_or_default();
+                let should_retry = extract_should_retry(resp.headers());
+                if let Some(error) =
+                    classify_rejection(ApiBackend::Responses, status, should_retry, bytes)
+                {
+                    return Err(error);
+                }
+                if status == StatusCode::UPGRADE_REQUIRED {
+                    let reason = "http_426_upgrade_required";
+                    session.disable_for_session(reason).await;
+                    return Ok(Err(reason.to_owned()));
+                }
+                let message = user_facing_api_error_message(status, bytes);
+                if status == StatusCode::UNAUTHORIZED {
+                    return Err(self.ws_auth_rejected(headers, message));
+                }
+                if status == StatusCode::BAD_REQUEST
+                    && String::from_utf8_lossy(bytes).contains("input_file")
+                {
+                    return Ok(Err(message));
+                }
+                return Err(SamplingError::Api {
+                    status,
+                    message,
+                    model_metadata: extract_model_metadata(resp.headers()),
+                    retry_after_secs: extract_retry_after(resp.headers()),
+                    should_retry,
+                    error_code: parse_error_code(bytes),
+                });
+            }
+        };
+        session
+            .record_transport_failure(self.ws_config().max_transport_failures, &reason)
+            .await;
+        Ok(Err(reason))
+    }
+
     /// Authenticated `generate=false` WebSocket v2 prewarm.
     /// Opens the WS socket bounded by `connect_timeout_ms`, sends a
     /// `response.create` frame with `"generate": false`, and awaits
@@ -1288,7 +1455,7 @@ impl SamplingClient {
         budget: &mut WsTurnBudget,
         cancel_token: &CancellationToken,
     ) -> Result<PrewarmWsOutcome> {
-        let cfg = self.ws_config().clone();
+        let cfg = self.ws_config();
         if !cfg.enabled || !cfg.prewarm_enabled {
             return Ok(PrewarmWsOutcome::Skipped {
                 reason: "prewarm_disabled",
@@ -1304,18 +1471,48 @@ impl SamplingClient {
                 reason: "disabled_for_session".to_owned(),
             });
         }
-        if !budget.try_consume() {
+        if budget.remaining() == 0 {
             return Ok(PrewarmWsOutcome::Skipped {
                 reason: "ws_create_budget_exhausted",
             });
         }
 
+        let timeout = Duration::from_millis(cfg.connect_timeout_ms.max(1));
+        let step = self.prewarm_socket(prepared, session, budget, cancel_token, timeout);
+        match step.await {
+            Err(_) if cancel_token.is_cancelled() => Ok(PrewarmWsOutcome::Skipped {
+                reason: "cancelled",
+            }),
+            Err(SamplingError::IdleTimeout { .. }) => {
+                let reason = "prewarm_response_timeout";
+                session
+                    .record_transport_failure(cfg.max_transport_failures, reason)
+                    .await;
+                Ok(PrewarmWsOutcome::FallbackToHttp {
+                    reason: reason.to_owned(),
+                })
+            }
+            result => result,
+        }
+    }
+
+    async fn prewarm_socket(
+        &self,
+        prepared: &PreparedResponsesStream,
+        session: &WsResponsesSession,
+        budget: &mut WsTurnBudget,
+        cancel_token: &CancellationToken,
+        timeout: Duration,
+    ) -> Result<PrewarmWsOutcome> {
+        let cfg = self.ws_config();
         let headers_view = prepared.grok_headers();
+        let mode =
+            self.effective_patch_mode(&prepared.body, &prepared.deferred_seeds, self.patch_mode());
         let (framed_body, _attempt) = self.prepare_responses_attempt(
             prepared.body.clone(),
             &headers_view,
             &prepared.deferred_seeds,
-            self.patch_mode(),
+            mode,
             true,
         )?;
         let envelope = match WsRequestEnvelope::parse(&framed_body) {
@@ -1338,72 +1535,53 @@ impl SamplingClient {
             self.provider_config().profile,
             allow_loopback,
         )?;
-        let (ws_headers, key) = self
-            .prepare_ws_handshake_headers(&headers_view, &ws_url, &prepared.model_id)
-            .await?;
-        session.invalidate_if_key_changed(&key).await;
-
-        let timeout = Duration::from_millis(cfg.connect_timeout_ms.max(1));
-        let mut ws = match session.checkout_socket(&key).await {
+        let opening = WsDeadline::new(cancel_token, timeout);
+        let (ws_headers, key) = opening
+            .wait(self.prepare_ws_handshake_headers(&headers_view, &ws_url, &prepared.model_id))
+            .await??;
+        let checkout = opening.wait(session.checkout_socket(&key)).await?;
+        let mut ws = match checkout.socket {
             Some(existing) => existing,
-            None => match connect_ws_socket(&ws_url, &ws_headers, timeout, cancel_token).await {
-                ConnectOutcome::Connected(ws) => *ws,
-                ConnectOutcome::Cancelled => {
-                    return Ok(PrewarmWsOutcome::Skipped { reason: "cancelled" });
-                }
-                ConnectOutcome::Http426 => {
-                    session
-                        .disable_for_session("http_426_upgrade_required")
-                        .await;
-                    return Ok(PrewarmWsOutcome::FallbackToHttp {
-                        reason: "http_426_upgrade_required".to_owned(),
-                    });
-                }
-                ConnectOutcome::Http401(msg) => {
-                    let sent_bearer = ws_headers
-                        .get(AUTHORIZATION)
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(|s| s.strip_prefix("Bearer "))
-                        .map(|b| xai_grok_auth::bearer_suffix(b).to_owned());
-                    self.record_ws_401(sent_bearer.as_deref());
-                    return Err(auth_rejected(
-                        format!("Unauthorized (401) from {ws_url}: {msg}"),
-                        sent_bearer.as_deref(),
-                    ));
-                }
-                ConnectOutcome::Http400InputFile(msg) => {
-                    session
-                        .record_transport_failure(cfg.max_transport_failures, &msg)
-                        .await;
-                    return Ok(PrewarmWsOutcome::FallbackToHttp { reason: msg });
-                }
-                ConnectOutcome::TimedOut => {
-                    session
-                        .record_transport_failure(cfg.max_transport_failures, "prewarm_connect_timeout")
-                        .await;
-                    return Ok(PrewarmWsOutcome::FallbackToHttp {
-                        reason: "prewarm_connect_timeout".to_owned(),
-                    });
-                }
-                ConnectOutcome::TransportError(msg) => {
-                    session
-                        .record_transport_failure(cfg.max_transport_failures, &msg)
-                        .await;
-                    return Ok(PrewarmWsOutcome::FallbackToHttp { reason: msg });
-                }
+            None => match opening
+                .wait(self.connect_for_turn(
+                    session,
+                    &key,
+                    &ws_headers,
+                    timeout,
+                    "prewarm_connect_timeout",
+                ))
+                .await??
+            {
+                Ok(ws) => ws,
+                Err(reason) => return Ok(PrewarmWsOutcome::FallbackToHttp { reason }),
             },
         };
 
-        let frame = build_ws_create_frame(
+        let mut frame = build_ws_create_frame(
             &framed_body,
             &WsSendPlan::Full {
                 reason: NonIncrementalReason::NoPriorTurn,
             },
             Some(false),
         );
+        self.attach_ws_subagent_client_metadata(&mut frame);
         let payload = serde_json::to_string(&frame).map_err(SamplingError::Serialization)?;
         self.check_ws_input_bytes(payload.len())?;
-        if let Err(err) = ws.send(Message::Text(Utf8Bytes::from(payload))).await {
+        let progress = WsDeadline::new(cancel_token, timeout);
+        if cancel_token.is_cancelled() {
+            return Ok(PrewarmWsOutcome::Skipped {
+                reason: "cancelled",
+            });
+        }
+        if !budget.try_consume() {
+            return Ok(PrewarmWsOutcome::Skipped {
+                reason: "ws_create_budget_exhausted",
+            });
+        }
+        if let Err(err) = progress
+            .wait(ws.send(Message::Text(Utf8Bytes::from(payload))))
+            .await?
+        {
             session
                 .record_transport_failure(cfg.max_transport_failures, &err.to_string())
                 .await;
@@ -1413,53 +1591,9 @@ impl SamplingClient {
         }
         session.record_warmup_create().await;
 
-        let deadline = Instant::now() + timeout;
-        let mut ping_iv = tokio::time::interval(Duration::from_millis(cfg.ping_interval_ms.max(1)));
-        ping_iv.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        ping_iv.tick().await;
-
+        let mut ping = ping_interval(cfg);
         loop {
-            let next_msg = tokio::select! {
-                biased;
-                _ = cancel_token.cancelled() => {
-                    let _ = ws.close(None).await;
-                    return Ok(PrewarmWsOutcome::Skipped { reason: "cancelled" });
-                }
-                _ = tokio::time::sleep_until(deadline) => {
-                    let _ = ws.close(None).await;
-                    session
-                        .record_transport_failure(cfg.max_transport_failures, "prewarm_response_timeout")
-                        .await;
-                    return Ok(PrewarmWsOutcome::FallbackToHttp {
-                        reason: "prewarm_response_timeout".to_owned(),
-                    });
-                }
-                _ = ping_iv.tick() => {
-                    if let Err(err) = ws.send(Message::Ping(Vec::new().into())).await {
-                        session
-                            .record_transport_failure(cfg.max_transport_failures, &err.to_string())
-                            .await;
-                        return Ok(PrewarmWsOutcome::FallbackToHttp {
-                            reason: err.to_string(),
-                        });
-                    }
-                    continue;
-                }
-                msg = ws.next() => msg,
-            };
-
-            match next_msg {
-                Some(Ok(Message::Ping(p))) => {
-                    if ws.send(Message::Pong(p)).await.is_err() {
-                        session
-                            .record_transport_failure(cfg.max_transport_failures, "prewarm_pong_failed")
-                            .await;
-                        return Ok(PrewarmWsOutcome::FallbackToHttp {
-                            reason: "prewarm_pong_failed".to_owned(),
-                        });
-                    }
-                }
-                Some(Ok(Message::Pong(_))) => {}
+            match progress.next_message(&mut ws, &mut ping).await? {
                 Some(Ok(Message::Text(text))) => {
                     let Ok(raw) = serde_json::from_str::<Value>(text.as_str()) else {
                         continue;
@@ -1467,6 +1601,7 @@ impl SamplingClient {
                     if let Some((response_id, _output)) = extract_completed_response(&raw) {
                         session
                             .commit_completed_turn(
+                                checkout.generation,
                                 key,
                                 envelope,
                                 WsLastResponse {
@@ -1475,19 +1610,35 @@ impl SamplingClient {
                                     from_warmup: true,
                                 },
                                 ws,
-                                &cfg,
+                                cfg,
                             )
                             .await;
                         return Ok(PrewarmWsOutcome::Warmed { response_id });
                     }
                     if let Some(err) = parse_ws_error_payload(&raw) {
-                        let _ = ws.close(None).await;
-                        return Ok(PrewarmWsOutcome::FallbackToHttp {
-                            reason: err.message,
-                        });
+                        if err.status == 401
+                            && ws_replay_rejection(&err, &text, Some(&frame)).is_none()
+                        {
+                            return Err(self.ws_auth_rejected(&ws_headers, err.message));
+                        }
+                        if self.ws_grammar_rejected(&err, mode, &raw, &frame) {
+                            return Ok(PrewarmWsOutcome::FallbackToHttp {
+                                reason: err.message,
+                            });
+                        }
+                        if is_connection_limit_or_pinned_input_file(&err)
+                            || is_previous_response_not_found(&err)
+                        {
+                            return Ok(PrewarmWsOutcome::FallbackToHttp {
+                                reason: err.message,
+                            });
+                        }
+                        return Err(ws_error_to_sampling_error(&err, &text, Some(&frame)));
                     }
-                    if raw.get("type").and_then(Value::as_str) == Some("response.incomplete") {
-                        let _ = ws.close(None).await;
+                    if matches!(
+                        raw.get("type").and_then(Value::as_str),
+                        Some("response.incomplete" | "response.completed")
+                    ) {
                         return Ok(PrewarmWsOutcome::FallbackToHttp {
                             reason: "prewarm_incomplete".to_owned(),
                         });
@@ -1543,36 +1694,62 @@ impl SamplingClient {
         cancel_token: CancellationToken,
         idle_timeout: Duration,
     ) -> Result<WsTurnDispatch> {
-        let cfg = self.ws_config().clone();
         if !self.ws_route_admitted(session) || !session.is_active().await {
+            return Ok(WsTurnDispatch::BypassToHttp);
+        }
+        let prior_warmup = session.take_warmup_creates_for_turn().await;
+        if budget.ws_creates_used == 0 {
+            budget.ws_creates_used = prior_warmup;
+        }
+        check_before_output(&output_observed, &cancel_token)?;
+        if budget.remaining() == 0 {
             return Ok(WsTurnDispatch::FallbackToHttp);
         }
-        // Account for any standalone prewarm frame that primed this turn.
-        let prior_warmup = session.take_warmup_creates_for_turn().await;
-        if prior_warmup > 0 && budget.ws_creates_used == 0 {
-            budget.ws_creates_used = budget.ws_creates_used.saturating_add(prior_warmup);
-        }
-        if budget.remaining() == 0 {
-            if !output_observed.load(Ordering::Acquire) {
-                return Ok(WsTurnDispatch::FallbackToHttp);
-            }
-            return Err(SamplingError::EventStreamError(format!(
-                "websocket create budget exhausted ({}/{})",
-                budget.ws_creates_used, budget.max_ws_creates
-            )));
-        }
 
+        let mode =
+            self.effective_patch_mode(&prepared.body, &prepared.deferred_seeds, self.patch_mode());
+        self.stream_admitted_ws_turn(
+            prepared,
+            session,
+            budget,
+            output_observed,
+            cancel_token,
+            idle_timeout,
+            mode,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn stream_admitted_ws_turn(
+        &self,
+        prepared: &PreparedResponsesStream,
+        session: &WsResponsesSession,
+        budget: &mut WsTurnBudget,
+        output_observed: Arc<AtomicBool>,
+        cancel_token: CancellationToken,
+        idle_timeout: Duration,
+        mut mode: PatchMode,
+    ) -> Result<WsTurnDispatch> {
+        let cfg = self.ws_config().clone();
+        let fallback = || {
+            check_before_output(&output_observed, &cancel_token)?;
+            Ok(WsTurnDispatch::FallbackToHttp)
+        };
         let headers_view = prepared.grok_headers();
-        let (framed_body, mut attempt) = self.prepare_responses_attempt(
-            prepared.body.clone(),
-            &headers_view,
-            &prepared.deferred_seeds,
-            self.patch_mode(),
-            true,
-        )?;
-        let envelope = match WsRequestEnvelope::parse(&framed_body) {
+        let frame_attempt = |mode| {
+            self.prepare_responses_attempt(
+                prepared.body.clone(),
+                &headers_view,
+                &prepared.deferred_seeds,
+                mode,
+                true,
+            )
+        };
+        let (mut framed_body, mut attempt) = frame_attempt(mode)?;
+        let mut envelope = match WsRequestEnvelope::parse(&framed_body) {
             Ok(env) => env,
-            Err(_) => return Ok(WsTurnDispatch::FallbackToHttp),
+            Err(_) => return fallback(),
         };
 
         #[cfg(test)]
@@ -1586,435 +1763,238 @@ impl SamplingClient {
             self.provider_config().profile,
             allow_loopback,
         )?;
-        let (ws_headers, key) = self
-            .prepare_ws_handshake_headers(&headers_view, &ws_url, &prepared.model_id)
-            .await?;
-
-        let mut ws = match session.checkout_socket(&key).await {
+        let opening = WsDeadline::new(
+            &cancel_token,
+            Duration::from_millis(cfg.connect_timeout_ms.max(1)),
+        );
+        let (mut ws_headers, mut key) = opening
+            .wait(self.prepare_ws_handshake_headers(&headers_view, &ws_url, &prepared.model_id))
+            .await??;
+        let checkout = opening.wait(session.checkout_socket(&key)).await?;
+        let generation = checkout.generation;
+        let mut plan = plan_ws_send_with_mode(
+            &envelope,
+            checkout.last_request.as_ref(),
+            checkout.last_response.as_ref(),
+            self.strict_responses_input(),
+        );
+        let mut ws = match checkout.socket {
             Some(existing) => existing,
             None => {
-                // Cold connect on Turn 1 is bounded by `turn_connect_wait_ms`.
-                let wait_ms = cfg
-                    .turn_connect_wait_ms
-                    .min(cfg.connect_timeout_ms)
-                    .max(1);
-                match connect_ws_socket(
-                    &ws_url,
+                let wait_ms = cfg.turn_connect_wait_ms.min(cfg.connect_timeout_ms).max(1);
+                let connect = self.connect_for_turn(
+                    session,
+                    &key,
                     &ws_headers,
                     Duration::from_millis(wait_ms),
-                    &cancel_token,
-                )
-                .await
-                {
-                    ConnectOutcome::Connected(ws) => *ws,
-                    ConnectOutcome::Cancelled => {
-                        return Err(SamplingError::EventStreamError("cancelled".to_owned()));
-                    }
-                    ConnectOutcome::Http426 => {
-                        session
-                            .disable_for_session("http_426_upgrade_required")
-                            .await;
-                        return Ok(WsTurnDispatch::FallbackToHttp);
-                    }
-                    ConnectOutcome::Http401(msg) => {
-                        let sent_bearer = ws_headers
-                            .get(AUTHORIZATION)
-                            .and_then(|v| v.to_str().ok())
-                            .and_then(|s| s.strip_prefix("Bearer "))
-                            .map(|b| xai_grok_auth::bearer_suffix(b).to_owned());
-                        self.record_ws_401(sent_bearer.as_deref());
-                        return Err(auth_rejected(
-                            format!("Unauthorized (401) from {ws_url}: {msg}"),
-                            sent_bearer.as_deref(),
-                        ));
-                    }
-                    ConnectOutcome::Http400InputFile(_) | ConnectOutcome::TimedOut => {
-                        return Ok(WsTurnDispatch::FallbackToHttp);
-                    }
-                    ConnectOutcome::TransportError(msg) => {
-                        session
-                            .record_transport_failure(cfg.max_transport_failures, &msg)
-                            .await;
-                        return Ok(WsTurnDispatch::FallbackToHttp);
-                    }
+                    "turn_connect_timeout",
+                );
+                let opened = tokio::select! {
+                    biased;
+                    _ = cancel_token.cancelled() => return Err(SamplingError::EventStreamError("cancelled".to_owned())),
+                    result = connect => result?,
+                };
+                match opened {
+                    Ok(ws) => ws,
+                    Err(_) => return fallback(),
                 }
             }
         };
-
-        let mut plan = {
-            let state = session.inner.lock().await;
-            plan_ws_send_with_mode(
-                &envelope,
-                state.last_request.as_ref(),
-                state.last_response.as_ref(),
-                self.strict_responses_input(),
-            )
-        };
-
-        if !budget.try_consume() {
-            let _ = ws.close(None).await;
-            return Err(SamplingError::EventStreamError(format!(
-                "websocket create budget exhausted ({}/{})",
-                budget.ws_creates_used, budget.max_ws_creates
-            )));
-        }
-
-        let send_frame = |plan: &WsSendPlan| -> Result<(Value, String)> {
-            let frame = build_ws_create_frame(&framed_body, plan, None);
-            let serialized = serde_json::to_string(&frame).map_err(SamplingError::Serialization)?;
-            self.check_ws_input_bytes(serialized.len())?;
-            Ok((frame, serialized))
-        };
-
-        let (mut last_sent_frame, first_payload) = send_frame(&plan)?;
-        if let Err(err) = ws
-            .send(Message::Text(Utf8Bytes::from(first_payload)))
-            .await
-        {
-            if output_observed.load(Ordering::Acquire) {
-                return Err(SamplingError::EventStreamError(err.to_string()));
-            }
-            session
-                .record_transport_failure(cfg.max_transport_failures, &err.to_string())
-                .await;
-            return Ok(WsTurnDispatch::FallbackToHttp);
-        }
 
         let doom_loop = prepared.doom_loop.clone();
         let dialect = responses_wire_dialect_for_model_family(self.model_family());
         let requested_model = prepared.model_id.clone();
-
-        // Pre-output preamble loop: recover from `previous_response_not_found`,
-        // `websocket_connection_limit_reached`, pinned `input_file` HTTP-400,
-        // close `1009`, or transport drops ONLY before any output item/delta is observed.
-        let mut buffered_items: Vec<Result<ResponsesStreamItem>> = Vec::new();
         let mut resent_full_same_socket = false;
         let mut reconnected_full = false;
-        let mut ping_iv =
-            tokio::time::interval(Duration::from_millis(cfg.ping_interval_ms.max(1)));
-        ping_iv.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        ping_iv.tick().await;
-        let mut idle_deadline = Instant::now() + idle_timeout;
+        let progress = WsDeadline::new(&cancel_token, idle_timeout);
+        let mut ping = ping_interval(&cfg);
+        let (last_sent_frame, buffered_items) = 'create: loop {
+            check_before_output(&output_observed, &cancel_token)?;
+            if budget.remaining() == 0 {
+                return fallback();
+            }
+            let mut frame = build_ws_create_frame(&framed_body, &plan, None);
+            self.attach_ws_subagent_client_metadata(&mut frame);
+            let payload = serde_json::to_string(&frame).map_err(SamplingError::Serialization)?;
+            self.check_ws_input_bytes(payload.len())?;
+            // Prefix reuse compares the canonical full request, even for a delta.
+            progress.wait(self.before_ws_send(&framed_body)).await??;
+            check_before_output(&output_observed, &cancel_token)?;
+            if !budget.try_consume() {
+                return fallback();
+            }
+            if let Err(err) = progress
+                .wait(ws.send(Message::Text(payload.into())))
+                .await?
+            {
+                check_before_output(&output_observed, &cancel_token)?;
+                session
+                    .record_transport_failure(cfg.max_transport_failures, &err.to_string())
+                    .await;
+                return fallback();
+            }
 
-        loop {
-            let next_msg = tokio::select! {
-                biased;
-                _ = cancel_token.cancelled() => {
-                    let _ = ws.close(None).await;
-                    return Err(SamplingError::EventStreamError("cancelled".to_owned()));
-                }
-                _ = tokio::time::sleep_until(idle_deadline) => {
-                    let _ = ws.close(None).await;
-                    return Err(SamplingError::EventStreamError("websocket idle timeout".to_owned()));
-                }
-                _ = ping_iv.tick() => {
-                    if let Err(err) = ws.send(Message::Ping(Vec::new().into())).await {
-                        if !output_observed.load(Ordering::Acquire) {
-                            session
-                                .record_transport_failure(cfg.max_transport_failures, &err.to_string())
-                                .await;
-                            return Ok(WsTurnDispatch::FallbackToHttp);
-                        }
-                        return Err(SamplingError::EventStreamError(err.to_string()));
-                    }
-                    continue;
-                }
-                msg = ws.next() => msg,
-            };
-
-            match next_msg {
-                Some(Ok(Message::Ping(p))) => {
-                    if let Err(err) = ws.send(Message::Pong(p)).await {
-                        if !output_observed.load(Ordering::Acquire) {
-                            session
-                                .record_transport_failure(cfg.max_transport_failures, &err.to_string())
-                                .await;
-                            return Ok(WsTurnDispatch::FallbackToHttp);
-                        }
-                        return Err(SamplingError::EventStreamError(err.to_string()));
-                    }
-                }
-                Some(Ok(Message::Pong(_))) => {}
-                Some(Ok(Message::Text(text))) => {
-                    idle_deadline = Instant::now() + idle_timeout;
-                    let raw: Value = match serde_json::from_str(text.as_str()) {
-                        Ok(v) => v,
-                        Err(err) => {
-                            let _ = ws.close(None).await;
-                            return Err(SamplingError::Serialization(err));
-                        }
-                    };
-                    let event_type = raw.get("type").and_then(Value::as_str).unwrap_or("");
-                    if let Some(parsed_err) = parse_ws_error_payload(&raw) {
-                        if !output_observed.load(Ordering::Acquire) {
-                            if is_previous_response_not_found(&parsed_err)
-                                && !resent_full_same_socket
-                            {
-                                session.clear_continuation().await;
-                                if !budget.try_consume() {
-                                    let _ = ws.close(None).await;
-                                    return Err(SamplingError::EventStreamError(format!(
-                                        "websocket create budget exhausted ({}/{}) on previous_response_not_found resend",
-                                        budget.ws_creates_used, budget.max_ws_creates
-                                    )));
-                                }
-                                resent_full_same_socket = true;
-                                plan = WsSendPlan::Full {
-                                    reason: NonIncrementalReason::NoPriorTurn,
-                                };
-                                let (frame, payload) = send_frame(&plan)?;
-                                last_sent_frame = frame;
-                                if let Err(err) =
-                                    ws.send(Message::Text(Utf8Bytes::from(payload))).await
-                                {
-                                    session
-                                        .record_transport_failure(
-                                            cfg.max_transport_failures,
-                                            &err.to_string(),
-                                        )
-                                        .await;
-                                    return Ok(WsTurnDispatch::FallbackToHttp);
-                                }
-                                buffered_items.clear();
-                                continue;
-                            }
-                            if is_connection_limit_or_pinned_input_file(&parsed_err)
-                                && !reconnected_full
-                            {
-                                let _ = ws.close(None).await;
-                                session.clear_continuation().await;
-                                if !budget.try_consume() {
-                                    return Err(SamplingError::EventStreamError(format!(
-                                        "websocket create budget exhausted ({}/{}) on reconnect",
-                                        budget.ws_creates_used, budget.max_ws_creates
-                                    )));
-                                }
-                                reconnected_full = true;
-                                let reconnect_timeout =
-                                    Duration::from_millis(cfg.connect_timeout_ms.max(1));
-                                ws = match connect_ws_socket(
-                                    &ws_url,
-                                    &ws_headers,
-                                    reconnect_timeout,
-                                    &cancel_token,
-                                )
-                                .await
-                                {
-                                    ConnectOutcome::Connected(fresh) => *fresh,
-                                    ConnectOutcome::Cancelled => {
-                                        return Err(SamplingError::EventStreamError(
-                                            "cancelled".to_owned(),
-                                        ));
-                                    }
-                                    ConnectOutcome::Http426 => {
-                                        session
-                                            .disable_for_session("http_426_upgrade_required")
-                                            .await;
-                                        return Ok(WsTurnDispatch::FallbackToHttp);
-                                    }
-                                    ConnectOutcome::Http401(msg) => {
-                                        let sent_bearer = ws_headers
-                                            .get(AUTHORIZATION)
-                                            .and_then(|v| v.to_str().ok())
-                                            .and_then(|s| s.strip_prefix("Bearer "))
-                                            .map(|b| xai_grok_auth::bearer_suffix(b).to_owned());
-                                        self.record_ws_401(sent_bearer.as_deref());
-                                        return Err(auth_rejected(
-                                            format!("Unauthorized (401) from {ws_url}: {msg}"),
-                                            sent_bearer.as_deref(),
-                                        ));
-                                    }
-                                    ConnectOutcome::Http400InputFile(msg)
-                                    | ConnectOutcome::TransportError(msg) => {
-                                        session
-                                            .record_transport_failure(
-                                                cfg.max_transport_failures,
-                                                &msg,
-                                            )
-                                            .await;
-                                        return Ok(WsTurnDispatch::FallbackToHttp);
-                                    }
-                                    ConnectOutcome::TimedOut => {
-                                        session
-                                            .record_transport_failure(
-                                                cfg.max_transport_failures,
-                                                "reconnect_timeout",
-                                            )
-                                            .await;
-                                        return Ok(WsTurnDispatch::FallbackToHttp);
-                                    }
-                                };
-                                plan = WsSendPlan::Full {
-                                    reason: NonIncrementalReason::NoPriorTurn,
-                                };
-                                let (frame, payload) = send_frame(&plan)?;
-                                last_sent_frame = frame;
-                                if let Err(err) =
-                                    ws.send(Message::Text(Utf8Bytes::from(payload))).await
-                                {
-                                    session
-                                        .record_transport_failure(
-                                            cfg.max_transport_failures,
-                                            &err.to_string(),
-                                        )
-                                        .await;
-                                    return Ok(WsTurnDispatch::FallbackToHttp);
-                                }
-                                buffered_items.clear();
-                                continue;
-                            }
-                        }
-                        if event_type == "error" {
-                            let _ = ws.close(None).await;
-                            return Err(ws_error_to_sampling_error(
-                                &parsed_err,
-                                text.as_str(),
-                                Some(&last_sent_frame),
-                            ));
-                        }
-                        if event_type == "response.failed"
-                            && !output_observed.load(Ordering::Acquire)
-                            && let Some(replay_err) = ws_replay_rejection(
-                                &parsed_err,
-                                text.as_str(),
-                                Some(&last_sent_frame),
-                            )
-                        {
-                            let _ = ws.close(None).await;
-                            return Err(replay_err);
-                        }
-                    }
-
-                    let decoded = decode_ws_text_frame(
-                        event_type,
-                        text.as_str(),
-                        dialect,
-                        &requested_model,
-                        doom_loop.as_ref(),
-                        &mut attempt,
-                    );
-                    if event_type == "response.failed" {
-                        let _ = ws.close(None).await;
-                        match decoded {
-                            Ok(item) => {
-                                buffered_items.push(Ok(item));
-                                let finished_stream =
-                                    futures_util::stream::iter(buffered_items).boxed();
-                                return Ok(WsTurnDispatch::Streamed {
-                                    stream: finished_stream,
-                                    doom_loop,
-                                });
-                            }
-                            Err(decode_err) => {
-                                if matches!(decode_err, SamplingError::Serialization(_))
-                                    && let Some(parsed_err) = parse_ws_error_payload(&raw)
-                                {
-                                    return Err(ws_error_to_sampling_error(
-                                        &parsed_err,
-                                        text.as_str(),
-                                        Some(&last_sent_frame),
-                                    ));
-                                }
-                                return Err(decode_err);
-                            }
-                        }
-                    }
-                    if let Some((resp_id, emitted_items)) = extract_completed_response(&raw) {
-                        if decoded.is_ok() {
-                            session
-                                .commit_completed_turn(
-                                    key.clone(),
-                                    envelope.clone(),
-                                    WsLastResponse {
-                                        response_id: resp_id,
-                                        emitted_items,
-                                        from_warmup: false,
-                                    },
-                                    ws,
-                                    &cfg,
-                                )
-                                .await;
-                            buffered_items.push(decoded);
-                            let finished_stream = futures_util::stream::iter(buffered_items).boxed();
-                            return Ok(WsTurnDispatch::Streamed {
-                                stream: finished_stream,
-                                doom_loop,
-                            });
-                        }
-                        let _ = ws.close(None).await;
-                        return Err(decoded.expect_err("checked is_ok"));
-                    }
-                    if event_type == "response.incomplete" {
-                        let _ = ws.close(None).await;
-                        buffered_items.push(decoded);
-                        let finished_stream = futures_util::stream::iter(buffered_items).boxed();
-                        return Ok(WsTurnDispatch::Streamed {
-                            stream: finished_stream,
-                            doom_loop,
-                        });
-                    }
-                    let is_err = decoded.is_err();
-                    let is_heartbeat = matches!(decoded, Ok(ResponsesStreamItem::Heartbeat));
-                    buffered_items.push(decoded);
-                    if is_err || (!is_heartbeat && !is_pre_output_preamble_event(event_type)) {
-                        break;
-                    }
-                }
-                Some(Ok(Message::Close(frame))) => {
-                    if is_ws_close_1009(&frame) {
+            let mut preamble = WsPreamble::default();
+            loop {
+                let text = match progress.next_message(&mut ws, &mut ping).await? {
+                    Some(Ok(Message::Text(text))) => text,
+                    Some(Ok(Message::Close(close))) if is_ws_close_1009(&close) => {
                         session
                             .disable_for_session("ws_close_1009_message_too_big")
                             .await;
-                        if !output_observed.load(Ordering::Acquire) {
-                            return Ok(WsTurnDispatch::FallbackToHttp);
-                        }
-                        return Err(SamplingError::EventStreamError(
-                            "websocket closed 1009 MessageTooBig".to_owned(),
-                        ));
+                        return fallback();
                     }
-                    if !output_observed.load(Ordering::Acquire) {
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => {
+                        check_before_output(&output_observed, &cancel_token)?;
                         session
                             .record_transport_failure(
                                 cfg.max_transport_failures,
                                 "websocket_closed_before_output",
                             )
                             .await;
-                        return Ok(WsTurnDispatch::FallbackToHttp);
+                        return fallback();
                     }
-                    return Err(SamplingError::EventStreamError(
-                        "websocket closed unexpectedly".to_owned(),
-                    ));
-                }
-                Some(Err(err)) => {
-                    if !output_observed.load(Ordering::Acquire) {
-                        session
-                            .record_transport_failure(cfg.max_transport_failures, &err.to_string())
-                            .await;
-                        return Ok(WsTurnDispatch::FallbackToHttp);
+                    Some(Ok(_)) => continue,
+                };
+                let raw: Value =
+                    serde_json::from_str(&text).map_err(SamplingError::Serialization)?;
+                let event_type = raw.get("type").and_then(Value::as_str).unwrap_or("");
+                let parsed = parse_ws_error_payload(&raw);
+                if let Some(err) = &parsed {
+                    // A failed terminal snapshot can itself carry output.
+                    let has_output = raw
+                        .pointer("/response/output")
+                        .and_then(Value::as_array)
+                        .is_some_and(|items| !items.is_empty())
+                        || raw
+                            .pointer("/response/usage/output_tokens")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0)
+                            > 0;
+                    if has_output {
+                        output_observed.store(true, Ordering::Release);
                     }
-                    return Err(SamplingError::EventStreamError(err.to_string()));
-                }
-                None => {
                     if !output_observed.load(Ordering::Acquire) {
+                        check_before_output(&output_observed, &cancel_token)?;
+                        let retry = if is_previous_response_not_found(err)
+                            && !resent_full_same_socket
+                        {
+                            resent_full_same_socket = true;
+                            true
+                        } else if is_connection_limit_or_pinned_input_file(err) && !reconnected_full
+                        {
+                            if budget.remaining() == 0 {
+                                return fallback();
+                            }
+                            reconnected_full = true;
+                            drop(ws);
+                            (ws_headers, key) = progress
+                                .wait(self.prepare_ws_handshake_headers(
+                                    &headers_view,
+                                    &ws_url,
+                                    &prepared.model_id,
+                                ))
+                                .await??;
+                            ws = match progress
+                                .wait(self.connect_for_turn(
+                                    session,
+                                    &key,
+                                    &ws_headers,
+                                    Duration::from_millis(cfg.connect_timeout_ms.max(1)),
+                                    "reconnect_timeout",
+                                ))
+                                .await??
+                            {
+                                Ok(fresh) => fresh,
+                                Err(_) => return fallback(),
+                            };
+                            true
+                        } else if self.ws_grammar_rejected(err, mode, &raw, &frame) {
+                            mode = PatchMode::Json;
+                            (framed_body, attempt) = frame_attempt(mode)?;
+                            envelope = match WsRequestEnvelope::parse(&framed_body) {
+                                Ok(env) => env,
+                                Err(_) => return fallback(),
+                            };
+                            true
+                        } else {
+                            false
+                        };
+                        if retry {
+                            plan = WsSendPlan::Full {
+                                reason: NonIncrementalReason::NoPriorTurn,
+                            };
+                            continue 'create;
+                        }
+                    }
+                    if let Some(replay) = ws_replay_rejection(err, &text, Some(&frame)) {
+                        return Err(replay);
+                    }
+                    if err.status == 401 {
+                        return Err(self.ws_auth_rejected(&ws_headers, err.message.clone()));
+                    }
+                    if event_type == "error" {
+                        return Err(ws_error_to_sampling_error(err, &text, Some(&frame)));
+                    }
+                }
+
+                let decoded = decode_ws_text_frame(
+                    event_type,
+                    &text,
+                    dialect,
+                    &requested_model,
+                    doom_loop.as_ref(),
+                    &mut attempt,
+                );
+                let has_output = matches!(&decoded, Ok(ResponsesStreamItem::Event(event))
+                    if crate::stream::responses::responses_event_may_have_output(event));
+                if has_output {
+                    output_observed.store(true, Ordering::Release);
+                }
+                if matches!(
+                    event_type,
+                    "response.completed" | "response.incomplete" | "response.failed"
+                ) {
+                    let item = match (decoded, parsed) {
+                        (Err(SamplingError::Serialization(_)), Some(err)) => {
+                            return Err(ws_error_to_sampling_error(&err, &text, Some(&frame)));
+                        }
+                        (other, _) => other?,
+                    };
+                    if let Some((response_id, emitted_items)) = extract_completed_response(&raw) {
                         session
-                            .record_transport_failure(
-                                cfg.max_transport_failures,
-                                "websocket_eof_before_output",
+                            .commit_completed_turn(
+                                generation,
+                                key,
+                                envelope,
+                                WsLastResponse {
+                                    response_id,
+                                    emitted_items,
+                                    from_warmup: false,
+                                },
+                                ws,
+                                &cfg,
                             )
                             .await;
-                        return Ok(WsTurnDispatch::FallbackToHttp);
                     }
-                    return Err(SamplingError::EventStreamError(
-                        "websocket closed before response.completed".to_owned(),
-                    ));
+                    preamble.items.push(Ok(item));
+                    return Ok(WsTurnDispatch::Streamed {
+                        stream: futures_util::stream::iter(preamble.items).boxed(),
+                        doom_loop,
+                    });
                 }
-                Some(Ok(_)) => {}
+                if has_output || decoded.is_err() {
+                    preamble.items.push(decoded);
+                    break 'create (frame, preamble.items);
+                }
+                preamble.push(event_type, text.len(), decoded?);
             }
-        }
+        };
 
         // Post-output streaming phase: output has now been observed (or is being
         // delivered immediately). NEVER resend and NEVER fall back to HTTP from here.
         let session_handle = session.clone();
+        let client = self.clone();
         let doom_loop_for_stream = doom_loop.clone();
         let ws_stream = stream! {
             for item in buffered_items {
@@ -2025,58 +2005,37 @@ impl SamplingClient {
                 }
             }
 
-            let mut ping_iv =
-                tokio::time::interval(Duration::from_millis(cfg.ping_interval_ms.max(1)));
-            ping_iv.set_missed_tick_behavior(MissedTickBehavior::Delay);
-            ping_iv.tick().await;
-
+            let mut ping = ping_interval(&cfg);
             loop {
-                let next_msg = tokio::select! {
-                    biased;
-                    _ = cancel_token.cancelled() => {
-                        let _ = ws.close(None).await;
+                let next_msg = match WsDeadline::new(&cancel_token, idle_timeout)
+                    .next_message(&mut ws, &mut ping).await
+                {
+                    Ok(message) => message,
+                    Err(_) if cancel_token.is_cancelled() => return,
+                    Err(error) => {
+                        yield Err(error);
                         return;
                     }
-                    _ = ping_iv.tick() => {
-                        if let Err(err) = ws.send(Message::Ping(Vec::new().into())).await {
-                            yield Err(SamplingError::EventStreamError(err.to_string()));
-                            return;
-                        }
-                        continue;
-                    }
-                    msg = ws.next() => msg,
                 };
-
                 match next_msg {
-                    Some(Ok(Message::Ping(p))) => {
-                        if let Err(err) = ws.send(Message::Pong(p)).await {
-                            yield Err(SamplingError::EventStreamError(err.to_string()));
-                            return;
-                        }
-                    }
-                    Some(Ok(Message::Pong(_))) => {}
                     Some(Ok(Message::Text(text))) => {
                         let raw: Value = match serde_json::from_str(text.as_str()) {
                             Ok(v) => v,
                             Err(err) => {
-                                let _ = ws.close(None).await;
                                 yield Err(SamplingError::Serialization(err));
                                 return;
                             }
                         };
                         let event_type = raw.get("type").and_then(Value::as_str).unwrap_or("");
-                        if event_type == "error"
-                            && let Some(parsed_err) = parse_ws_error_payload(&raw)
-                        {
-                            // Post-output error: NEVER resend or fall back to HTTP!
-                            // Drop the socket without updating continuation state.
-                            let _ = ws.close(None).await;
-                            yield Err(ws_error_to_sampling_error(
-                                &parsed_err,
-                                text.as_str(),
-                                Some(&last_sent_frame),
-                            ));
-                            return;
+                        if let Some(err) = parse_ws_error_payload(&raw) {
+                            if err.status == 401 && ws_replay_rejection(&err, &text, Some(&last_sent_frame)).is_none() {
+                                yield Err(client.ws_auth_rejected(&ws_headers, err.message));
+                                return;
+                            }
+                            if event_type == "error" {
+                                yield Err(ws_error_to_sampling_error(&err, &text, Some(&last_sent_frame)));
+                                return;
+                            }
                         }
                         let decoded = decode_ws_text_frame(
                             event_type,
@@ -2087,7 +2046,6 @@ impl SamplingClient {
                             &mut attempt,
                         );
                         if event_type == "response.failed" {
-                            let _ = ws.close(None).await;
                             match decoded {
                                 Ok(item) => yield Ok(item),
                                 Err(decode_err) => {
@@ -2110,6 +2068,7 @@ impl SamplingClient {
                             if decoded.is_ok() {
                                 session_handle
                                     .commit_completed_turn(
+                                        generation,
                                         key,
                                         envelope,
                                         WsLastResponse {
@@ -2121,18 +2080,15 @@ impl SamplingClient {
                                         &cfg,
                                     )
                                     .await;
-                            } else {
-                                let _ = ws.close(None).await;
                             }
                             yield decoded;
                             return;
                         }
                         let is_terminal =
-                            matches!(event_type, "response.incomplete" | "response.failed");
+                            matches!(event_type, "response.completed" | "response.incomplete" | "response.failed");
                         let is_err = decoded.is_err();
                         yield decoded;
                         if is_err || is_terminal {
-                            let _ = ws.close(None).await;
                             return;
                         }
                     }
@@ -2169,6 +2125,46 @@ impl SamplingClient {
         })
     }
 
+    fn attach_ws_subagent_client_metadata(&self, frame: &mut Value) {
+        let Some(child) = self.codex_child() else {
+            return;
+        };
+        if !self.supports_subagent_headers() {
+            return;
+        }
+        let profile = self.provider_config().profile;
+        let is_proxy_session =
+            profile == RouteProfile::OpenAiProxy && self.provider_config().auth_method == AuthMethod::SessionToken;
+        let is_public_api = profile == RouteProfile::OpenAiPublicApi;
+        if !is_proxy_session && !is_public_api {
+            return;
+        }
+        let Some(obj) = frame.as_object_mut() else {
+            return;
+        };
+        let meta = obj
+            .entry("client_metadata".to_owned())
+            .or_insert_with(|| Value::Object(serde_json::Map::new()));
+        if let Some(map) = meta.as_object_mut() {
+            map.insert(
+                "x-openai-subagent".to_owned(),
+                Value::String(
+                    crate::client::responses_wire::OPENAI_SUBAGENT_HEADER_VALUE.to_owned(),
+                ),
+            );
+            if is_proxy_session {
+                map.insert(
+                    "thread_id".to_owned(),
+                    Value::String(child.window_id.clone()),
+                );
+                map.insert(
+                    "parent_thread_id".to_owned(),
+                    Value::String(child.parent_thread_id.clone()),
+                );
+            }
+        }
+    }
+
     async fn prepare_ws_handshake_headers(
         &self,
         grok_headers: &GrokRequestHeaders<'_>,
@@ -2177,6 +2173,17 @@ impl SamplingClient {
     ) -> Result<(HeaderMap, WsConnectionKey)> {
         let mut headers = self.build_ws_base_headers(grok_headers).await?;
         sanitize_ws_handshake_headers(self.provider_config().profile, &mut headers);
+        if self.codex_child().is_some()
+            && self.supports_subagent_headers()
+            && self.provider_config().profile == RouteProfile::OpenAiPublicApi
+        {
+            headers.insert(
+                HeaderName::from_static("x-openai-subagent"),
+                HeaderValue::from_static(
+                    crate::client::responses_wire::OPENAI_SUBAGENT_HEADER_VALUE,
+                ),
+            );
+        }
         let lint_pairs: Vec<_> = headers
             .iter()
             .map(|(name, value)| (name.as_str(), value.to_str().unwrap_or_default()))
@@ -2490,6 +2497,642 @@ mod tests {
     }
 
     #[test]
+    fn references_and_unknown_items_preserve_identity_and_live_retries_need_a_suffix() {
+        for kind in ["item_reference", "future_item"] {
+            let mut prior = WsRequestEnvelope::parse(&sample_envelope()).unwrap();
+            prior.input = vec![serde_json::json!({"type":kind, "id":"A", "status":"ok"})];
+            let mut current = prior.clone();
+            current.input[0]["id"] = "B".into();
+            current
+                .input
+                .push(serde_json::json!({"role":"user","content":"next"}));
+            let response = WsLastResponse {
+                response_id: "previous".into(),
+                emitted_items: Vec::new(),
+                from_warmup: false,
+            };
+            assert!(matches!(
+                plan_ws_send(&current, Some(&prior), Some(&response)),
+                WsSendPlan::Full {
+                    reason: NonIncrementalReason::InputPrefixMismatch { index: 0 }
+                }
+            ));
+            assert!(matches!(
+                plan_ws_send(&prior, Some(&prior), Some(&response)),
+                WsSendPlan::Full {
+                    reason: NonIncrementalReason::EmptyLiveSuffix
+                }
+            ));
+            assert!(matches!(
+                plan_ws_send(
+                    &prior,
+                    Some(&prior),
+                    Some(&WsLastResponse {
+                        from_warmup: true,
+                        ..response
+                    })
+                ),
+                WsSendPlan::Incremental { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn preamble_coalesces_check_events_and_bounds_buffered_bytes() {
+        let mut preamble = WsPreamble::default();
+        for _ in 0..10_000 {
+            preamble.push(
+                "response.doom_loop_check",
+                1024,
+                ResponsesStreamItem::Heartbeat,
+            );
+        }
+        assert_eq!(preamble.items.len(), 1);
+        assert_eq!(preamble.bytes, 1024);
+        let mut preamble = WsPreamble::default();
+        preamble.push(
+            "response.doom_loop_check",
+            1024 * 1024,
+            ResponsesStreamItem::Heartbeat,
+        );
+        assert!(preamble.items.is_empty());
+    }
+
+    #[tokio::test]
+    async fn blocked_upload_is_cancelled_or_times_out_without_awaiting_close() {
+        use tokio_tungstenite::tungstenite::protocol::Role;
+        for cancel in [false, true] {
+            // The peer never reads. Even a single WS frame exceeds the pipe.
+            let (transport, _peer) = tokio::io::duplex(1);
+            let mut ws = WebSocketStream::from_raw_socket(transport, Role::Client, None).await;
+            let token = CancellationToken::new();
+            let deadline = WsDeadline::new(&token, Duration::from_millis(100));
+            let write = deadline.wait(ws.send(Message::Text("blocked".into())));
+            tokio::pin!(write);
+            assert!(futures_util::poll!(&mut write).is_pending());
+            if cancel {
+                token.cancel();
+            }
+            let err = tokio::time::timeout(Duration::from_secs(2), write)
+                .await
+                .unwrap()
+                .unwrap_err();
+            if cancel {
+                assert!(matches!(err, SamplingError::EventStreamError(_)));
+            } else {
+                assert!(matches!(err, SamplingError::IdleTimeout { .. }));
+            }
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct RotatingResolver {
+        denied: AtomicBool,
+        cancel: CancellationToken,
+        cancel_on_prepare: AtomicBool,
+    }
+
+    impl crate::config::BearerResolver for RotatingResolver {
+        fn current_bearer(&self) -> Option<String> {
+            Some("resolver-token".into())
+        }
+
+        fn permits_destination(&self, url: &str) -> bool {
+            !url.ends_with("/responses") || !self.denied.load(Ordering::Acquire)
+        }
+
+        fn prepare_for_send(
+            &self,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+            Box::pin(async {
+                if self.cancel_on_prepare.load(Ordering::Acquire) {
+                    self.cancel.cancel();
+                }
+            })
+        }
+    }
+
+    fn ws_config_for_test(url: &str) -> SamplerConfig {
+        SamplerConfig {
+            base_url: url.into(),
+            api_key: Some("key-a".into()),
+            api_backend: ApiBackend::Responses,
+            model: "gpt-5.4".into(),
+            context_window: 128_000,
+            ws_config: ResponsesWsConfig {
+                enabled: true,
+                prewarm_enabled: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn dynamic_public_api_credentials_and_mtls_bypass_ws() {
+        let url = "https://api.openai.com/v1";
+        let session = WsResponsesSession::new();
+        assert!(
+            SamplingClient::new(ws_config_for_test(url))
+                .unwrap()
+                .ws_route_admitted(&session)
+        );
+        let mut cfg = ws_config_for_test(url);
+        cfg.bearer_resolver = Some(Arc::new(RotatingResolver::default()));
+        assert!(
+            !SamplingClient::new(cfg)
+                .unwrap()
+                .ws_route_admitted(&session)
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let identity = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+        std::fs::write(dir.path().join("client.crt"), identity.cert.pem()).unwrap();
+        std::fs::write(
+            dir.path().join("client.key"),
+            identity.key_pair.serialize_pem(),
+        )
+        .unwrap();
+        let mut cfg = ws_config_for_test(url);
+        cfg.mtls_cert_dir = Some(dir.path().to_path_buf());
+        assert!(
+            !SamplingClient::new(cfg)
+                .unwrap()
+                .ws_route_admitted(&session)
+        );
+    }
+
+    #[tokio::test]
+    async fn upgrade_rejections_preserve_http_policy_and_never_trigger_fallback() {
+        for (status, code) in [
+            (429, "rate_limit_exceeded"),
+            (403, "content_policy_violation"),
+            (401, "invalid_api_key"),
+            (503, "service_unavailable_error"),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/v1", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let (mut tcp, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                assert!(tcp.read(&mut buf).await.unwrap() > 0);
+                let body =
+                    serde_json::json!({"error":{"code":code,"message":"rejected"}}).to_string();
+                let reply = format!(
+                    "HTTP/1.1 {status} Rejected\r\nContent-Length: {}\r\nRetry-After: 37\r\nx-should-retry: true\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                tcp.write_all(reply.as_bytes()).await.unwrap();
+            });
+            let client = SamplingClient::new(ws_config_for_test(&url)).unwrap();
+            let session = WsResponsesSession::for_loopback_test();
+            let (_, err, observed) = collect_stream_text_and_error(
+                &client,
+                conv_request("gpt-5.4", vec![ConversationItem::user("hello")]),
+                &session,
+                &mut WsTurnBudget::new(2),
+            )
+            .await
+            .unwrap_err();
+            server.await.unwrap();
+            assert!(!observed);
+            assert_eq!(session.inner.lock().await.transport_failures, 0);
+            match status {
+                401 => assert!(matches!(err, SamplingError::Auth { .. }), "{err:?}"),
+                403 => assert!(err.is_policy_refusal(), "{err:?}"),
+                _ => assert!(
+                    matches!(err, SamplingError::Api {
+                    status: http_status, retry_after_secs: Some(37), should_retry: Some(true), ..
+                } if http_status.as_u16() == status),
+                    "{err:?}"
+                ),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn prewarm_throttle_preserves_retry_headers_without_transport_failure() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            assert!(matches!(ws.next().await, Some(Ok(Message::Text(_)))));
+            let err = serde_json::json!({
+                "type":"error", "error":{"code":"rate_limit_exceeded"},
+                "headers":{"Retry-After":"12", "x-should-retry":"true"}
+            });
+            ws.send(Message::Text(err.to_string().into()))
+                .await
+                .unwrap();
+        });
+        let client = SamplingClient::new(ws_config_for_test(&url)).unwrap();
+        let session = WsResponsesSession::for_loopback_test();
+        let err = client
+            .prewarm_conversation_responses_ws(
+                conv_request("gpt-5.4", vec![ConversationItem::user("hello")]),
+                &mut None,
+                &session,
+                &mut WsTurnBudget::new(2),
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            SamplingError::Api {
+                status: StatusCode::TOO_MANY_REQUESTS,
+                retry_after_secs: Some(12),
+                should_retry: Some(true),
+                ..
+            }
+        ));
+        assert_eq!(session.inner.lock().await.transport_failures, 0);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn auth_errors_without_status_reach_the_session_before_and_after_output_and_on_prewarm() {
+        for phase in ["warmup", "before", "after"] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/v1", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+                assert!(matches!(ws.next().await, Some(Ok(Message::Text(_)))));
+                if phase == "after" {
+                    ws.send(Message::Text(text_delta_event_json("m", "partial").into()))
+                        .await
+                        .unwrap();
+                }
+                ws.send(Message::Text(r#"{"type":"error","error":{"type":"authentication_error","code":"invalid_api_key"}}"#.into())).await.unwrap();
+            });
+            let client = SamplingClient::new(ws_config_for_test(&url)).unwrap();
+            let session = WsResponsesSession::for_loopback_test();
+            let request = conv_request("gpt-5.4", vec![ConversationItem::user("hello")]);
+            let mut budget = WsTurnBudget::new(2);
+            let err = if phase == "warmup" {
+                client
+                    .prewarm_conversation_responses_ws(
+                        request,
+                        &mut None,
+                        &session,
+                        &mut budget,
+                        &CancellationToken::new(),
+                    )
+                    .await
+                    .unwrap_err()
+            } else {
+                let result = client
+                    .conversation_stream_responses_with_ws(
+                        request,
+                        &mut None,
+                        Some(&session),
+                        Some(&mut budget),
+                        Arc::new(AtomicBool::new(false)),
+                        CancellationToken::new(),
+                        Duration::from_secs(2),
+                    )
+                    .await;
+                match result {
+                    Err(err) => err,
+                    Ok((mut stream, _, _)) => {
+                        assert_eq!(phase, "after");
+                        assert!(stream.next().await.unwrap().is_ok());
+                        stream.next().await.unwrap().unwrap_err()
+                    }
+                }
+            };
+            assert!(
+                matches!(err, SamplingError::Auth { .. }),
+                "{phase}: {err:?}"
+            );
+            assert_eq!(budget.ws_creates_used, 1);
+            assert_eq!(session.inner.lock().await.transport_failures, 0);
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn reconnect_revalidates_destination_and_denied_prewarm_never_dials() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let resolver = Arc::new(RotatingResolver::default());
+        let mut cfg = ws_config_for_test(&url);
+        cfg.bearer_resolver = Some(resolver.clone());
+        let client = SamplingClient::new(cfg).unwrap();
+        let session = WsResponsesSession::for_loopback_test();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            assert!(matches!(ws.next().await, Some(Ok(Message::Text(_)))));
+            resolver.denied.store(true, Ordering::Release);
+            ws.send(Message::Text(
+                r#"{"type":"error","error":{"code":"websocket_connection_limit_reached"}}"#.into(),
+            ))
+            .await
+            .unwrap();
+            listener
+        });
+        let mut budget = WsTurnBudget::new(2);
+        let request = || conv_request("gpt-5.4", vec![ConversationItem::user("hello")]);
+        let (_, err, _) = collect_stream_text_and_error(&client, request(), &session, &mut budget)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, SamplingError::InvalidConfiguration(_)),
+            "{err:?}"
+        );
+        let err = client
+            .prewarm_conversation_responses_ws(
+                request(),
+                &mut None,
+                &session,
+                &mut budget,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SamplingError::InvalidConfiguration(_)));
+        let listener = server.await.unwrap();
+        assert_eq!(budget.ws_creates_used, 1);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), listener.accept())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn cancellation_during_header_preparation_never_writes_to_cached_socket() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let resolver = Arc::new(RotatingResolver::default());
+        let mut cfg = ws_config_for_test(&url);
+        cfg.bearer_resolver = Some(resolver.clone());
+        let client = SamplingClient::new(cfg).unwrap();
+        let session = WsResponsesSession::for_loopback_test();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            assert!(matches!(ws.next().await, Some(Ok(Message::Text(_)))));
+            ws.send(Message::Text(completed_empty_warmup_json("cached").into()))
+                .await
+                .unwrap();
+            assert!(!matches!(ws.next().await, Some(Ok(Message::Text(_)))));
+        });
+        let mut budget = WsTurnBudget::new(2);
+        let request = || conv_request("gpt-5.4", vec![ConversationItem::user("hello")]);
+        client
+            .prewarm_conversation_responses_ws(
+                request(),
+                &mut None,
+                &session,
+                &mut budget,
+                &resolver.cancel,
+            )
+            .await
+            .unwrap();
+        resolver.cancel_on_prepare.store(true, Ordering::Release);
+        let result = client
+            .conversation_stream_responses_with_ws(
+                request(),
+                &mut None,
+                Some(&session),
+                Some(&mut budget),
+                Arc::new(AtomicBool::new(false)),
+                resolver.cancel.clone(),
+                Duration::from_secs(2),
+            )
+            .await;
+        assert!(matches!(result, Err(SamplingError::EventStreamError(_))));
+        assert_eq!(budget.ws_creates_used, 1);
+        assert_eq!(session.last_response_id().await.as_deref(), Some("cached"));
+        drop(session);
+        tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn fresh_connect_never_adopts_concurrent_prewarm_or_overwrites_its_socket() {
+        for second_key in ["key-a", "key-b"] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/v1", listener.local_addr().unwrap());
+            let first = SamplingClient::new(ws_config_for_test(&url)).unwrap();
+            let mut cfg = ws_config_for_test(&url);
+            cfg.api_key = Some(second_key.into());
+            let second = SamplingClient::new(cfg).unwrap();
+            let session = WsResponsesSession::for_loopback_test();
+            let (paused_tx, paused_rx) = oneshot::channel();
+            let (resume_tx, resume_rx) = oneshot::channel();
+            let server = tokio::spawn(async move {
+                let (a, _) = listener.accept().await.unwrap();
+                paused_tx.send(()).unwrap();
+                let (b, _) = listener.accept().await.unwrap();
+                let mut warm = tokio_tungstenite::accept_async(b).await.unwrap();
+                assert!(matches!(warm.next().await, Some(Ok(Message::Text(_)))));
+                warm.send(Message::Text(completed_empty_warmup_json("warm-b").into()))
+                    .await
+                    .unwrap();
+                resume_rx.await.unwrap();
+                let mut live = tokio_tungstenite::accept_async(a).await.unwrap();
+                let Message::Text(text) = live.next().await.unwrap().unwrap() else {
+                    panic!("create")
+                };
+                let frame: Value = serde_json::from_str(&text).unwrap();
+                assert!(frame.get("previous_response_id").is_none(), "{frame}");
+                live.send(Message::Text(
+                    completed_event_json("live-a", "reply").into(),
+                ))
+                .await
+                .unwrap();
+                warm
+            });
+            let pending = {
+                let session = session.clone();
+                tokio::spawn(async move {
+                    collect_stream_text_and_error(
+                        &first,
+                        conv_request("gpt-5.4", vec![ConversationItem::user("hi")]),
+                        &session,
+                        &mut WsTurnBudget::new(2),
+                    )
+                    .await
+                    .unwrap()
+                })
+            };
+            paused_rx.await.unwrap();
+            second
+                .prewarm_conversation_responses_ws(
+                    conv_request("gpt-5.4", vec![ConversationItem::user("hi")]),
+                    &mut None,
+                    &session,
+                    &mut WsTurnBudget::new(2),
+                    &CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(session.last_response_id().await.as_deref(), Some("warm-b"));
+            resume_tx.send(()).unwrap();
+            assert_eq!(pending.await.unwrap().0, "reply");
+            let _warm = server.await.unwrap();
+            assert_eq!(session.last_response_id().await.as_deref(), Some("warm-b"));
+        }
+    }
+
+    #[tokio::test]
+    async fn live_empty_or_failed_completions_never_publish_continuation() {
+        for (status, error, after_delta) in [
+            ("completed", Value::Null, false),
+            ("completed", Value::Null, true),
+            ("failed", Value::Null, false),
+            (
+                "completed",
+                serde_json::json!({"code":"server_error","message":"failed"}),
+                true,
+            ),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/v1", listener.local_addr().unwrap());
+            let client = SamplingClient::new(ws_config_for_test(&url)).unwrap();
+            let session = WsResponsesSession::for_loopback_test();
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                assert!(matches!(ws.next().await, Some(Ok(Message::Text(_)))));
+                if after_delta {
+                    ws.send(Message::Text(text_delta_event_json("m", "partial").into()))
+                        .await
+                        .unwrap();
+                }
+                let mut frame: Value =
+                    serde_json::from_str(&completed_event_json("bad", "bad")).unwrap();
+                if status == "completed" && error.is_null() {
+                    frame["response"]["output"] = serde_json::json!([]);
+                }
+                frame["response"]["status"] = status.into();
+                frame["response"]["error"] = error;
+                ws.send(Message::Text(frame.to_string().into()))
+                    .await
+                    .unwrap();
+            });
+            let _ = collect_stream_text_and_error(
+                &client,
+                conv_request("gpt-5.4", vec![ConversationItem::user("hi")]),
+                &session,
+                &mut WsTurnBudget::new(2),
+            )
+            .await;
+            server.await.unwrap();
+            assert!(session.last_response_id().await.is_none());
+            assert!(session.inner.lock().await.cached_socket.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn grammar_rejection_reframes_once_only_for_the_rejected_tool_before_output() {
+        for (field, post_output) in [
+            ("tools[0].format", false),
+            ("tools[1].format", false),
+            ("tools[0].format", true),
+        ] {
+            let retry = field == "tools[0].format" && !post_output;
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/v1", listener.local_addr().unwrap());
+            let client = SamplingClient::new(ws_config_for_test(&url)).unwrap();
+            let server = tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+                let Message::Text(create) = ws.next().await.unwrap().unwrap() else {
+                    panic!("create")
+                };
+                let sent: Value = serde_json::from_str(&create).unwrap();
+                assert_eq!(sent["tools"][0]["type"], "custom");
+                if post_output {
+                    ws.send(Message::Text(text_delta_event_json("m", "partial").into()))
+                        .await
+                        .unwrap();
+                }
+                let rejection = serde_json::json!({
+                    "type":"error", "status":422, "error":{"param":field, "message":"unsupported custom grammar"}
+                });
+                ws.send(Message::Text(rejection.to_string().into()))
+                    .await
+                    .unwrap();
+                if retry {
+                    let Message::Text(create) = ws.next().await.unwrap().unwrap() else {
+                        panic!("retry")
+                    };
+                    let resent: Value = serde_json::from_str(&create).unwrap();
+                    assert_eq!(resent["tools"][0]["type"], "function");
+                    assert_eq!(resent["tools"][0]["parameters"]["required"][0], "patch");
+                    assert!(resent.get("previous_response_id").is_none());
+                    ws.send(Message::Text(completed_event_json("done", "ok").into()))
+                        .await
+                        .unwrap();
+                }
+            });
+            let prepared = PreparedResponsesStream {
+                body: serde_json::json!({
+                    "model":"gpt-5.4", "store": false, "stream": true, "max_output_tokens":1024,
+                    "input":[{"type":"message", "role":"user", "content":"hello"}],
+                    "tools":[{"type":"function", "name":"apply_patch"}]
+                }),
+                model_id: "gpt-5.4".into(),
+                conv_id: "conv".into(),
+                session_id: "session".into(),
+                req_id: "req".into(),
+                turn_idx: None,
+                transient_retry: None,
+                agent_id: String::new(),
+                deployment_id: None,
+                user_id: None,
+                deferred_seeds: Vec::new(),
+                doom_loop: None,
+            };
+            let mut budget = WsTurnBudget::new(2);
+            let result = client
+                .stream_admitted_ws_turn(
+                    &prepared,
+                    &WsResponsesSession::for_loopback_test(),
+                    &mut budget,
+                    Arc::new(AtomicBool::new(false)),
+                    CancellationToken::new(),
+                    Duration::from_secs(2),
+                    PatchMode::Freeform,
+                )
+                .await;
+            if post_output {
+                let WsTurnDispatch::Streamed { mut stream, .. } = result.unwrap() else {
+                    panic!("stream")
+                };
+                assert!(stream.next().await.unwrap().is_ok());
+                assert!(matches!(
+                    stream.next().await,
+                    Some(Err(SamplingError::Api {
+                        status: StatusCode::UNPROCESSABLE_ENTITY,
+                        ..
+                    }))
+                ));
+            } else if retry {
+                assert!(matches!(result.unwrap(), WsTurnDispatch::Streamed { .. }));
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(SamplingError::Api {
+                        status: StatusCode::UNPROCESSABLE_ENTITY,
+                        ..
+                    })
+                ));
+            }
+            assert_eq!(budget.ws_creates_used, if retry { 2 } else { 1 });
+            server.await.unwrap();
+        }
+    }
+
+    #[test]
     fn non_input_field_mutation_and_unknown_extra_key_force_ws_full() {
         let base_val = sample_envelope();
         let prev = WsRequestEnvelope::parse(&base_val).expect("parse base");
@@ -2760,10 +3403,19 @@ mod tests {
                     ..Default::default()
                 },
                 ..Default::default()
-            })
-            .expect("client");
-            let session = WsResponsesSession::new();
-            assert!(!client.ws_route_admitted(&session));
+            });
+            if auth == AuthMethod::LeasedCredential {
+                assert!(matches!(
+                    client,
+                    Err(SamplingError::InvalidConfiguration(_))
+                ));
+            } else {
+                assert!(
+                    !client
+                        .expect("client")
+                        .ws_route_admitted(&WsResponsesSession::new())
+                );
+            }
         }
     }
 
@@ -2889,7 +3541,7 @@ mod tests {
             }
         });
 
-        let client = make_loopback_client(
+        let mut client = make_loopback_client(
             &format!("http://{addr}/v1"),
             "sk-test",
             ResponsesWsConfig {
@@ -2907,10 +3559,11 @@ mod tests {
         let cancel = CancellationToken::new();
 
         // Prewarm with system prefix only.
-        let warmup_req = conv_request(
+        let mut warmup_req = conv_request(
             "gpt-5.4",
             vec![ConversationItem::system("You are a helpful assistant.")],
         );
+        warmup_req.prompt_cache_key = Some("lineage".into());
         let outcome = client
             .prewarm_conversation_responses_ws(
                 warmup_req,
@@ -2934,22 +3587,28 @@ mod tests {
         );
 
         // Turn 1 extends the warmup prefix with a user turn -> incremental delta!
-        let turn1_req = conv_request(
+        let mut turn1_req = conv_request(
             "gpt-5.4",
             vec![
                 ConversationItem::system("You are a helpful assistant."),
                 ConversationItem::user("Hi Turn 1"),
             ],
         );
+        turn1_req.prompt_cache_key = Some("lineage".into());
+        turn1_req.prefix_purpose = Some(xai_grok_sampling_types::PrefixPurpose::Main);
+        client.track_prefix(&turn1_req, &client.replay_affinity(&turn1_req), 42, &cancel);
+        assert!(!client.has_compaction_prefix());
         let (text1, _) = collect_stream_text_and_error(&client, turn1_req, &session, &mut budget)
             .await
             .expect("turn 1 succeeds");
         assert_eq!(text1, "Hello from Turn 1");
+        client.accept_prefix(&cancel, None, None);
+        assert!(client.has_compaction_prefix());
         assert_eq!(budget.ws_creates_used, 2);
 
         // Turn 2 extends Turn 1 + emitted assistant message -> incremental delta!
         let mut budget2 = WsTurnBudget::new(2);
-        let turn2_req = conv_request(
+        let mut turn2_req = conv_request(
             "gpt-5.4",
             vec![
                 ConversationItem::system("You are a helpful assistant."),
@@ -2958,6 +3617,7 @@ mod tests {
                 ConversationItem::user("Hi Turn 2"),
             ],
         );
+        turn2_req.prompt_cache_key = Some("lineage".into());
         let (text2, _) = collect_stream_text_and_error(&client, turn2_req, &session, &mut budget2)
             .await
             .expect("turn 2 succeeds");
@@ -3390,7 +4050,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn max_ws_creates_per_turn_counts_warmup_plus_live_and_rejects_over_budget_reconnect() {
+    async fn exhausted_prewarm_and_live_create_budget_falls_back_before_resend() {
+        for code in [
+            "websocket_connection_limit_reached",
+            "previous_response_not_found",
+        ] {
+            exhausted_create_budget(code).await;
+        }
+    }
+
+    async fn exhausted_create_budget(code: &'static str) {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
         let frames_count = Arc::new(AtomicUsize::new(0));
@@ -3421,7 +4090,7 @@ mod tests {
                             "type": "error",
                             "status": 429,
                             "error": {
-                                "code": "websocket_connection_limit_reached",
+                                "code": code,
                                 "message": "connection limit reached"
                             }
                         })
@@ -3432,6 +4101,13 @@ mod tests {
                     break;
                 }
             }
+            let (mut http, _) = listener.accept().await.expect("SSE fallback");
+            let mut bytes = [0u8; 4096];
+            let n = http.read(&mut bytes).await.expect("fallback request");
+            assert!(bytes[..n].starts_with(b"POST "));
+            http.write_all(sse_response_bytes("resp_http", "fallback").as_bytes())
+                .await
+                .unwrap();
         });
 
         let client = make_loopback_client(
@@ -3477,11 +4153,7 @@ mod tests {
             &mut budget,
         )
         .await;
-        let (_text, err, _obs) = res.expect_err("over-budget reconnect must be rejected");
-        assert!(
-            err.to_string().contains("websocket create budget exhausted"),
-            "expected budget exhaustion error, got: {err}"
-        );
+        assert_eq!(res.expect("HTTP fallback").0, "fallback");
         assert_eq!(budget.ws_creates_used, 2);
 
         server.await.expect("server join");
@@ -3593,7 +4265,7 @@ mod tests {
             let http_srv = Arc::clone(&http_attempts);
 
             let server = tokio::spawn(async move {
-                // 2 WS 500 failures + 3 HTTP SSE turns (Turn 1 fallback, Turn 2 fallback, Turn 3 direct).
+                // 2 aborted WS upgrades + 3 HTTP SSE turns (Turn 1 fallback, Turn 2 fallback, Turn 3 direct).
                 for _ in 0..5 {
                     let (mut stream, _) = listener.accept().await.expect("accept");
                     let mut buf = [0u8; 4096];
@@ -3601,8 +4273,8 @@ mod tests {
                     let req = String::from_utf8_lossy(buf.get(..n).unwrap_or(&[]));
                     if req.to_ascii_lowercase().contains("upgrade: websocket") {
                         ws_srv.fetch_add(1, Ordering::SeqCst);
-                        let resp = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-                        stream.write_all(resp.as_bytes()).await.expect("write 503");
+                        // Close during upgrade. An explicit HTTP 503 follows normal retry policy.
+                        drop(stream);
                     } else {
                         let count = http_srv.fetch_add(1, Ordering::SeqCst) + 1;
                         stream
@@ -3712,6 +4384,7 @@ mod tests {
         .await
         .expect("turn 1 falls back cleanly to HTTP SSE on connect wait timeout");
         assert_eq!(txt, "fast-http");
+        assert_eq!(session.inner.lock().await.transport_failures, 1);
         assert!(
             session.is_active().await,
             "single Turn 1 connect wait timeout falls back for that turn without disabling session"
@@ -3928,14 +4601,23 @@ mod tests {
         let server = tokio::spawn(async move {
             let (socket, _) = listener.accept().await.expect("accept");
             let mut ws = tokio_tungstenite::accept_async(socket).await.expect("ws");
-            // Read the create frame, then stay silent (only replying Pong to Pings)
-            // until the client closes on idle timeout.
+            // Continuous valid status ticks and keepalives cannot extend the deadline.
             if let Some(Ok(Message::Text(_))) = ws.next().await {
                 while let Some(msg) = ws.next().await {
                     match msg {
                         Ok(Message::Ping(p)) => {
                             pings_srv.fetch_add(1, Ordering::SeqCst);
                             let _ = ws.send(Message::Pong(p)).await;
+                            let _ = ws
+                                .send(Message::Text(
+                                    r#"{"type":"response.doom_loop_check"}"#.into(),
+                                ))
+                                .await;
+                            for status in ["response.queued", "response.in_progress"] {
+                                let tick =
+                                    created_event_json("never").replace("response.created", status);
+                                let _ = ws.send(Message::Text(tick.into())).await;
+                            }
                         }
                         Ok(Message::Close(_)) | Err(_) => break,
                         _ => {}
@@ -3981,7 +4663,7 @@ mod tests {
             Err(err) => err,
         };
         assert!(
-            err.to_string().contains("websocket idle timeout"),
+            matches!(err, SamplingError::IdleTimeout { elapsed_secs: 0 }),
             "unexpected error: {err}"
         );
         server.await.expect("server join");
@@ -4623,8 +5305,19 @@ mod tests {
             proxy_ws_headers
                 .get("x-openai-subagent")
                 .and_then(|v| v.to_str().ok()),
-            Some("thread_spawn"),
-            "OpenAiProxy WS handshake must preserve x-openai-subagent after filter_headers"
+            Some("collab_spawn"),
+            "OpenAiProxy WS handshake must preserve x-openai-subagent: collab_spawn after filter_headers"
+        );
+        assert!(proxy_ws_headers.get("openai-beta").is_none());
+        let mut proxy_frame = serde_json::json!({"type": "response.create", "input": []});
+        proxy_client.attach_ws_subagent_client_metadata(&mut proxy_frame);
+        assert_eq!(
+            proxy_frame.pointer("/client_metadata/x-openai-subagent").and_then(Value::as_str),
+            Some("collab_spawn")
+        );
+        assert_eq!(
+            proxy_frame.pointer("/client_metadata/parent_thread_id").and_then(Value::as_str),
+            Some("parent-thread-1")
         );
         assert_eq!(
             proxy_ws_headers
@@ -4679,9 +5372,23 @@ mod tests {
             )
             .await
             .expect("direct ws headers");
-        assert!(direct_ws_headers.get("x-openai-subagent").is_none());
+        assert_eq!(
+            direct_ws_headers
+                .get("x-openai-subagent")
+                .and_then(|v| v.to_str().ok()),
+            Some("collab_spawn"),
+            "OpenAiPublicApi WS handshake stamps x-openai-subagent: collab_spawn when supported"
+        );
         assert!(direct_ws_headers.get("x-codex-parent-thread-id").is_none());
         assert!(direct_ws_headers.get("x-grok-session-id").is_none());
+        assert!(direct_ws_headers.get("openai-beta").is_none());
+        let mut direct_frame = serde_json::json!({"type": "response.create", "input": []});
+        direct_client.attach_ws_subagent_client_metadata(&mut direct_frame);
+        assert_eq!(
+            direct_frame.pointer("/client_metadata/x-openai-subagent").and_then(Value::as_str),
+            Some("collab_spawn")
+        );
+        assert!(direct_frame.pointer("/client_metadata/parent_thread_id").is_none());
     }
 
     #[tokio::test]

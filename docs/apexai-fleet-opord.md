@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: use `executing-plans` (or `subagent-driven-development` when Delta explicitly authorizes delegation) and execute the checkboxes in order. Read the APEX fleet, harness, auth, settings, SCS, and headless-smoke skills before touching NFS.
 
-**Goal:** Build this Grok-derived Rust harness for Linux, deploy it as the independent `apexai` fleet harness under `/x/eng/apex/apexai`, and prove a headless Grok 4.6 turn through the deployment LiteLLM/Vertex route.
+**Goal:** Build this Grok-derived Rust harness for Linux, deploy it as the independent `apexai` fleet harness under `/opt/apex/apexai`, and prove a headless Grok 4.6 turn through the deployment LiteLLM/Vertex route.
 
 **Architecture:** A thin NFS launcher imports user-owned tokens from `~/.bashrc`, reuses only the production APEX OPSEC decoder, exports the ApexAI identity and inference settings, and execs an immutable Linux binary. A launcher-selected full-power managed TOML defines the model, shared skills, fleet rules, and all 19 MCP servers without embedding secrets. The source changes add the two missing runtime seams: `GROK_MANAGED_CONFIG_PATH` and actual discovery of `[paths].extra_rule_dirs`.
 
@@ -17,7 +17,7 @@ Deliver a separate fleet harness without changing the live `apex` launcher, bina
 ## End state
 
 ```text
-/x/eng/apex/apexai/
+/opt/apex/apexai/
   bin/apexai
   apexai.sh
   managed_config.toml
@@ -30,7 +30,7 @@ Per-user state:
 
 ```text
 ~/.apexai/
-  bin/apexai -> /x/eng/apex/apexai/apexai.sh
+  bin/apexai -> /opt/apex/apexai/apexai.sh
   config.toml     # optional user preferences only
 ```
 
@@ -39,13 +39,13 @@ No `fleet.env` exists. No secret value is stored in TOML, source control, the NF
 ## Fixed decisions
 
 - `GROK_HOME="$HOME/.apexai"` isolates sessions and user preferences from upstream Grok. Project `.grok` discovery remains repository/cwd based and is unchanged.
-- `GROK_MANAGED_CONFIG_PATH=/x/eng/apex/apexai/managed_config.toml` selects the fleet layer.
+- `GROK_MANAGED_CONFIG_PATH=/opt/apex/apexai/managed_config.toml` selects the fleet layer.
 - `APEX_LLM_PROXY_KEY` is the managed model's `env_key`; the launcher also exports `XAI_API_KEY="$APEX_LLM_PROXY_KEY"` for native fallback paths.
 - The launcher uses `APEXAI_API_BASE_URL` for its precheck and exports it as `GROK_XAI_API_BASE_URL`. The public default `https://api.example.invalid/v1` is non-routable. Set the deployment URL including `/v1` and replace the corresponding `base_url` in the deployed copy of `managed_config.toml`.
 - `GROK_CLIENT_NAME=Apex` and `GROK_CLIENT_VERSION=apexai` produce `User-Agent: Apex/apexai grok-shell/<binary-version> (linux; x86_64)` without a UA code fork. The Apex prefix is required by the corporate LLM-proxy key gate.
 - MCP `initialize.clientInfo.name` is exactly `apex-mcp-client`; the MCP gate requires that literal identity.
-- `[skills].paths = ["/x/eng/apex/apexai/bundled"]`, where `bundled` is a symlink to `/x/eng/ai_engineering/APEX/apex-ontap/canonical/bundled-skills`.
-- `[paths].extra_rule_dirs = ["/x/eng/apex/apexai/rules"]` supplies always-on fleet instructions before repo-local instructions.
+- `[skills].paths = ["/opt/apex/apexai/bundled"]`, where `bundled` is a symlink to `/opt/apex/shared/bundled-skills`.
+- `[paths].extra_rule_dirs = ["/opt/apex/apexai/rules"]` supplies always-on fleet instructions before repo-local instructions.
 - The welcome screen uses the XLI feather Braille mark in the existing 14×7 and 10×5 envelopes; the existing shimmer renderer remains unchanged.
 - `[hints] new_session_worktree_mode = "never"` and `fork_worktree_mode = "never"` suppress worktree prompts on monolithic NFS checkouts. Removing all worktree UI/code is a follow-on, not a release dependency.
 - The existing uncommitted sampler changes in `xai-grok-sampler/src/client.rs` and `tests/test_actor.rs` are part of the build source of truth and must be preserved.
@@ -66,7 +66,7 @@ apexai.sh
 bin/apexai
   loads managed_config.toml
     |- model grok-4.6 via LiteLLM Responses
-    |- /x/eng/apex/apexai/bundled skills symlink
+    |- /opt/apex/apexai/bundled skills symlink
     |- rules/AGENTS.md before project instructions
     `- 19 MCP definitions expanded from process env
 ```
@@ -108,10 +108,10 @@ Fleet sources:
 
 ```toml
 [skills]
-paths = ["/x/eng/apex/apexai/bundled"]
+paths = ["/opt/apex/apexai/bundled"]
 
 [paths]
-extra_rule_dirs = ["/x/eng/apex/apexai/rules"]
+extra_rule_dirs = ["/opt/apex/apexai/rules"]
 
 [hints]
 new_session_worktree_mode = "never"
@@ -158,7 +158,7 @@ MCP conversion from live `/opt/apex/system-settings.json`:
 
 - [ ] Record `git status --short` and the sampler diff before editing.
 - [ ] Refresh the encrypted APEX operations snapshot before any NFS mutation.
-- [ ] Confirm `/x/eng/apex/apexai` does not exist or archive its current contents before replacement.
+- [ ] Confirm `/opt/apex/apexai` does not exist or archive its current contents before replacement.
 
 ### Task 2: Add the managed-config path seam with TDD
 
@@ -221,22 +221,22 @@ MCP conversion from live `/opt/apex/system-settings.json`:
 
 ### Task 6: Stage and atomically promote the new NFS tree
 
-- [ ] Create a timestamped, mode-700 backup under `/x/eng/apex/apexai/archive/` if any prior deployment exists.
+- [ ] Create a timestamped, mode-700 backup under `/opt/apex/apexai/archive/` if any prior deployment exists.
 - [ ] Upload into a sibling temporary staging directory, not the final live filenames.
 - [ ] Verify hashes, executable modes, `bash -n`, TOML parse, and exactly 19 MCP entries on SCS.
-- [ ] Create `/x/eng/apex/apexai/bundled` as a symlink to `/x/eng/ai_engineering/APEX/apex-ontap/canonical/bundled-skills`.
-- [ ] Promote the tested staging tree atomically to `/x/eng/apex/apexai`.
-- [ ] Keep `/opt/apex` read-only; consume its launcher decoder, OPSEC blob, binaries, and token refresh helper only.
+- [ ] Create `/opt/apex/apexai/bundled` as a symlink to `/opt/apex/shared/bundled-skills`.
+- [ ] Promote the tested staging tree atomically to `/opt/apex/apexai`.
+- [ ] Keep the rest of `/opt/apex` read-only; consume its launcher decoder, OPSEC blob, binaries, and token refresh helper only.
 
 ### Task 7: Headless acceptance test
 
-- [ ] Run `/x/eng/apex/apexai/apexai.sh --version` from a fresh login shell.
+- [ ] Run `/opt/apex/apexai/apexai.sh --version` from a fresh login shell.
 - [ ] Run `grok inspect` through the launcher and verify the env-selected managed config, shared skill path, fleet rule file, and 19 MCP definitions.
 - [ ] Verify HTTP client identity identifies `Apex/apexai` and MCP initialization identifies `apex-mcp-client`.
 - [ ] Run:
 
   ```bash
-  /x/eng/apex/apexai/apexai.sh \
+  /opt/apex/apexai/apexai.sh \
     -p "Respond with the literal word ACK" \
     -m grok-4.6 --yolo --output-format json
   ```
@@ -269,19 +269,19 @@ Do not call the operation complete until fresh command output proves:
 
 ## Deployment record — 2026-09-03
 
-Initial deployment is live at `/x/eng/apex/apexai`.
+Initial deployment is live at `/opt/apex/apexai`.
 
 - Build host/toolchain: SCS, Rust 1.94.1, six Cargo workers, offline vendored dependencies.
 - Build-time artifact: `/tmp/apexai-build-pXJvkFUg/target/release/xai-grok-pager` (temporary build tree removed after acceptance).
-- Deployed artifact: `/x/eng/apex/apexai/bin/apexai`.
+- Deployed artifact: `/opt/apex/apexai/bin/apexai`.
 - SHA-256: `8cd992656a655782c5647406451e96592ef3db4aad2e0b5b6e0c4f422d58b2fe` at build, staging, and live paths.
 - Artifact: 64-bit x86-64 Linux ELF, approximately 207 MB, maximum required glibc symbol version `GLIBC_2.34`.
 - Version output: `grok 1.0.16 (unknown)`.
 - Permissions: deployment root `0755`; `archive/` remains `0700`.
 - Launcher and managed-config tests pass on Linux. The managed TOML has the expected 19 MCP definitions with source parity, converted timeouts, env/header references, and deny lists.
-- Live `inspect --json` reports `/x/eng/apex/apexai/managed_config.toml` as the `managed-path` layer, discovers `/x/eng/apex/apexai/rules/AGENTS.md`, and discovers 41 skills through the shared `bundled` symlink.
+- Live `inspect --json` reports `/opt/apex/apexai/managed_config.toml` as the `managed-path` layer, discovers `/opt/apex/apexai/rules/AGENTS.md`, and discovers 41 skills through the shared `bundled` symlink.
 - The maintainer account's live inspect shows 22 total MCPs: the 19 fleet-managed definitions plus `c2-orient`, `cognee`, and `wikid` imported from its pre-existing `~/.claude.json` compatibility layer. This is expected per-user compatibility discovery, not fleet-config drift.
-- Live headless acceptance through `/x/eng/apex/apexai/apexai.sh` exits 0, returns valid JSON containing literal `ACK`, and writes no stderr.
+- Live headless acceptance through `/opt/apex/apexai/apexai.sh` exits 0, returns valid JSON containing literal `ACK`, and writes no stderr.
 - The focused MCP client-info unit test passes with the strict identity `apex-mcp-client`. Successful live inference through the proxy also confirms the `Apex/apexai` request identity is accepted.
 - A 120×40 PTY launch renders the 14×7 Braille feather and its existing shimmer animation; the compact 80×24 layout intentionally omits the large welcome mark.
 - The installer passes twice against a disposable HOME, creates `~/.apexai/bin/apexai` with the correct NFS target, and adds its PATH block idempotently.

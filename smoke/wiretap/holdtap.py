@@ -19,7 +19,7 @@ the whole cell because its turn never returns; the model is never asked to
 cooperate. On a NON-marker request the tap is a byte-for-byte wiretap passthrough.
 
 The held request body is never captured upstream and never forwarded, so the
-marker + task text never land in req-NNN.json; only {event,sid,timestamps}
+marker + task text never land in req-NNN.json; only metadata and query-free paths
 are appended to ASMOKE_HOLD_LOG (no keys, no bodies). That log is the
 saturation proof the classifier grades on: with no hold event overlapping
 the followup, the cell is INCONCLUSIVE, never a false green.
@@ -146,28 +146,28 @@ def make_hold_handler(wt, marker, hold_max_s, hlog, psid_file=""):
                     and ("responses" in self.path
                          or "completions" in self.path)):
                 self._asmo_body = base._read_body(self)   # read + stash
+                path = self.path.partition("?")[0]
                 sid = self.headers.get("x-grok-session-id") or ""
                 parent = _read_parent_sid(psid_file)
                 if (marker_b in self._asmo_body and parent
                         and sid and sid != parent):
                     self._asmo_body = _UNSET   # do not leak the held body
-                    return self._asmo_hold()
+                    return self._asmo_hold(sid, path)
                 if marker_b in self._asmo_body:
                     # Marker seen but NOT holdable (parent's own quoted p2
                     # history, or a pre-binding race): pass through, log it.
                     hlog.write({"event": "hold_skip_parent"
                                 if sid == parent else "hold_skip_unbound",
-                                "sid": sid, "path": self.path,
+                                "sid": sid, "path": path,
                                 "ts": _now_iso()})
                 return base._forward(self, method)   # passthrough via stash
             return base._forward(self, method)
 
-        def _asmo_hold(self):
-            sid = self.headers.get("x-grok-session-id") or ""
+        def _asmo_hold(self, sid, path):
             begin = _now_iso()
             t0 = time.time()
             hlog.write({"event": "hold_begin", "begin_ts": begin,
-                        "sid": sid, "path": self.path})
+                        "sid": sid, "path": path})
             try:
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")

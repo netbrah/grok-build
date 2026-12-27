@@ -637,6 +637,60 @@ impl ReplayPlan {
 }
 
 impl HistoryProjector {
+    /// Sidecars can also be embedded in the original server tool parts. Expose
+    /// only slots owned by this route, never foreign history or bypass markers.
+    pub fn gemini_native_signatures<'a>(
+        items: &'a mut [Item],
+        target: &ReplayAffinity,
+    ) -> Vec<&'a mut Option<String>> {
+        let mut slots = Vec::new();
+        let mut owned = false;
+        for item in items.iter_mut().rev() {
+            match item {
+                Item::Assistant(a) => {
+                    owned = a
+                        .replay
+                        .as_ref()
+                        .and_then(|m| m.affinity.as_ref())
+                        .is_some_and(|source| source.opaque_compatible(target));
+                }
+                Item::System(_) | Item::User(_) | Item::ToolResult(_) => owned = false,
+                Item::BackendToolCall(b) if owned => match &mut b.kind {
+                    BackendToolKind::GeminiCodeExecution(native)
+                        if target.wire == ReplayWire::GenerateContent
+                            && super::gemini::same_gemini_model(
+                                &native.model_id,
+                                &target.wire_model_id,
+                            ) =>
+                    {
+                        slots.extend(native.parts.iter_mut().map(|p| &mut p.thought_signature));
+                    }
+                    BackendToolKind::GeminiInteractionsServerTool(native)
+                        if target.wire == ReplayWire::Interactions
+                            && super::gemini::same_gemini_model(
+                                &super::canonical_interactions_model_slug(&native.model_id),
+                                &super::canonical_interactions_model_slug(&target.wire_model_id),
+                            ) =>
+                    {
+                        slots.extend(
+                            native
+                                .steps
+                                .iter_mut()
+                                .filter_map(crate::interactions::Step::signature_mut),
+                        );
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+        slots.retain(|slot| {
+            slot.as_deref()
+                .is_some_and(|s| !s.is_empty() && s != SKIP_THOUGHT_SIGNATURE_VALIDATOR)
+        });
+        slots
+    }
+
     /// Only call on the send-owned copy, before sealing the encoded carrier.
     pub fn project(
         request: &mut ConversationRequest,
@@ -646,6 +700,28 @@ impl HistoryProjector {
         let plan = ReplayPlan::capture(&request.items);
         let view = replay_affinity::project(&plan.blocks, target, &plan.rewrites, &plan.overlay);
         let mut changed = false;
+        if matches!(
+            target.wire,
+            ReplayWire::GenerateContent | ReplayWire::Interactions
+        ) {
+            let rejected: BTreeSet<_> = plan
+                .overlay
+                .committed()
+                .iter()
+                .filter(|entry| entry.target_affinity == *target)
+                .map(|entry| entry.block_hash.as_str())
+                .collect();
+            if !rejected.is_empty() {
+                for slot in Self::gemini_native_signatures(&mut request.items, target) {
+                    if slot.as_deref().is_some_and(|s| {
+                        rejected.contains(blake3::hash(s.as_bytes()).to_hex().as_str())
+                    }) {
+                        *slot = None;
+                        changed = true;
+                    }
+                }
+            }
+        }
         let mut owner_matches = false;
         let mut rejected_images = BTreeSet::new();
         let allow_skip = match target.wire {

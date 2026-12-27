@@ -147,11 +147,17 @@ pub(crate) fn folded_agents_used(
         if !lease.lease_id.starts_with(&lease_prefix) {
             continue;
         }
-        if matches!(
-            record.lease_status,
-            LeaseStatus::Active | LeaseStatus::Charged | LeaseStatus::Released
-        ) && seen_lease_ids.insert(lease.lease_id.as_str())
-        {
+        let lease_consumed = match record.lease_status {
+            LeaseStatus::Active | LeaseStatus::Charged => true,
+            // R14: Cancelled unfinished agents return their slot to the budget; only
+            // completed/failed released leases count as consumed budget.
+            LeaseStatus::Released => !matches!(
+                record.outcome,
+                Some(xai_grok_session_kernel::frame::StepOutcome::Cancelled)
+            ),
+            LeaseStatus::None => false,
+        };
+        if lease_consumed && seen_lease_ids.insert(lease.lease_id.as_str()) {
             total = total.saturating_add(lease.agent_spawn_grant);
         }
     }

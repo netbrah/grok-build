@@ -610,6 +610,11 @@ pub enum SessionCommand {
     XaiSessionNotification {
         notification: SessionNotification,
     },
+    /// xAI extension session notification that must be durably persisted before acknowledging.
+    XaiSessionNotificationDurable {
+        notification: SessionNotification,
+        respond_to: oneshot::Sender<bool>,
+    },
     /// Receipt-backed worker observations bypass echoed client notifications.
     WorkerLifecycle {
         payload: Box<xai_grok_hooks::event::HookPayload>,

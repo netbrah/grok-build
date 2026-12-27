@@ -510,7 +510,7 @@ impl From<&ConversationRequest> for rs::CreateResponse {
                     rs::ResponseFormatJsonSchema {
                         description: None,
                         name: STRUCTURED_OUTPUT_SCHEMA_NAME.to_string(),
-                        schema: super::lower_json_schema(schema),
+                        schema: schema.clone(),
                         strict: Some(true),
                     },
                 ),

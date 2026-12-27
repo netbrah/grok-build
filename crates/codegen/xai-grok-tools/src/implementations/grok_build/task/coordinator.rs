@@ -567,15 +567,33 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
             } => {
                 self.pending_completions
                     .retain(|completion| completion.parent_session_id != parent_session_id);
-                self.mailboxes
-                    .retain(|key, _| key.team_scope_id != parent_session_id);
+                // F-17: Emit explicit Rejected disposition for every unread mailbox message
+                // so live teardown satisfies NoSilentMailboxLoss.
+                let mut rejected_mail = Vec::new();
+                self.mailboxes.retain(|key, mailbox| {
+                    if key.team_scope_id == parent_session_id {
+                        rejected_mail.extend(mailbox.drain(..));
+                        false
+                    } else {
+                        true
+                    }
+                });
+                for message in &rejected_mail {
+                    self.runner
+                        .on_agent_message(message, AgentMessageDeliveryStatus::Rejected);
+                }
                 self.native_names
                     .retain(|key, _| key.team_scope_id != parent_session_id);
                 self.native_records
                     .retain(|key, _| key.team_scope_id != parent_session_id);
-                self.native_loaded.remove(&parent_session_id);
+                let had_native_team = self.native_loaded.remove(&parent_session_id);
+                if had_native_team || !rejected_mail.is_empty() {
+                    let _ = self.runner.save_native_agents(&parent_session_id, &[]);
+                }
                 self.native_activity
                     .retain(|key, _| key.team_scope_id != parent_session_id);
+                self.runner
+                    .release_team_worker_residency(&parent_session_id, None);
                 self.interrupt_native_waiters_for_session(&parent_session_id);
                 self.begin_teardown_drain(parent_session_id.clone(), respond_to);
                 self.teardown_session_children(&parent_session_id);
@@ -844,6 +862,7 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
     /// Resolve a target name to an agent id the caller may address: `root`
     /// and the team scope resolve to the root; a self-address is refused;
     /// anything else must be a live or completed child of the caller's team.
+    #[allow(dead_code)]
     fn resolve_message_target(
         &self,
         identity: &AgentMailboxIdentity,
@@ -933,19 +952,31 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
         self.persist_native_registry(&key.team_scope_id);
     }
 
-    fn enqueue_agent_message(
+    fn enqueue_agent_message_at(
         &mut self,
         key: MailboxKey,
         message: AgentMailboxMessage,
+        insert_at: Option<usize>,
     ) -> Result<(), String> {
-        const MAX_MAILBOX_MESSAGES: usize = 128;
-        let mailbox = self.mailboxes.entry(key).or_default();
-        if mailbox.len() >= MAX_MAILBOX_MESSAGES {
+        let max_messages = super::types::MAX_TEAM_MAILBOX_DEPTH;
+        let max_bytes = super::types::MAX_TEAM_MESSAGE_BYTES;
+        if message.body.len() > max_bytes {
             return Err(format!(
-                "Recipient mailbox is full (maximum {MAX_MAILBOX_MESSAGES} messages)"
+                "Agent message body exceeds maximum {max_bytes} bytes"
             ));
         }
-        mailbox.push_back(message);
+        let mailbox = self.mailboxes.entry(key).or_default();
+        if mailbox.len() >= max_messages {
+            return Err(format!(
+                "Recipient mailbox is full (maximum {max_messages} messages)"
+            ));
+        }
+        if let Some(index) = insert_at {
+            let clamped = index.min(mailbox.len());
+            mailbox.insert(clamped, message);
+        } else {
+            mailbox.push_back(message);
+        }
         Ok(())
     }
 
@@ -1556,7 +1587,9 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
                 child.disposition,
             ),
         };
-        if let Some(mut displaced) = record.take_failed_pre_start_wake(output.result.success) {
+        if !output.result.is_indeterminate()
+            && let Some(mut displaced) = record.take_failed_pre_start_wake(output.result.success)
+        {
             tracing::warn!(
                 subagent_id = %id,
                 error = ?output.result.error,

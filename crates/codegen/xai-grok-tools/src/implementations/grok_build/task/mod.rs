@@ -1498,7 +1498,7 @@ mod tests {
         use crate::contract::WorkspacePermit;
         let (backend, mut rx) = make_backend();
         let mut ctx = test_ctx(resources_for_task(backend).into_shared());
-        let lock = Arc::new(tokio::sync::RwLock::new(()));
+        let lock = Arc::new(crate::contract::WorkspaceLock::default());
         let permit = WorkspacePermit::write(lock.clone(), None).await.unwrap();
         ctx.extensions.insert_arc(permit.clone());
 

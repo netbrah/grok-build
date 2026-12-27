@@ -28,7 +28,8 @@ impl SamplingClient {
     }
 
     pub fn supports_codex_compaction(&self) -> bool {
-        self.wire.supports_remote_compaction
+        leased_route_kind_for(self.provider.profile).is_none()
+            && self.wire.supports_remote_compaction
             && self.defaults.api_backend == ApiBackend::Responses
             && responses_wire_dialect_for_model_family(self.defaults.model_family)
                 == ResponsesWireDialect::Codex

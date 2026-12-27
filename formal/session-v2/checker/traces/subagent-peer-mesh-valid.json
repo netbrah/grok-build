@@ -1,0 +1,77 @@
+{
+  "model": "SubagentTopology",
+  "events": [
+    {
+      "op": "config",
+      "topology": "PeerMesh",
+      "max_depth": 2,
+      "max_resident": 2,
+      "root_team": "t1"
+    },
+    {
+      "op": "spawn",
+      "worker": "a1",
+      "parent": "root",
+      "plane": "Team",
+      "team_scope": "t1",
+      "cap_mode": "Write",
+      "depth": 1,
+      "has_team_tools": true,
+      "group_id": null
+    },
+    {
+      "op": "spawn",
+      "worker": "a2",
+      "parent": "a1",
+      "plane": "Team",
+      "team_scope": "t1",
+      "cap_mode": "Write",
+      "depth": 2,
+      "has_team_tools": true,
+      "group_id": null
+    },
+    {
+      "op": "send",
+      "msg_id": "m1",
+      "sender": "a1",
+      "author_path": "/root/a1",
+      "recipient": "a2",
+      "team_scope": "t1",
+      "plane": "Team"
+    },
+    {
+      "op": "deliver",
+      "msg_id": "m1"
+    },
+    {
+      "op": "consume",
+      "msg_id": "m1"
+    },
+    {
+      "op": "complete",
+      "worker": "a2",
+      "journaled_lanes": [
+        "a2"
+      ],
+      "released_name": true,
+      "rejected_msg_ids": [],
+      "dropped_msg_ids": []
+    },
+    {
+      "op": "complete",
+      "worker": "a1",
+      "journaled_lanes": [
+        "a2",
+        "a1"
+      ],
+      "released_name": true,
+      "rejected_msg_ids": [],
+      "dropped_msg_ids": []
+    },
+    {
+      "op": "teardown_root",
+      "woken_waiters": [],
+      "remaining_names": []
+    }
+  ]
+}

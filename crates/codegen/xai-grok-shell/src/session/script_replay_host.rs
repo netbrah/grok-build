@@ -220,11 +220,6 @@ impl SessionScriptReplayHost {
         }
     }
 
-    pub fn with_max_crash_restarts(mut self, max_crash_restarts: u8) -> Self {
-        self.max_crash_restarts = max_crash_restarts;
-        self
-    }
-
     pub fn persistence_tx(&self) -> &mpsc::UnboundedSender<PersistenceMsg> {
         &self.persistence_tx
     }
@@ -480,33 +475,18 @@ impl ScriptReplayHost for SessionScriptReplayHost {
         }
         let state = self.fold_state().await?;
         if let Some(existing) = state.steps.get(&intent.step_id) {
-            if let (
-                StepEffect::WorkflowHostCall {
-                    workflow_run_id: exp_run,
-                    workflow_seq: exp_seq,
-                    call_kind: exp_kind,
-                    request_hash: exp_hash,
-                    lane_key: exp_lane,
-                },
-                StepEffect::WorkflowHostCall {
-                    workflow_run_id: got_run,
-                    workflow_seq: got_seq,
-                    call_kind: got_kind,
-                    request_hash: got_hash,
-                    lane_key: got_lane,
-                },
-            ) = (&existing.effect, &intent.effect)
-                && (exp_run != got_run
-                    || exp_seq != got_seq
-                    || exp_kind != got_kind
-                    || exp_hash != got_hash
-                    || exp_lane != got_lane)
+            let expected_args_digest = *blake3::hash(&intent.args_bytes).as_bytes();
+            let requested_replay = intent.resolved_replay_policy();
+            if existing.effect != intent.effect
+                || existing.turn_id != intent.turn_id
+                || existing.parent_step_id != intent.parent_step_id
+                || existing.detached != intent.detached
+                || existing.budget_lease != intent.budget_lease
+                || existing.args_digest != expected_args_digest
             {
                 return Err(ScriptHostError::ReplayDivergence {
                     step_id: intent.step_id.0,
-                    reason: format!(
-                        "workflow call mismatch at seq {got_seq} (expected {exp_kind}, got {got_kind})"
-                    ),
+                    reason: "step identity mismatch (effect, args, parent, turn, detachment, or lease changed)".to_owned(),
                 });
             }
 
@@ -526,6 +506,21 @@ impl ScriptReplayHost for SessionScriptReplayHost {
                     checkpoint_blob: existing.last_checkpoint_blob,
                 }),
                 StepPhase::Intended => {
+                    if existing.cancel_requested {
+                        return Err(ScriptHostError::InvalidState {
+                            step_id: intent.step_id.0,
+                            reason: "cancelled step cannot start a new attempt".to_owned(),
+                        });
+                    }
+                    if existing.attempts > 0
+                        && (existing.replay != ReplayPolicy::Safe
+                            || requested_replay != ReplayPolicy::Safe)
+                    {
+                        return Err(ScriptHostError::InvalidState {
+                            step_id: intent.step_id.0,
+                            reason: "retrying step requires ReplayPolicy::Safe on both original and current invocation".to_owned(),
+                        });
+                    }
                     let (attempt_id, attempt_no) =
                         self.start_retry_attempt(intent.step_id.clone()).await?;
                     Ok(StepDispatchDecision::ExecuteLive {
@@ -535,7 +530,15 @@ impl ScriptReplayHost for SessionScriptReplayHost {
                     })
                 }
                 StepPhase::Running => {
-                    if existing.replay == ReplayPolicy::Safe {
+                    if existing.cancel_requested {
+                        return Err(ScriptHostError::InvalidState {
+                            step_id: intent.step_id.0,
+                            reason: "cancelled step cannot start a retry attempt".to_owned(),
+                        });
+                    }
+                    if existing.replay == ReplayPolicy::Safe
+                        && requested_replay == ReplayPolicy::Safe
+                    {
                         let (attempt_id, attempt_no) =
                             self.start_retry_attempt(intent.step_id.clone()).await?;
                         Ok(StepDispatchDecision::ExecuteLive {
@@ -546,7 +549,7 @@ impl ScriptReplayHost for SessionScriptReplayHost {
                     } else {
                         Err(ScriptHostError::InvalidState {
                             step_id: intent.step_id.0,
-                            reason: "ReplayPolicy::Never step is already running".to_owned(),
+                            reason: "step is already running and current invocation does not permit Safe retry".to_owned(),
                         })
                     }
                 }
@@ -739,16 +742,31 @@ impl ScriptReplayHost for SessionScriptReplayHost {
         let outcome = self.prepare_outcome(outcome).await?;
         let state = self.fold_state().await?;
         if state.has_live_non_detached_children(&step_id) {
-            store_actor::append_step_frame(
+            let post_drain = store_actor::append_step_frame(
                 &self.persistence_tx,
                 FrameClass::InBand,
                 JournalEntryKind::StepDraining {
-                    step_id,
-                    pending_outcome: outcome,
+                    step_id: step_id.clone(),
+                    pending_outcome: outcome.clone(),
                 },
                 self.max_crash_restarts,
             )
             .await?;
+            // F-23: Close the TOCTOU window where the last non-detached child settled
+            // between our fold read and StepDraining commit.
+            if !post_drain.has_live_non_detached_children(&step_id) {
+                let next = store_actor::append_step_frame(
+                    &self.persistence_tx,
+                    FrameClass::InBand,
+                    JournalEntryKind::StepSettled {
+                        step_id: step_id.clone(),
+                        outcome,
+                    },
+                    self.max_crash_restarts,
+                )
+                .await?;
+                return self.finalize_draining_ancestors(next, step_id).await;
+            }
             return Ok(());
         }
         let next = store_actor::append_step_frame(
@@ -762,6 +780,56 @@ impl ScriptReplayHost for SessionScriptReplayHost {
         )
         .await?;
         self.finalize_draining_ancestors(next, step_id).await
+    }
+}
+
+impl SessionScriptReplayHost {
+    /// Validate that `attempt_id` is still the active attempt on `step_id` before
+    /// recording an intermediate output (R09).
+    pub async fn record_intermediate_output_for_attempt(
+        &self,
+        step_id: StepId,
+        attempt_id: AttemptId,
+        ordinal: u32,
+        output_bytes: &[u8],
+    ) -> Result<(), ScriptHostError> {
+        let state = self.fold_state().await?;
+        let active = state.steps.get(&step_id).and_then(|s| s.active_attempt);
+        if active != Some(attempt_id) {
+            return Err(ScriptHostError::InvalidState {
+                step_id: step_id.0,
+                reason: format!(
+                    "stale attempt {} cannot record output (active attempt is {:?})",
+                    attempt_id.0,
+                    active.map(|a| a.0)
+                ),
+            });
+        }
+        self.record_intermediate_output(step_id, ordinal, output_bytes)
+            .await
+    }
+
+    /// Validate that `attempt_id` is still the active attempt on `step_id` before
+    /// settling or draining the step (R09).
+    pub async fn settle_attempt_or_drain(
+        &self,
+        step_id: StepId,
+        attempt_id: AttemptId,
+        outcome: StepOutcome,
+    ) -> Result<(), ScriptHostError> {
+        let state = self.fold_state().await?;
+        let active = state.steps.get(&step_id).and_then(|s| s.active_attempt);
+        if active != Some(attempt_id) {
+            return Err(ScriptHostError::InvalidState {
+                step_id: step_id.0,
+                reason: format!(
+                    "stale attempt {} cannot settle step (active attempt is {:?})",
+                    attempt_id.0,
+                    active.map(|a| a.0)
+                ),
+            });
+        }
+        self.settle_or_drain(step_id, outcome).await
     }
 }
 
@@ -957,25 +1025,29 @@ mod tests {
             .unwrap();
         assert_eq!(host.get_blob(ckpt).await.unwrap(), br#"{"cursor":1}"#);
 
-        // Spawn NestedToolCall child and park parent on ChildSteps.
+        // Spawn two NestedToolCall children: park parent on child_1, wake once child_1
+        // settles, then request parent settlement while child_2 is still live -> enters StepDraining.
         let child_id = StepId::new("js-child-1");
-        host.intend_and_start(StepIntentRequest {
-            step_id: child_id.clone(),
-            turn_id: 1,
-            parent_step_id: Some(parent_id.clone()),
-            detached: false,
-            effect: StepEffect::NestedToolCall {
-                parent_step: parent_id.clone(),
-                key: "fetch-1".into(),
-                tool_name: "read_file".into(),
-            },
-            tool_allows_safe: false,
-            caller_requests_safe: false,
-            budget_lease: None,
-            args_bytes: b"{}".to_vec(),
-        })
-        .await
-        .unwrap();
+        let child2_id = StepId::new("js-child-2");
+        for (cid, key) in [(&child_id, "fetch-1"), (&child2_id, "fetch-2")] {
+            host.intend_and_start(StepIntentRequest {
+                step_id: cid.clone(),
+                turn_id: 1,
+                parent_step_id: Some(parent_id.clone()),
+                detached: false,
+                effect: StepEffect::NestedToolCall {
+                    parent_step: parent_id.clone(),
+                    key: key.into(),
+                    tool_name: "read_file".into(),
+                },
+                tool_allows_safe: false,
+                caller_requests_safe: false,
+                budget_lease: None,
+                args_bytes: b"{}".to_vec(),
+            })
+            .await
+            .unwrap();
+        }
 
         host.park_step(
             parent_id.clone(),
@@ -990,7 +1062,11 @@ mod tests {
         .await
         .unwrap();
 
-        // Resume parent, then request settlement while child is still live -> enters StepDraining.
+        // Settle child_1 so AllSettled wake is legal, then resume parent while child_2 is still live.
+        let child1_outcome = host.succeeded_outcome(b"child1-ok").await.unwrap();
+        host.settle_or_drain(child_id.clone(), child1_outcome)
+            .await
+            .unwrap();
         host.resume_step(
             parent_id.clone(),
             WakeReason::ChildSettled {
@@ -1007,13 +1083,14 @@ mod tests {
         let draining = host.fold_state().await.unwrap();
         assert_eq!(draining.steps[&parent_id].phase, StepPhase::Completing);
 
-        // Settling child bottom-up automatically finalizes draining parent.
-        let child_outcome = host.succeeded_outcome(b"child-ok").await.unwrap();
-        host.settle_or_drain(child_id.clone(), child_outcome)
+        // Settling child_2 bottom-up automatically finalizes draining parent.
+        let child2_outcome = host.succeeded_outcome(b"child2-ok").await.unwrap();
+        host.settle_or_drain(child2_id.clone(), child2_outcome)
             .await
             .unwrap();
         let final_state = host.fold_state().await.unwrap();
         assert_eq!(final_state.steps[&child_id].phase, StepPhase::Settled);
+        assert_eq!(final_state.steps[&child2_id].phase, StepPhase::Settled);
         assert_eq!(final_state.steps[&parent_id].phase, StepPhase::Settled);
     }
 
@@ -1113,5 +1190,123 @@ mod tests {
             journal_v2::read_cas_blob(&dir, &blob).unwrap(),
             payload_json
         );
+    }
+
+    #[tokio::test]
+    async fn r09_step_reuse_validates_identity_policy_and_active_attempt() {
+        let (home, handle, _chat, _dir) = test_store().await;
+        let _guard = TestGrokHomeGuard::set(home.path());
+        let host = SessionScriptReplayHost::new(handle.tx.clone());
+
+        let step_id = StepId::new("read-file-1");
+        let decision = host
+            .intend_and_start(StepIntentRequest {
+                step_id: step_id.clone(),
+                turn_id: 1,
+                parent_step_id: None,
+                detached: false,
+                effect: StepEffect::HostTool {
+                    call_id: "call-1".into(),
+                    tool_name: "read_file".into(),
+                },
+                tool_allows_safe: true,
+                caller_requests_safe: true,
+                budget_lease: None,
+                args_bytes: br#"{"path":"a.rs"}"#.to_vec(),
+            })
+            .await
+            .unwrap();
+        let attempt1 = match decision {
+            StepDispatchDecision::ExecuteLive { attempt_id, .. } => attempt_id,
+            other => panic!("expected ExecuteLive, got {other:?}"),
+        };
+
+        // Changed arguments on same step_id must be rejected with ReplayDivergence.
+        let err = host
+            .intend_and_start(StepIntentRequest {
+                step_id: step_id.clone(),
+                turn_id: 1,
+                parent_step_id: None,
+                detached: false,
+                effect: StepEffect::HostTool {
+                    call_id: "call-1".into(),
+                    tool_name: "read_file".into(),
+                },
+                tool_allows_safe: true,
+                caller_requests_safe: true,
+                budget_lease: None,
+                args_bytes: br#"{"path":"b.rs"}"#.to_vec(),
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ScriptHostError::ReplayDivergence { .. }));
+
+        // Dropping caller_requests_safe on retry of running Safe step must be rejected.
+        let err = host
+            .intend_and_start(StepIntentRequest {
+                step_id: step_id.clone(),
+                turn_id: 1,
+                parent_step_id: None,
+                detached: false,
+                effect: StepEffect::HostTool {
+                    call_id: "call-1".into(),
+                    tool_name: "read_file".into(),
+                },
+                tool_allows_safe: true,
+                caller_requests_safe: false,
+                budget_lease: None,
+                args_bytes: br#"{"path":"a.rs"}"#.to_vec(),
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ScriptHostError::InvalidState { .. }));
+
+        // Valid Safe retry starts attempt 2; stale attempt 1 cannot settle or emit output.
+        let attempt2 = match host
+            .intend_and_start(StepIntentRequest {
+                step_id: step_id.clone(),
+                turn_id: 1,
+                parent_step_id: None,
+                detached: false,
+                effect: StepEffect::HostTool {
+                    call_id: "call-1".into(),
+                    tool_name: "read_file".into(),
+                },
+                tool_allows_safe: true,
+                caller_requests_safe: true,
+                budget_lease: None,
+                args_bytes: br#"{"path":"a.rs"}"#.to_vec(),
+            })
+            .await
+            .unwrap()
+        {
+            StepDispatchDecision::ExecuteLive { attempt_id, .. } => attempt_id,
+            other => panic!("expected ExecuteLive for attempt 2, got {other:?}"),
+        };
+        assert_ne!(attempt1, attempt2);
+
+        let stale_out = host
+            .record_intermediate_output_for_attempt(step_id.clone(), attempt1, 0, b"stale")
+            .await
+            .unwrap_err();
+        assert!(matches!(stale_out, ScriptHostError::InvalidState { .. }));
+
+        let stale_settle = host
+            .settle_attempt_or_drain(
+                step_id.clone(),
+                attempt1,
+                StepOutcome::Succeeded { result: None },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(stale_settle, ScriptHostError::InvalidState { .. }));
+
+        host.settle_attempt_or_drain(
+            step_id,
+            attempt2,
+            StepOutcome::Succeeded { result: None },
+        )
+        .await
+        .unwrap();
     }
 }

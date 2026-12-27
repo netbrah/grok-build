@@ -123,17 +123,18 @@ impl ProviderConfig {
             _ => native,
         };
         let is_leased = matches!(profile, ChatGptPlan | CopilotPlan);
-        let leased_origin_valid = match profile {
-            ChatGptPlan => {
-                auth_method == AuthMethod::LeasedCredential
-                    && is_pinned_chatgpt_plan_url(endpoint.as_ref())
-            }
-            CopilotPlan => {
-                auth_method == AuthMethod::LeasedCredential
-                    && is_pinned_copilot_plan_url(endpoint.as_ref())
-            }
-            _ => false,
-        };
+        let leased_origin_valid = auth_scheme == AuthScheme::Bearer
+            && match profile {
+                ChatGptPlan => {
+                    auth_method == AuthMethod::LeasedCredential
+                        && is_pinned_chatgpt_plan_url(endpoint.as_ref())
+                }
+                CopilotPlan => {
+                    auth_method == AuthMethod::LeasedCredential
+                        && is_pinned_copilot_plan_url(endpoint.as_ref())
+                }
+                _ => false,
+            };
         let deployment = if profile == Custom {
             Deployment::Custom
         } else if is_leased {
@@ -157,7 +158,8 @@ impl ProviderConfig {
             sends_internal_lite_header: false,
             allow_24h_cache_retention: managed_openai,
             requires_prompt_cache_key: managed_openai,
-            supports_store_false: !matches!(profile, AnthropicFirstParty | GoogleGemini | Vertex),
+            supports_store_false: deployment == Deployment::ManagedProxy
+                || !matches!(profile, AnthropicFirstParty | GoogleGemini | Vertex),
             rejects_x_search_custom_call: profile != XaiFirstParty || openai,
             supports_no_inline_citations: private && xai_hosted,
             accepts_client_tool_search: !xai_hosted && !is_leased,
@@ -228,10 +230,12 @@ impl ProviderConfig {
                 }
                 (RouteProfile::ChatGptPlan, Deployment::Direct) => {
                     self.auth_method == AuthMethod::LeasedCredential
+                        && self.auth_scheme == AuthScheme::Bearer
                         && is_pinned_chatgpt_plan_url(self.endpoint.as_ref())
                 }
                 (RouteProfile::CopilotPlan, Deployment::Direct) => {
                     self.auth_method == AuthMethod::LeasedCredential
+                        && self.auth_scheme == AuthScheme::Bearer
                         && is_pinned_copilot_plan_url(self.endpoint.as_ref())
                 }
                 _ => self.admits_lite(base_url),
@@ -286,6 +290,13 @@ impl ProviderConfig {
             && is_xai_api_bearer_url(base_url)
     }
 
+    pub fn is_leased(&self) -> bool {
+        matches!(
+            self.profile,
+            RouteProfile::ChatGptPlan | RouteProfile::CopilotPlan
+        ) || self.auth_method == AuthMethod::LeasedCredential
+    }
+
     pub fn permits_header(&self, name: &str, actual_url: &str) -> bool {
         let bound_origin = || {
             self.endpoint.as_ref().is_some_and(|base| {
@@ -294,6 +305,19 @@ impl ProviderConfig {
         };
         let name = name.to_ascii_lowercase();
         match name.as_str() {
+            "cookie"
+            | "proxy-authorization"
+            | "chatgpt-account-id"
+            | "openai-organization"
+            | "openai-project"
+            | "x-codex-beta-features"
+            | "session-id"
+            | "x-api-key"
+            | "x-goog-api-key"
+                if self.is_leased() =>
+            {
+                false
+            }
             "anthropic-beta"
             | "x-openai-internal-codex-responses-lite"
             | "x-openai-subagent"
@@ -363,6 +387,57 @@ fn is_pinned_copilot_plan_url(url: Option<&Url>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn managed_responses_accept_store_false_for_google_and_anthropic() {
+        for family in [ModelFamily::Google, ModelFamily::Anthropic] {
+            let route = ProviderConfig::resolve(
+                &ProviderSelection::default(),
+                crate::env::PROD_CLI_CHAT_PROXY_BASE_URL,
+                Some(family),
+                AuthMethod::SessionToken,
+                AuthScheme::Bearer,
+            );
+            assert_eq!(route.deployment, Deployment::ManagedProxy);
+            assert!(route.quirks.supports_store_false);
+        }
+    }
+
+    #[test]
+    fn plans_require_bearer_and_reject_ambient_headers() {
+        for (profile, url) in [
+            (RouteProfile::ChatGptPlan, "https://api.openai.com/v1"),
+            (RouteProfile::CopilotPlan, "https://api.githubcopilot.com"),
+        ] {
+            let resolve = |scheme| {
+                ProviderConfig::resolve(
+                    &ProviderSelection {
+                        profile: Some(profile),
+                        ..Default::default()
+                    },
+                    url,
+                    None,
+                    AuthMethod::LeasedCredential,
+                    scheme,
+                )
+            };
+            let wrong = resolve(AuthScheme::XApiKey);
+            assert_eq!(wrong.deployment, Deployment::Custom);
+            assert!(!wrong.admits_openai(url));
+            let route = resolve(AuthScheme::Bearer);
+            for name in [
+                "Cookie",
+                "ChatGPT-Account-Id",
+                "OpenAI-Organization",
+                "OpenAI-Project",
+                "x-codex-beta-features",
+                "Session-Id",
+                "X-Api-Key",
+                "X-Goog-Api-Key",
+            ] {
+                assert!(!route.permits_header(name, url));
+            }
+        }
+    }
     #[test]
     fn only_managed_openai_allows_extended_retention() {
         for (base, allowed) in [

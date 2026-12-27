@@ -131,18 +131,31 @@ class StructuralSseTests(unittest.TestCase):
             with self.subTest(frame=frame):
                 self.assertEqual(wiretap.scrub_frame(frame, ()), frame)
 
-    def test_t13_auth_error_fast_path(self):
-        with self.subTest(case="known-secret"):
-            node = {"error": {"type": "auth_error", "param": SECRET,
-                              "message": "denied", "code": "auth"}}
-            expected = {"error": {**node["error"], "param": mask(SECRET)}}
-            self.assertEqual(payload(wiretap.scrub_frame(sse(node), (SECRET,))),
-                             expected)
-        with self.subTest(case="no-hit"):
-            node = {"error": {"type": "auth_error", "param": "unknown-value",
-                              "message": "denied", "code": "auth"}}
-            frame = sse(node)
-            self.assertEqual(wiretap.scrub_frame(frame, (SECRET,)), frame)
+    def test_t13_auth_error_always_masks_param(self):
+        for value in (SECRET, "unknown-value"):
+            with self.subTest(value=value):
+                node = {"error": {"type": "auth_error", "param": value,
+                                  "message": "denied", "code": "auth"}}
+                expected = {"error": {**node["error"], "param": mask(value)}}
+                self.assertEqual(payload(wiretap.scrub_frame(sse(node), (SECRET,))),
+                                 expected)
+                self.assertEqual(json.loads(wiretap.scrub_frame(json.dumps(node), (SECRET,))),
+                                 expected)
+
+    def test_auth_error_masks_nested_param(self):
+        node = {"type": "auth_error", "param": {"token": "opaque-value"}}
+        result = payload(wiretap.scrub_frame(sse(node), ()))
+        self.assertNotIn("opaque-value", json.dumps(result))
+        self.assertTrue(result["param"]["masked"])
+
+    def test_decoded_json_error_fields(self):
+        token = "A" * 40
+        text = r'{"error":{"message":"' + token + r'","param":"\u0068idden-key"}}'
+        expected = {"error": {"message": mask(token), "param": mask("hidden-key")}}
+        cleaned = wiretap.scrub_frame(text, ("hidden-key",))
+        self.assertEqual(json.loads(cleaned), expected)
+        frame = "event: error\ndata: " + text.replace(",", ",\ndata: ")
+        self.assertEqual(payload(wiretap.scrub_frame(frame, ("hidden-key",))), expected)
 
     def test_t15_touched_unicode_separator(self):
         text = "before\u2028after"
@@ -154,6 +167,13 @@ class StructuralSseTests(unittest.TestCase):
 
 
 class RawSseTests(unittest.TestCase):
+    def test_split_crlf_auth_error_is_scrubbed_in_capture_only(self):
+        node = {"error": {"type": "auth_error", "param": "opaque-value"}}
+        expected = {"error": {"type": "auth_error", "param": mask("opaque-value")}}
+        for status in (200, 401):
+            with self.subTest(status=status):
+                self.assert_capture(node, expected, event="error", newline="\r\n", status=status)
+
     def test_t7_handler_capture_preserves_ciphertext(self):
         node = {"type": "response.output_item.done",
                 "item": {"type": "reasoning",
@@ -178,9 +198,10 @@ class RawSseTests(unittest.TestCase):
             with self.subTest(input_type=type(value).__name__, mode="pipeline"):
                 self.assert_capture(node, expected, event="content_block_start")
 
-    def assert_capture(self, node, expected, event="response.output_item.done"):
+    def assert_capture(self, node, expected, event="response.output_item.done",
+                       newline="\n", status=200):
         frame = sse(node, event=event)
-        stream = (frame + "\n\ndata: [DONE]\n\n").encode()
+        stream = (frame + "\n\ndata: [DONE]\n\n").replace("\n", newline).encode()
         captured = threading.Event()
 
         class Upstream(BaseHTTPRequestHandler):
@@ -189,11 +210,13 @@ class RawSseTests(unittest.TestCase):
 
             def do_POST(self):
                 self.rfile.read(int(self.headers.get("Content-Length", 0)))
-                self.send_response(200)
+                self.send_response(status)
                 self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Content-Length", str(len(stream)))
                 self.end_headers()
-                self.wfile.write(stream)
+                split = stream.index(b"data:") + 7
+                self.wfile.write(stream[:split])
+                self.wfile.write(stream[split:])
                 self.wfile.flush()
 
         class Tap(wiretap.Handler):
@@ -222,7 +245,7 @@ class RawSseTests(unittest.TestCase):
                 connection.request("POST", "/v1/responses", body='{"model":"test"}',
                                    headers={"Content-Type": "application/json"})
                 response = connection.getresponse()
-                self.assertEqual(response.status, 200)
+                self.assertEqual(response.status, status)
                 self.assertEqual(response.read(), stream)
                 self.assertTrue(captured.wait(5), "capture did not finish")
                 paths = list(Path(directory).glob("resp-*.jsonl"))
@@ -232,7 +255,7 @@ class RawSseTests(unittest.TestCase):
                 frames = [record["frame"] for record in records if "frame" in record]
                 self.assertEqual(len(frames), 2)
                 injected = [entry for entry in frames
-                            if entry.startswith("event: " + event + "\n")]
+                            if entry.startswith("event: " + event + newline)]
                 self.assertEqual(len(injected), 1)
                 self.assertEqual(payload(injected[0]), expected)
                 self.assertEqual(frames[1], "data: [DONE]")

@@ -596,6 +596,12 @@ impl HostService {
             grant: 1,
         }
         .to_budget_lease();
+        // R08: Default mutable workflow subagents to ReplayPolicy::Never. Only
+        // explicitly read-only workflow subagents opt into ReplayPolicy::Safe.
+        let is_read_only_agent = matches!(
+            capability_mode,
+            Some(xai_tool_types::SubagentCapabilityMode::ReadOnly)
+        );
         let mut step_attempt_id = if let Some(replay_host) = &replay_host {
             match crate::session::script_replay_host::ScriptReplayHost::intend_and_start(
                 replay_host,
@@ -608,8 +614,8 @@ impl HostService {
                         child_session_id: id.clone(),
                         detached: false,
                     },
-                    tool_allows_safe: true,
-                    caller_requests_safe: true,
+                    tool_allows_safe: is_read_only_agent,
+                    caller_requests_safe: is_read_only_agent,
                     budget_lease: Some(budget_lease),
                     args_bytes: serde_json::to_vec(&opts).unwrap_or_default(),
                 },
@@ -620,7 +626,63 @@ impl HostService {
                     attempt_id,
                     ..
                 }) => Some(attempt_id),
-                Ok(_) | Err(_) => None,
+                Ok(crate::session::script_replay_host::StepDispatchDecision::ReplaySettled(
+                    outcome,
+                )) => {
+                    match outcome {
+                        xai_grok_session_kernel::frame::StepOutcome::Succeeded { result } => {
+                            let output = match result {
+                                Some(xai_grok_session_kernel::frame::Payload::Inline(bytes)) => {
+                                    serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null)
+                                }
+                                Some(xai_grok_session_kernel::frame::Payload::Cas(reference)) => {
+                                    let hash = blake3::Hash::from_hex(&reference.blake3)
+                                        .map_err(|e| HostError::Failed(e.to_string()))?;
+                                    let bytes = replay_host
+                                        .get_blob(*hash.as_bytes())
+                                        .await
+                                        .map_err(|e| HostError::Failed(e.to_string()))?;
+                                    serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null)
+                                }
+                                None => serde_json::Value::Null,
+                            };
+                            row.finish("done", 0, 0);
+                            self.tick();
+                            return Ok(AgentResult {
+                                agent_id: id,
+                                success: true,
+                                output,
+                                cancelled: false,
+                                tokens_used: 0,
+                                duration_ms: 0,
+                            });
+                        }
+                        xai_grok_session_kernel::frame::StepOutcome::Cancelled => {
+                            row.finish("cancelled", 0, 0);
+                            return Err(HostError::Cancelled);
+                        }
+                        other => {
+                            row.finish("failed", 0, 0);
+                            return Err(HostError::Failed(format!(
+                                "replayed workflow agent step settled non-succeeded: {other:?}"
+                            )));
+                        }
+                    }
+                }
+                Ok(crate::session::script_replay_host::StepDispatchDecision::ResumeParked {
+                    ..
+                }) => {
+                    row.finish("failed", 0, 0);
+                    return Err(HostError::Failed(
+                        "workflow agent step is parked and cannot launch live".into(),
+                    ));
+                }
+                Err(error) => {
+                    row.finish("failed", 0, 0);
+                    return Err(HostError::Failed(format!(
+                        "failed to durably intend workflow agent step: {error}"
+                    )));
+                }
             }
         } else {
             None
@@ -781,19 +843,35 @@ impl HostService {
                             "resume_child": next_resume,
                             "attempt": attempts,
                         });
-                        if let Ok(bytes) = serde_json::to_vec(&checkpoint) {
-                            let _ = crate::session::script_replay_host::ScriptReplayHost::checkpoint_progress(
-                                replay_host,
-                                step_id.clone(),
-                                prev_attempt,
-                                &bytes,
-                            )
-                            .await;
-                        }
-                        if let Ok((retry_attempt, _)) =
-                            replay_host.start_retry_attempt(step_id.clone()).await
+                        let bytes = serde_json::to_vec(&checkpoint).map_err(|e| {
+                            row.finish("failed", total_tokens, total_duration);
+                            HostError::Failed(format!("failed to serialize retry checkpoint: {e}"))
+                        })?;
+                        if let Err(error) = crate::session::script_replay_host::ScriptReplayHost::checkpoint_progress(
+                            replay_host,
+                            step_id.clone(),
+                            prev_attempt,
+                            &bytes,
+                        )
+                        .await
                         {
-                            step_attempt_id = Some(retry_attempt);
+                            row.finish("failed", total_tokens, total_duration);
+                            return Err(HostError::Failed(format!(
+                                "failed to checkpoint workflow agent before schema retry: {error}"
+                            )));
+                        }
+                        if is_read_only_agent {
+                            match replay_host.start_retry_attempt(step_id.clone()).await {
+                                Ok((retry_attempt, _)) => {
+                                    step_attempt_id = Some(retry_attempt);
+                                }
+                                Err(error) => {
+                                    row.finish("failed", total_tokens, total_duration);
+                                    return Err(HostError::Failed(format!(
+                                        "failed to start workflow agent retry attempt: {error}"
+                                    )));
+                                }
+                            }
                         }
                     }
                     resume_child = Some(next_resume);
@@ -819,13 +897,14 @@ impl HostService {
 
         if let (Some(replay_host), Some(_)) = (&replay_host, step_attempt_id) {
             let outcome = if result.success {
-                let bytes = serde_json::to_vec(&output).unwrap_or_default();
-                replay_host
-                    .succeeded_outcome(&bytes)
-                    .await
-                    .unwrap_or(xai_grok_session_kernel::frame::StepOutcome::Succeeded {
-                        result: None,
-                    })
+                let bytes = serde_json::to_vec(&output).map_err(|e| {
+                    row.finish("failed", total_tokens, total_duration);
+                    HostError::Failed(format!("failed to serialize agent output: {e}"))
+                })?;
+                replay_host.succeeded_outcome(&bytes).await.map_err(|e| {
+                    row.finish("failed", total_tokens, total_duration);
+                    HostError::Failed(format!("failed to persist agent output blob: {e}"))
+                })?
             } else {
                 xai_grok_session_kernel::frame::StepOutcome::Failed {
                     code: "agent_failed".to_owned(),
@@ -836,12 +915,18 @@ impl HostService {
                     structured_error: Some(output.clone()),
                 }
             };
-            let _ = crate::session::script_replay_host::ScriptReplayHost::settle_or_drain(
+            if let Err(error) = crate::session::script_replay_host::ScriptReplayHost::settle_or_drain(
                 replay_host,
                 step_id,
                 outcome,
             )
-            .await;
+            .await
+            {
+                row.finish("failed", total_tokens, total_duration);
+                return Err(HostError::Failed(format!(
+                    "failed to durably settle workflow agent step: {error}"
+                )));
+            }
         }
 
         row.finish(

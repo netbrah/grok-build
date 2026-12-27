@@ -494,6 +494,38 @@ impl StepOutcome {
             Self::Interrupted { .. } | Self::RestartLimitExceeded { .. } | Self::Cancelled => true,
         }
     }
+
+    fn canonicalize(&mut self) {
+        if let Self::Failed {
+            structured_error: Some(value),
+            ..
+        } = self
+        {
+            canonicalize_json_value(value);
+        }
+    }
+}
+
+/// Sort all nested JSON object keys so builds with `serde_json/preserve_order`
+/// and default-feature builds emit and verify identical canonical frame bytes.
+fn canonicalize_json_value(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Array(items) => {
+            for item in items {
+                canonicalize_json_value(item);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            let mut entries: Vec<(String, serde_json::Value)> =
+                std::mem::take(map).into_iter().collect();
+            entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+            for (key, mut val) in entries {
+                canonicalize_json_value(&mut val);
+                map.insert(key, val);
+            }
+        }
+        _ => {}
+    }
 }
 
 // A missing error and a recorded JSON null must round-trip separately.
@@ -777,6 +809,18 @@ impl Frame {
                 || parent_step_id.as_ref().is_some_and(StepId::is_empty)
                 || (*detached && parent_step_id.is_none())
                 || !effect.valid()
+                || matches!(
+                    effect,
+                    StepEffect::NestedToolCall { parent_step, .. }
+                        if parent_step_id.as_ref() != Some(parent_step)
+                )
+                || matches!(
+                    effect,
+                    StepEffect::SubagentInvocation {
+                        detached: effect_detached,
+                        ..
+                    } if *detached != *effect_detached
+                )
                 || budget_lease
                     .as_ref()
                     .is_some_and(|lease| lease.lease_id.is_empty())
@@ -859,6 +903,13 @@ impl Frame {
             } if doc_key.is_empty() || *revision == 0 || !payload.valid() => {
                 return Err(FrameError::CorruptFrame);
             }
+            _ => {}
+        }
+        match &mut body.entry {
+            JournalEntryKind::StepDraining {
+                pending_outcome, ..
+            } => pending_outcome.canonicalize(),
+            JournalEntryKind::StepSettled { outcome, .. } => outcome.canonicalize(),
             _ => {}
         }
         let link = body.prev_seg_end_crc32c.take();
@@ -977,13 +1028,36 @@ impl Frame {
 /// An empty segment or interrupted first write contributes no generation.
 /// A complete bad line must never make an orphan look like an empty lease.
 pub fn decode_segment(generation: u64, bytes: &[u8]) -> Result<Vec<Frame>, FrameError> {
-    if bytes.len() > SEGMENT_LIMIT {
+    decode_segment_until(generation, bytes, None)
+}
+
+/// Decode a segment, optionally stopping immediately once `accepted_through_seq`
+/// is reached so trailing late or corrupt bytes after a sealed cut are never inspected.
+pub fn decode_segment_until(
+    generation: u64,
+    bytes: &[u8],
+    accepted_through_seq: Option<u64>,
+) -> Result<Vec<Frame>, FrameError> {
+    if accepted_through_seq.is_none() && bytes.len() > SEGMENT_LIMIT {
         return Err(FrameError::TooLarge);
     }
     let mut frames = Vec::new();
+    let mut accepted_bytes = 0usize;
     for line in bytes.split_inclusive(|&b| b == b'\n') {
         match Frame::decode(line) {
-            Ok(frame) if frame.generation() == generation => frames.push(frame),
+            Ok(frame) if frame.generation() == generation => {
+                accepted_bytes = accepted_bytes
+                    .checked_add(line.len())
+                    .ok_or(FrameError::TooLarge)?;
+                if accepted_bytes > SEGMENT_LIMIT {
+                    return Err(FrameError::TooLarge);
+                }
+                let seq = frame.seq();
+                frames.push(frame);
+                if accepted_through_seq.is_some_and(|cut| seq >= cut) {
+                    break;
+                }
+            }
             Ok(_) => return Err(FrameError::CorruptFrame),
             Err(FrameError::TornTail) => break,
             Err(error) => return Err(error),
@@ -1407,5 +1481,135 @@ mod tests {
             .accept(&Frame::decode(next.encode()).unwrap())
             .unwrap();
         assert_eq!(cursor, reader);
+    }
+
+    #[test]
+    fn structured_error_canonicalizes_nested_json_keys_deterministically() {
+        // Construct an object with keys inserted in non-alphabetical order (z before a),
+        // including nested objects inside arrays, so preserve_order and default builds agree (F32).
+        let mut inner = serde_json::Map::new();
+        inner.insert("z_nested".into(), serde_json::json!(2));
+        inner.insert("a_nested".into(), serde_json::json!(1));
+        let mut outer = serde_json::Map::new();
+        outer.insert("z_top".into(), serde_json::Value::Array(vec![serde_json::Value::Object(inner)]));
+        outer.insert("a_top".into(), serde_json::json!("ok"));
+
+        let frame = Frame::new(
+            1,
+            2,
+            StepSettled {
+                step_id: StepId::from("s-err"),
+                outcome: StepOutcome::Failed {
+                    code: "E_TEST".into(),
+                    message: "boom".into(),
+                    structured_error: Some(serde_json::Value::Object(outer)),
+                },
+            },
+        )
+        .unwrap();
+        let encoded = std::str::from_utf8(frame.encode()).unwrap();
+        let pos_a_top = encoded.find("\"a_top\"").unwrap();
+        let pos_z_top = encoded.find("\"z_top\"").unwrap();
+        assert!(pos_a_top < pos_z_top, "expected sorted top keys: {encoded}");
+        let pos_a_nested = encoded.find("\"a_nested\"").unwrap();
+        let pos_z_nested = encoded.find("\"z_nested\"").unwrap();
+        assert!(
+            pos_a_nested < pos_z_nested,
+            "expected sorted nested keys: {encoded}"
+        );
+        assert_eq!(Frame::decode(frame.encode()).unwrap(), frame);
+    }
+
+    #[test]
+    fn step_intended_rejects_conflicting_parent_and_detachment_fields() {
+        // R05: NestedToolCall.parent_step must match envelope parent_step_id.
+        let nested_missing_parent = Frame::new(
+            1,
+            2,
+            StepIntended {
+                step_id: StepId::from("c1"),
+                turn_id: 1,
+                parent_step_id: None,
+                detached: false,
+                effect: StepEffect::NestedToolCall {
+                    parent_step: StepId::from("p1"),
+                    key: "k".into(),
+                    tool_name: "read".into(),
+                },
+                replay: ReplayPolicy::Never,
+                budget_lease: None,
+                args: Payload::new(b"{}"),
+            },
+        );
+        assert_eq!(nested_missing_parent, Err(FrameError::CorruptFrame));
+
+        let nested_wrong_parent = Frame::new(
+            1,
+            2,
+            StepIntended {
+                step_id: StepId::from("c1"),
+                turn_id: 1,
+                parent_step_id: Some(StepId::from("q")),
+                detached: false,
+                effect: StepEffect::NestedToolCall {
+                    parent_step: StepId::from("p1"),
+                    key: "k".into(),
+                    tool_name: "read".into(),
+                },
+                replay: ReplayPolicy::Never,
+                budget_lease: None,
+                args: Payload::new(b"{}"),
+            },
+        );
+        assert_eq!(nested_wrong_parent, Err(FrameError::CorruptFrame));
+
+        // R05: SubagentInvocation.detached must match envelope detached.
+        let subagent_mismatch = Frame::new(
+            1,
+            2,
+            StepIntended {
+                step_id: StepId::from("c2"),
+                turn_id: 1,
+                parent_step_id: Some(StepId::from("p1")),
+                detached: true,
+                effect: StepEffect::SubagentInvocation {
+                    child_session_id: "child-1".into(),
+                    detached: false,
+                },
+                replay: ReplayPolicy::Never,
+                budget_lease: None,
+                args: Payload::new(b"{}"),
+            },
+        );
+        assert_eq!(subagent_mismatch, Err(FrameError::CorruptFrame));
+    }
+
+    #[test]
+    fn decode_segment_until_stops_at_sealed_cut_and_ignores_corrupt_late_frames() {
+        // F06 / P1-6: Corrupt line after accepted_through_seq is ignored; corrupt line before cut fails.
+        let f1 = Frame::new(1, 1, open()).unwrap();
+        let f2 = Frame::new(1, 2, open()).unwrap();
+        let mut corrupt = Frame::new(1, 3, open()).unwrap().encode().to_vec();
+        // Flip a byte in the JSON payload of f3 so CRC fails while keeping newline intact.
+        let flip = corrupt.len() - 4;
+        corrupt[flip] ^= 0x01;
+
+        let mut seg = Vec::new();
+        seg.extend_from_slice(f1.encode());
+        seg.extend_from_slice(f2.encode());
+        seg.extend_from_slice(&corrupt);
+
+        // Unbounded decode_segment rejects the bad-CRC tail.
+        assert_eq!(decode_segment(1, &seg), Err(FrameError::ChecksumMismatch));
+        // Bounded decode_segment_until(Some(2)) stops right at seq=2 and recovers cleanly.
+        assert_eq!(
+            decode_segment_until(1, &seg, Some(2)).unwrap(),
+            vec![f1.clone(), f2.clone()]
+        );
+        // If corruption is within the cut (cut=3), it is still rejected.
+        assert_eq!(
+            decode_segment_until(1, &seg, Some(3)),
+            Err(FrameError::ChecksumMismatch)
+        );
     }
 }

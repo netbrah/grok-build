@@ -12,6 +12,13 @@ use xai_grok_sampling_types::ConversationItem;
 
 use crate::commands::{StrictAppendAck, StrictAppendError};
 
+/// A tool answer stays revocable until the writer admits its referencing frame.
+pub trait ToolResultFence: Send + Sync + std::fmt::Debug {
+    fn is_current(&self) -> bool;
+}
+
+pub type AttemptFence = Option<Box<dyn ToolResultFence>>;
+
 /// One replacement and all of its replay data share a durable receipt.
 pub struct CompactionCommit {
     /// Re-evaluated after mailbox waits, immediately before durable admission.
@@ -69,7 +76,13 @@ pub trait ChatPersistence: Send + 'static {
     fn persist_attempt_and_ack(
         &mut self,
         items: &[ConversationItem],
+        fence: AttemptFence,
     ) -> oneshot::Receiver<io::Result<()>> {
+        if fence.is_some_and(|ticket| !ticket.is_current()) {
+            let (send, receive) = oneshot::channel();
+            let _ = send.send(Err(io::ErrorKind::Interrupted.into()));
+            return receive;
+        }
         for item in items {
             self.persist_message(item);
         }

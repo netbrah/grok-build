@@ -2167,12 +2167,33 @@ async fn send_tool_call(
     on_sent: impl FnOnce(&rmcp::model::RequestId),
 ) -> Result<rmcp::model::CallToolResponse, ServiceError> {
     use rmcp::model::{CallToolRequest, CallToolResponse, ClientRequest, ServerResult};
+    let response = send_request(
+        service,
+        ClientRequest::CallToolRequest(CallToolRequest::new(params)),
+        timeout,
+        on_sent,
+    )
+    .await?;
+    match response {
+        ServerResult::CallToolResult(result) => Ok(CallToolResponse::Complete(result)),
+        ServerResult::InputRequiredResult(result) => Ok(CallToolResponse::InputRequired(result)),
+        ServerResult::CreateTaskResult(result) => Ok(CallToolResponse::Task(result)),
+        _ => Err(ServiceError::UnexpectedResponse),
+    }
+}
+
+async fn send_request(
+    service: &McpService,
+    request: rmcp::model::ClientRequest,
+    timeout: Option<std::time::Duration>,
+    on_sent: impl FnOnce(&rmcp::model::RequestId),
+) -> Result<rmcp::model::ServerResult, ServiceError> {
     use rmcp::service::PeerRequestOptions;
 
     let handle = service
         .peer()
         .send_cancellable_request(
-            ClientRequest::CallToolRequest(CallToolRequest::new(params)),
+            request,
             timeout.map_or_else(
                 PeerRequestOptions::no_options,
                 PeerRequestOptions::with_timeout,
@@ -2187,12 +2208,7 @@ async fn send_tool_call(
     let response = handle.await_response().await;
     // Settled either way; a cancel now would be noise.
     guard.request_id = None;
-    match response? {
-        ServerResult::CallToolResult(result) => Ok(CallToolResponse::Complete(result)),
-        ServerResult::InputRequiredResult(result) => Ok(CallToolResponse::InputRequired(result)),
-        ServerResult::CreateTaskResult(result) => Ok(CallToolResponse::Task(result)),
-        _ => Err(ServiceError::UnexpectedResponse),
-    }
+    response
 }
 
 /// Sends `notifications/cancelled` for an in-flight request when its future is dropped before
@@ -4630,6 +4646,22 @@ impl McpClient {
         Ok(registrations)
     }
 
+    async fn send_direct_request(
+        &self,
+        message: rmcp::model::ClientRequest,
+        inbox: Option<crate::elicitation::ElicitationInbox>,
+    ) -> Result<rmcp::model::ServerResult, McpError> {
+        let service = self.ensure_initialized().await?;
+        let service_id = service.service().service_id;
+        let request = self.request_tracker.begin_request(inbox);
+        request.begin_send(service_id);
+        Ok(request
+            .scope(send_request(&service, message, None, |id| {
+                request.bind_send(service_id, id)
+            }))
+            .await?)
+    }
+
     /// Call a tool directly on the MCP server (for testing/debugging).
     pub async fn call_tool(
         &self,
@@ -4637,12 +4669,14 @@ impl McpClient {
         arguments: serde_json::Value,
         inbox: Option<crate::elicitation::ElicitationInbox>,
     ) -> Result<rmcp::model::CallToolResult, McpError> {
-        let mcp_service = self.ensure_initialized().await?;
-        let request = self.request_tracker.begin_request(inbox);
+        use rmcp::model::{CallToolRequest, ClientRequest, ServerResult};
         let mut params = CallToolRequestParams::new(tool_name.to_string());
         params.arguments = arguments.as_object().cloned();
-        let result = request.scope(mcp_service.call_tool(params)).await?;
-        Ok(result)
+        let message = ClientRequest::CallToolRequest(CallToolRequest::new(params));
+        match self.send_direct_request(message, inbox).await? {
+            ServerResult::CallToolResult(result) => Ok(result),
+            _ => Err(ServiceError::UnexpectedResponse.into()),
+        }
     }
 
     pub async fn read_resource(
@@ -4650,9 +4684,12 @@ impl McpClient {
         params: rmcp::model::ReadResourceRequestParams,
         inbox: Option<crate::elicitation::ElicitationInbox>,
     ) -> Result<rmcp::model::ReadResourceResult, McpError> {
-        let service = self.ensure_initialized().await?;
-        let request = self.request_tracker.begin_request(inbox);
-        Ok(request.scope(service.read_resource(params)).await?)
+        use rmcp::model::{ClientRequest, ReadResourceRequest, ServerResult};
+        let message = ClientRequest::ReadResourceRequest(ReadResourceRequest::new(params));
+        match self.send_direct_request(message, inbox).await? {
+            ServerResult::ReadResourceResult(result) => Ok(result),
+            _ => Err(ServiceError::UnexpectedResponse.into()),
+        }
     }
 }
 

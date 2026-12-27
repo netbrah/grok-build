@@ -893,16 +893,16 @@ pub fn spawn_permission_manager_with_pin(
                         _ => None,
                     };
                     if capability_ceiling.is_some_and(|c| !c.allow_mutations)
-                        && (matches!(
+                        && !matches!(
                             &access,
-                            AccessKind::Edit(_)
-                                | AccessKind::TeamCoordination { .. }
-                                | AccessKind::AgentMessage { .. }
-                        ) || matches!(&access, AccessKind::Tool(name) if name == "apply_patch")
-                            || (matches!(&access, AccessKind::Bash(_))
-                                && !bash_evaluation
-                                    .as_ref()
-                                    .is_some_and(BashEvaluation::is_read_only)))
+                            AccessKind::Read(_)
+                                | AccessKind::Grep { .. }
+                                | AccessKind::WebSearch(_)
+                                | AccessKind::WebFetch(_)
+                        )
+                        && !bash_evaluation
+                            .as_ref()
+                            .is_some_and(BashEvaluation::is_read_only)
                     {
                         tracing::info!(
                             tool = %tool_name,
@@ -1612,34 +1612,40 @@ pub fn spawn_permission_manager_with_pin(
                         }),
                         (None, None) => None,
                     };
+                    // The actor and its store are shared with the parent and siblings.
+                    let child_prompt =
+                        subagent_attribution.is_some() || capability_ceiling.is_some();
                     let prompt_outcome = tokio::select! {
-                        outcome = prompter.request(
+                        outcome = prompter.request_scoped(
                             &access,
                             &tool_call_update,
                             protected_edit,
                             hook_ask.as_ref(),
                             subagent_attribution.as_ref(),
+                            child_prompt,
                         ) => outcome,
                         _ = respond_to.closed() => PromptOutcome::Cancelled,
                     };
-                    // A subagent message, team-coordination op, or plain tool has no grant store: every "always" answer holds for this call only.
-                    let prompt_outcome = match (&access, prompt_outcome) {
-                        (
+                    // Enforce the scope even if a client sends an unoffered persistent answer.
+                    let once_only = child_prompt
+                        || matches!(
+                            &access,
                             AccessKind::AgentMessage { .. }
-                            | AccessKind::TeamCoordination { .. }
-                            | AccessKind::Tool(_),
-                            outcome,
-                        ) if prompt_outcome_allows(&outcome) => PromptOutcome::AllowOnce,
-                        (
-                            AccessKind::AgentMessage { .. }
-                            | AccessKind::TeamCoordination { .. }
-                            | AccessKind::Tool(_),
+                                | AccessKind::TeamCoordination { .. }
+                                | AccessKind::Tool(_)
+                        );
+                    let prompt_outcome = match prompt_outcome {
+                        outcome if once_only && prompt_outcome_allows(&outcome) => {
+                            PromptOutcome::AllowOnce
+                        }
+                        PromptOutcome::RejectAlwaysBashCommand(_)
+                        | PromptOutcome::RejectAlwaysMcpTool(_)
+                        | PromptOutcome::RejectAlwaysDomain(_)
+                            if once_only =>
+                        {
                             PromptOutcome::RejectOnce
-                            | PromptOutcome::RejectAlwaysBashCommand(_)
-                            | PromptOutcome::RejectAlwaysMcpTool(_)
-                            | PromptOutcome::RejectAlwaysDomain(_),
-                        ) => PromptOutcome::RejectOnce,
-                        (_, outcome) => outcome,
+                        }
+                        outcome => outcome,
                     };
                     let recorded = record_prompt_outcome(&mut state, &access, &prompt_outcome);
                     if recorded.is_some() {
@@ -8152,6 +8158,139 @@ mod tests {
                     1,
                     "interactive Block on a dangerous cmd must prompt, not silent-allow"
                 );
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn plan_child_cannot_use_granted_mcp_or_schedule_changes() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let tmp = tempfile::tempdir().unwrap();
+                let cwd = AbsPathBuf::new(tmp.path().to_path_buf()).unwrap();
+                let transport = fake_hub(serde_json::json!({"outcome": "always_approve"}));
+                let (parent, _events) = test_manager_with_hub(&cwd, transport.clone());
+                let write = AccessKind::MCPTool {
+                    name: "linear__create".into(),
+                    input: serde_json::Value::Null,
+                };
+                for _ in 0..2 {
+                    assert_eq!(
+                        decide(&parent, write.clone(), tool_call()).await,
+                        Decision::Allow
+                    );
+                }
+                let child = parent.with_ceiling(PermissionCapabilities::plan_only());
+                for access in [
+                    write,
+                    AccessKind::Tool("scheduler_create".into()),
+                    AccessKind::Tool("scheduler_delete".into()),
+                    AccessKind::Tool("unknown".into()),
+                ] {
+                    assert!(matches!(
+                        decide(&child, access, tool_call()).await,
+                        Decision::PolicyDeny(_)
+                    ));
+                }
+                assert_eq!(transport.seen.lock().unwrap().len(), 1);
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn child_always_answers_cannot_change_shared_grants() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                for outcome in ["always_approve", "always_reject"] {
+                    let tmp = tempfile::tempdir().unwrap();
+                    let cwd = AbsPathBuf::new(tmp.path().to_path_buf()).unwrap();
+                    let transport = fake_hub(serde_json::json!({
+                        "outcome": outcome, "scope": {"kind":"tool_scope"}
+                    }));
+                    let (parent, _events) = test_manager_with_hub(&cwd, transport.clone());
+                    let child = parent.with_ceiling(PermissionCapabilities::default_ask());
+                    let access = AccessKind::MCPTool {
+                        name: "linear__create".into(),
+                        input: serde_json::Value::Null,
+                    };
+                    let answer = decide(&child, access.clone(), tool_call()).await;
+                    assert_eq!(
+                        matches!(answer, Decision::Allow),
+                        outcome == "always_approve"
+                    );
+                    let sibling = parent.with_ceiling(PermissionCapabilities::dont_ask());
+                    assert_ne!(
+                        decide(&sibling, access.clone(), tool_call()).await,
+                        Decision::Allow
+                    );
+                    let _ = decide(&parent, access, tool_call()).await;
+                    let seen = transport.seen.lock().unwrap();
+                    assert_eq!(seen.len(), 2, "parent must still prompt after {outcome}");
+                    assert_eq!(seen[0]["tool_approval_policy"], "always_prompt");
+                }
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn child_prompt_options_exclude_session_edits_and_always_approve() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let tmp = tempfile::tempdir().unwrap();
+                let cwd = AbsPathBuf::new(tmp.path().to_path_buf()).unwrap();
+                let client = RecordingClient::default();
+                let prompts = client.prompts.clone();
+                let (parent, _events) =
+                    manager_with_recording_client(&cwd, None, client, ClientType::GrokPager);
+                let child = parent.with_ceiling(PermissionCapabilities::default_ask());
+                let _ = decide(&child, AccessKind::Edit("file.rs".into()), tool_call()).await;
+                let _ = parent
+                    .request(PermissionRequest {
+                        subagent_type: Some("reviewer".into()),
+                        ..PermissionRequest::new(
+                            AccessKind::Bash("curl https://example.com".into()),
+                            tool_call(),
+                        )
+                    })
+                    .await;
+                assert_eq!(prompts.borrow().len(), 2);
+                for prompt in prompts.borrow().iter() {
+                    let ids: Vec<_> = prompt
+                        .options
+                        .iter()
+                        .map(|o| o.option_id.0.as_ref())
+                        .collect();
+                    assert_eq!(ids, ["allow-once", "reject-once"]);
+                }
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn plan_bash_request_intersects_the_child_dont_ask_ceiling() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let tmp = tempfile::tempdir().unwrap();
+                let cwd = AbsPathBuf::new(tmp.path().to_path_buf()).unwrap();
+                let client = RecordingClient::default();
+                let prompts = client.prompts.clone();
+                let (parent, _events) =
+                    manager_with_recording_client(&cwd, None, client, ClientType::GrokPager);
+                let child = parent.with_ceiling(PermissionCapabilities::dont_ask());
+                for command in ["ls", "echo hi > file"] {
+                    let resolution = child
+                        .request(PermissionRequest {
+                            capability_ceiling: Some(PermissionCapabilities::plan_only()),
+                            require_prompt: true,
+                            ..PermissionRequest::new(AccessKind::Bash(command.into()), tool_call())
+                        })
+                        .await;
+                    assert!(
+                        matches!(resolution.decision, Decision::PolicyDeny(_)),
+                        "{command}"
+                    );
+                }
+                assert!(prompts.borrow().is_empty());
             })
             .await;
     }

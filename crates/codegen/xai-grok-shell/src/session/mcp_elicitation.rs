@@ -32,10 +32,17 @@ pub(crate) fn spawn_elicitation_coordinator(
     gateway: GatewaySender,
     pending_target: PendingInteractionTarget,
     non_interactive: Rc<Cell<bool>>,
+    ceiling: Option<xai_grok_workspace::permission::types::PermissionCapabilities>,
 ) -> ElicitationCoordinatorGuard {
     let inbox = job_rx.clone();
     let task = tokio::task::spawn_local(async move {
         while let Some(job) = job_rx.recv().await {
+            if ceiling.is_some_and(|caps| !caps.allow_prompt) {
+                let _ = job
+                    .response_tx
+                    .send(xai_grok_mcp::elicitation::decline_result());
+                continue;
+            }
             handle_one_job(job, &gateway, &pending_target, non_interactive.get()).await;
         }
     });
@@ -111,18 +118,18 @@ async fn handle_one_job(
         response = gateway.ext_method(ext_request) => match response {
             Ok(raw) => {
                 let bytes = raw.0.get().as_bytes().to_vec();
-                let parsed = match serde_json::from_str::<McpElicitExtResponse>(raw.0.get()) {
-                    Ok(typed) => elicit_result_from_wire(&typed),
+                match serde_json::from_str::<McpElicitExtResponse>(raw.0.get()) {
+                    Ok(typed) => (elicit_result_from_wire(&typed), Some(bytes)),
                     Err(e) => {
                         tracing::error!(
                             server = %server_name,
                             error = %e,
                             "malformed mcp elicit response; cancelling"
                         );
-                        cancel_result()
+                        // R20: Do not settle Succeeded on malformed replies.
+                        (cancel_result(), None)
                     }
-                };
-                (parsed, Some(bytes))
+                }
             }
             Err(e) => {
                 tracing::warn!(
@@ -214,6 +221,47 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn dont_ask_child_declines_elicitation_without_prompting_interactive_parent() {
+        use xai_grok_mcp::elicitation::WireElicitFields;
+        use xai_grok_workspace::permission::types::PermissionCapabilities;
+
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (gw_tx, mut gw_rx) = tokio::sync::mpsc::unbounded_channel();
+                let target = PendingInteractionTarget::for_child(
+                    Default::default(),
+                    acp::SessionId::new("parent-root"),
+                    "child".to_owned(),
+                );
+                let inbox = ElicitationInbox::new();
+                let _coordinator = spawn_elicitation_coordinator(
+                    inbox.clone(),
+                    GatewaySender::new(gw_tx),
+                    target,
+                    Rc::new(Cell::new(false)),
+                    Some(PermissionCapabilities::dont_ask()),
+                );
+                let (response_tx, response_rx) = tokio::sync::oneshot::channel();
+                inbox
+                    .push(ElicitationJob {
+                        server_name: "demo".into(),
+                        fields: WireElicitFields {
+                            message: "Provide input".into(),
+                            mode: McpElicitModeFields::Form { requested_schema: None },
+                        },
+                        response_tx,
+                    })
+                    .unwrap();
+                tokio::select! {
+                    response = response_rx => assert_eq!(response.unwrap().action, ElicitationAction::Decline),
+                    _ = gw_rx.recv() => panic!("child prompted its parent"),
+                }
+                assert!(gw_rx.try_recv().is_err());
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn abandoning_a_child_mcp_elicitation_keeps_the_sibling_pending_on_the_parent() {
         use crate::extensions::notification::{SessionNotification, SessionUpdate};
         use std::collections::HashMap;
@@ -241,6 +289,7 @@ mod tests {
                         GatewaySender::new(gw_tx.clone()),
                         target,
                         Rc::new(Cell::new(false)),
+                        None,
                     );
                     let (response_tx, response_rx) = tokio::sync::oneshot::channel();
                     inbox

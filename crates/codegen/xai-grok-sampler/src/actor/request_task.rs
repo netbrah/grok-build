@@ -155,7 +155,7 @@ pub(crate) async fn run_request_task(
     let doom_policy = config.doom_loop_recovery;
     let doom_max_retries = doom_policy.map_or(0, |p| p.max_retries);
     let mut doom_retry_count: u32 = 0;
-    let output_observed = Arc::new(AtomicBool::new(false));
+    let mut output_observed = false;
 
     loop {
         sampling_span.record(
@@ -194,7 +194,7 @@ pub(crate) async fn run_request_task(
 
         // Once the resample budget is spent, the attempt runs with the abort disarmed so it can complete and be accepted as-is
         let doom_check = doom_policy.filter(|_| doom_retry_count < doom_max_retries);
-        let status = client.track_attempt_status();
+        let attempt = client.track_attempt_status();
         let route = client.replay_affinity(&request);
         client.track_prefix(&request, &route, watermark, &cancel_token);
         let sample = crate::cache_monitor::PromptCacheBreakMonitor::capture(&request, &route);
@@ -203,6 +203,7 @@ pub(crate) async fn run_request_task(
             _ = cancel_token.cancelled() => None,
             permit = crate::cache_monitor::PromptCacheFanout::join(&request, &route) => Some(permit),
         };
+        let attempt_output_observed = Arc::new(AtomicBool::new(false));
         let send = run_one_attempt(
             &client,
             request.clone(),
@@ -211,7 +212,7 @@ pub(crate) async fn run_request_task(
             &event_tx,
             &cancel_token,
             doom_check,
-            Arc::clone(&output_observed),
+            Arc::clone(&attempt_output_observed),
             &mut d_anchor,
             ws_session.as_ref(),
             &mut ws_budget,
@@ -222,12 +223,15 @@ pub(crate) async fn run_request_task(
             None => send.await,
         };
 
-        let effective_max_retries =
-            if retry_policy.retry_only_before_output && output_observed.load(Ordering::Acquire) {
-                0
-            } else {
-                max_retries
-            };
+        let attempt_output = attempt_output_observed.load(Ordering::Acquire);
+        output_observed |= attempt_output;
+        let effective_max_retries = if (retry_policy.retry_only_before_output && output_observed)
+            || (attempt.websocket.load(Ordering::Relaxed) && attempt_output)
+        {
+            0
+        } else {
+            max_retries
+        };
 
         // HTTP rejections and typed in-stream errors take the same terminal
         // path as provider stop reasons, before auth or payload recovery.
@@ -283,7 +287,7 @@ pub(crate) async fn run_request_task(
                             head: request.items.len() as u64,
                             binding: &actual,
                         },
-                        status.load(Ordering::Relaxed),
+                        attempt.status_code.load(Ordering::Relaxed),
                         RetryTerminal::Completed,
                         &mut accepted,
                     );
@@ -333,7 +337,7 @@ pub(crate) async fn run_request_task(
                 HistoryProjector::stamp(&mut response.items, &actual, watermark, &accepted);
                 if let Some((expected, image)) = image_retry
                     && !cancel_token.is_cancelled()
-                    && status.load(Ordering::Relaxed) == 200
+                    && attempt.status_code.load(Ordering::Relaxed) == 200
                     && matches!(
                         response.stop_reason,
                         Some(StopReason::Stop | StopReason::ToolCalls)
@@ -421,9 +425,7 @@ pub(crate) async fn run_request_task(
                 if let SamplingError::DoomLoopDetected { .. } = &error {
                     // Callers that opted into `retry_only_before_output` cannot retract text already handed to them
                     // A resample would leave the poisoned prefix in the accepted output, so fail the request instead
-                    if retry_policy.retry_only_before_output
-                        && output_observed.load(Ordering::Acquire)
-                    {
+                    if retry_policy.retry_only_before_output && output_observed {
                         let terminal_event_queued = emit_failed(&event_tx, &request_id, &error);
                         send_completion(
                             &mut completion,
@@ -1366,6 +1368,123 @@ mod tests {
     use futures_util::stream;
     use reqwest::StatusCode;
     use xai_grok_sampling_types::ApiErrorCode;
+
+    async fn run_responses_turn(
+        base_url: String,
+        session: WsResponsesSession,
+    ) -> Vec<SamplingEvent> {
+        let config = SamplerConfig {
+            base_url,
+            model: "gpt-5.4".into(),
+            api_key: Some("test-key".into()),
+            api_backend: ApiBackend::Responses,
+            max_retries: Some(2),
+            max_completion_tokens: Some(1024),
+            ws_config: crate::config::ResponsesWsConfig {
+                enabled: true,
+                max_ws_creates_per_turn: 2,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            run_request_task(
+                RequestId::from("retry"),
+                ConversationRequest {
+                    model: Some(config.model.clone()),
+                    items: vec![xai_grok_sampling_types::ConversationItem::user("question")],
+                    ..Default::default()
+                },
+                config,
+                RetryPolicy::default(),
+                tx,
+                CancellationToken::new(),
+                None,
+                None,
+                Some(session),
+            ),
+        )
+        .await
+        .unwrap();
+        std::iter::from_fn(|| rx.try_recv().ok()).collect()
+    }
+
+    const PARTIAL_DELTA: &str = r#"{"type":"response.output_text.delta","sequence_number":1,"item_id":"msg_1","output_index":0,"content_index":0,"delta":"partial","logprobs":[]}"#;
+
+    #[tokio::test]
+    async fn ws_output_then_transient_error_never_resends_create_or_http() {
+        use futures_util::SinkExt;
+        use tokio_tungstenite::tungstenite::Message;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let session = WsResponsesSession::for_loopback_test();
+        let task = tokio::spawn(run_responses_turn(base, session));
+        let (tcp, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+        let create = ws.next().await.unwrap().unwrap().into_text().unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&create).unwrap()["type"],
+            "response.create"
+        );
+        ws.send(Message::Text(PARTIAL_DELTA.into())).await.unwrap();
+        ws.send(Message::Text(r#"{"type":"error","status":503,"error":{"code":"server_error","message":"unavailable"}}"#.into())).await.unwrap();
+        let events = tokio::select! {
+            events = task => events.unwrap(),
+            _ = listener.accept() => panic!("second connection after WS output"),
+        };
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, SamplingEvent::ChannelToken { .. }))
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, SamplingEvent::Retrying { .. }))
+        );
+        assert!(
+            matches!(events.last(), Some(SamplingEvent::Failed { error, .. }) if error.status_code == Some(503))
+        );
+    }
+
+    #[tokio::test]
+    async fn disabled_ws_does_not_block_post_output_sse_retry() {
+        use xai_grok_test_support::{MockInferenceServer, ScriptedResponse, SseEvent};
+        let server = MockInferenceServer::start().await.unwrap();
+        let session = WsResponsesSession::for_loopback_test();
+        session.disable_for_session("test").await;
+        server.enqueue_response(
+            "/v1/responses",
+            ScriptedResponse::sse(vec![
+                SseEvent::data(PARTIAL_DELTA),
+                SseEvent::data(
+                    r#"{"type":"error","error":{"type":"overloaded_error","message":"busy"}}"#,
+                ),
+            ]),
+        );
+        server.enqueue_response(
+            "/v1/responses",
+            ScriptedResponse::json(
+                400,
+                serde_json::json!({"error":{"message":"second attempt"}}),
+            ),
+        );
+        let events = run_responses_turn(server.url(), session).await;
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, SamplingEvent::ChannelToken { .. }))
+        );
+        assert_eq!(server.requests().len(), 2, "{events:?}");
+        assert!(
+            matches!(events.last(), Some(SamplingEvent::Failed { error, .. }) if error.status_code == Some(400))
+        );
+    }
 
     #[test]
     fn incomplete_turn_survives_info_synthesis_clone() {

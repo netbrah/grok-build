@@ -289,7 +289,7 @@ pub enum ChatStateCommand {
     AcceptToolResult {
         item: ConversationItem,
         position: ToolCallPosition,
-        stop: tokio_util::sync::CancellationToken,
+        stop: Box<dyn crate::persistence::ToolResultFence>,
         reply: oneshot::Sender<std::io::Result<bool>>,
     },
 

@@ -310,3 +310,35 @@ fn idle_session_removal_collects_journal_blobs_without_removing_live_data() {
             .is_file()
     );
 }
+
+#[test]
+fn journal_segment_mtime_prevents_stale_expiration() {
+    let tmp = TempDir::new().unwrap();
+    // F18: summary.json is old (40 days), but journal/00000001.seg was written today.
+    let active_v2 = write_session(tmp.path(), "cwd", "active-v2", days_ago(40));
+    write(&active_v2.join("journal/00000001.seg"), days_ago(0));
+
+    let stats = sweep(tmp.path(), &no_live());
+    assert_eq!(stats.sessions_removed, 0);
+    assert!(active_v2.exists());
+}
+
+#[test]
+fn expiration_skips_session_while_external_acquire_lock_held() {
+    let tmp = TempDir::new().unwrap();
+    let dir = write_session(tmp.path(), "cwd", "locked-expired", days_ago(40));
+
+    // B1: Hold the cross-process external acquire lock; expiration must skip cleanly.
+    let lock = crate::session::storage::journal_v2::lock_session_dir_for_acquire(&dir)
+        .unwrap()
+        .expect("external lock file should be acquired");
+    let stats_locked = sweep(tmp.path(), &no_live());
+    assert_eq!(stats_locked.sessions_removed, 0);
+    assert!(dir.exists());
+
+    // Once released, expiration removes the stale session and cleans up its lock file.
+    drop(lock);
+    let stats_unlocked = sweep(tmp.path(), &no_live());
+    assert_eq!(stats_unlocked.sessions_removed, 1);
+    assert!(!dir.exists());
+}

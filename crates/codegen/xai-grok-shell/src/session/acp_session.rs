@@ -279,7 +279,7 @@ pub use recap::SIDE_QUESTION_INSTRUCTION;
 #[path = "acp_session_impl/background_tasks.rs"]
 mod background_tasks;
 #[path = "acp_session_impl/run_loop.rs"]
-mod run_loop;
+pub(in crate::session) mod run_loop;
 use run_loop::*;
 #[path = "acp_session_impl/spawn.rs"]
 mod spawn;
@@ -752,6 +752,14 @@ impl StreamApplySpan {
         self.region.close();
     }
 }
+/// Worker time-limit reminder deferred until the next safe turn boundary so it
+/// never pushes a user message mid-tool-round (F4).
+#[derive(Debug, Clone)]
+pub(crate) struct PendingWorkerTimeReminder {
+    pub(crate) subagent_id: String,
+    pub(crate) deadline: tokio::time::Instant,
+    pub(crate) stopped: tokio_util::sync::CancellationToken,
+}
 pub(crate) struct SessionActor {
     pub(crate) switches: model_switch::SwitchCoordinator,
     /// Git/jj working-tree root for templated first-message prefixes, if any.
@@ -811,6 +819,8 @@ pub(crate) struct SessionActor {
     pub(crate) pending_native_agent_messages: std::sync::Mutex<
         Vec<xai_grok_sampling_types::conversation::ConversationItem>,
     >,
+    /// Worker time reminders buffered mid-turn until the next safe turn boundary (F4).
+    pub(crate) pending_worker_time_reminders: parking_lot::Mutex<Vec<PendingWorkerTimeReminder>>,
     pub(crate) active_work: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     pub(crate) unattributed_background_usage: std::sync::atomic::AtomicBool,
     /// Open blocking reverse-requests (permission / question / plan-approval), keyed by `tool_call_id`.

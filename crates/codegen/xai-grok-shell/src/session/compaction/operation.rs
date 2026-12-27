@@ -1,5 +1,5 @@
 use super::*;
-use crate::session::compaction_config::StopTicket;
+use crate::session::compaction_config::{PrefiredNote, StopTicket};
 use xai_chat_state::persistence::{CompactionChange, CompactionCommit, SummaryCommit};
 use xai_grok_sampling_types::{HistoryProjector, ReplayAffinity, ReplayPlan};
 use xai_grok_session_kernel::compaction::CompactionCommitted;
@@ -15,6 +15,7 @@ pub(crate) struct CompactionPin {
     pub(super) stop: StopTicket,
     inventory: Arc<xai_grok_tools::contract::ToolInventory>,
     pub(super) prefix_binding: u64,
+    pub(super) prefired: Option<PrefiredNote>,
 }
 
 impl SessionActor {
@@ -35,6 +36,7 @@ impl SessionActor {
             stop,
             inventory,
             prefix_binding,
+            prefired: None,
         })
     }
 
@@ -52,17 +54,44 @@ impl SessionActor {
     pub(crate) async fn run_prefire_pinned(
         self: &Arc<Self>,
         pin: Option<CompactionPin>,
-    ) -> Result<(), acp::Error> {
+    ) -> Result<PrefiredNote, acp::Error> {
         let pin = pin.ok_or_else(Self::unacked_compaction_error)?;
-        let context_window = pin.turn.binding.config.context_window.get();
-        let tokens_used = self.chat_state_handle.get_estimated_total_tokens().await;
-        let trigger = AutoCompactTriggerInfo {
-            tokens_used,
-            context_window,
-            reason_override: None,
-            percentage: xai_token_estimation::usage_percentage_u8(tokens_used, context_window),
+        pin.check(self).await?;
+        let split = pin
+            .branch
+            .split(&pin.items)
+            .map_err(|_| Self::unacked_compaction_error())?;
+        let older = &pin.items[..split];
+        let mut binding = pin.turn.binding.clone();
+        let tools = self.prepare_compaction_tool_surface(&binding).await?;
+        let tool_tokens = xai_chat_state::estimate_tool_specs_tokens(&tools.tools);
+        let client = self
+            .prepare_chat_completion_from_binding(&mut binding, false)
+            .await?;
+        let mut passes = passes::Passes {
+            actor: self,
+            pin: &pin,
+            client: pin.guard_client(self.chat_state_handle.clone(), client),
+            tools,
+            tool_tokens,
+            prompt: build_compaction_prompt(self.goal_compaction_user_context().as_deref(), false),
+            attempts: 0,
+            overflows: 0,
+            lossy: false,
         };
-        self.run_auto_pinned(trigger, false, Some(pin)).await
+        let content = passes
+            .older_note(older)
+            .await
+            .map_err(CompactFailure::into_acp_error)?;
+        Ok(PrefiredNote {
+            head: pin.turn.head,
+            prefix: fingerprint_prefix(older),
+            binding: pin.prefix_binding,
+            generation: pin.stop.generation(),
+            inventory: Arc::downgrade(&pin.inventory),
+            prompt: passes.prompt,
+            content,
+        })
     }
 
     pub(crate) async fn run_compact_only(
@@ -70,21 +99,52 @@ impl SessionActor {
         trigger: AutoCompactTriggerInfo,
         lossy: bool,
     ) -> Result<(), acp::Error> {
-        let ticket = self.compaction.cancel.ticket();
-        if let Some(handle) = self.compaction.prefire.take_handle() {
-            let token = ticket.token();
-            return tokio::select! {
-                biased;
-                _ = token.cancelled() => Err(CompactFailure::cancelled_error()),
-                result = handle => result.unwrap_or_else(|_| Err(Self::unacked_compaction_error())),
-            };
+        let mut pin = self.pin_compaction().await;
+        if let Some(pin) = &mut pin {
+            let window = pin.turn.binding.config.context_window;
+            if self.compaction.prefire.has_handle()
+                && !lossy
+                && self
+                    .should_auto_compact(trigger.tokens_used, window)
+                    .is_some()
+            {
+                let note = self.compaction.prefire.take_note(&pin.stop).await;
+                pin.check(self).await?;
+                let used = self.chat_state_handle.get_estimated_total_tokens().await;
+                if self.should_auto_compact(used, window).is_some() {
+                    pin.prefired = note;
+                }
+            } else {
+                drop(self.compaction.prefire.take_handle());
+            }
         }
-        self.run_auto_pinned(trigger, lossy, self.pin_compaction().await)
-            .await
+        self.run_auto_pinned(trigger, lossy, pin).await
     }
 }
 
 impl CompactionPin {
+    pub(super) fn cached_older(&self, prompt: &str) -> Option<&PrefiredNote> {
+        let note = self.prefired.as_ref()?;
+        let head = self.turn.head;
+        let cut = note.prefix.len;
+        (note.generation == self.stop.generation()
+            && note.head.branch == head.branch
+            && note.head.install_generation == head.install_generation
+            && note.head.switch_gen == head.switch_gen
+            && note.binding == self.prefix_binding
+            && note.prompt == prompt
+            && note.inventory.ptr_eq(&Arc::downgrade(&self.inventory))
+            && cut < self.items.len()
+            && note.prefix.matches(&self.items[..cut])
+            && xai_grok_session_kernel::compaction::validate_cut(
+                self.items.len() as u64,
+                cut as u64,
+                &self.branch.pairs,
+            )
+            .is_ok())
+        .then_some(note)
+    }
+
     pub(super) async fn check(&self, actor: &SessionActor) -> Result<(), acp::Error> {
         let current = actor.chat_state_handle.capture_turn_snapshot().await;
         if !self.stop.is_current() {

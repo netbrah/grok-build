@@ -43,6 +43,46 @@ pub(super) fn agent_memory_scope_for_mode(
     scope.filter(|_| !mode.is_v2())
 }
 
+/// Apply the permission ceiling even when the independent capability mode is unset.
+fn configure_child_tools(
+    definition: &mut xai_grok_agent::config::AgentDefinition,
+    caps: PermissionCapabilities,
+    agent_memory_scope: Option<xai_grok_agent::config::MemoryScope>,
+    cwd: &Path,
+) {
+    if !caps.allow_mutations {
+        definition.remove_file_edit_tools();
+        // The registry requires scheduler_create, scheduler_delete and scheduler_list together.
+        definition.tool_config.tools.retain(|tool| {
+            !matches!(
+                tool.id.rsplit(':').next(),
+                Some("scheduler_create" | "scheduler_delete" | "scheduler_list" | "use_tool")
+            )
+        });
+        definition.mcp_inheritance = McpInheritance::None;
+        definition.mcp_servers.clear();
+        return;
+    }
+    if let Some(scope) = agent_memory_scope {
+        let memory_tools: Vec<xai_grok_tools::registry::types::ToolConfig> = vec![
+            (&grok_build::ReadFileTool).into(),
+            (&grok_build::SearchReplaceTool).into(),
+            (&opencode::OpenCodeWriteTool).into(),
+        ];
+        for tc in memory_tools {
+            if !definition.tool_config.tools.iter().any(|t| t.id == tc.id) {
+                definition.tool_config.tools.push(tc);
+            }
+        }
+        if let Some(injection) = agent_memory_prompt(scope, &definition.name, cwd) {
+            definition
+                .prompt_body
+                .get_or_insert_default()
+                .push_str(&injection);
+        }
+    }
+}
+
 pub(super) fn agent_memory_prompt(
     scope: xai_grok_agent::config::MemoryScope,
     name: &str,
@@ -776,10 +816,6 @@ pub(crate) async fn run_shell_child(
     }
     definition.permission_mode = agent_permission_mode;
     definition.permission_capabilities_ceiling = Some(effective_permission_caps);
-    if !effective_permission_caps.allow_mutations {
-        definition.remove_file_edit_tools();
-    }
-
     let ceiling = SubagentInheritedCeiling {
         capability_mode: effective_runtime.capability_mode,
         permission_ceiling: Some(effective_permission_caps),
@@ -970,25 +1006,12 @@ pub(crate) async fn run_shell_child(
     let child_session_id = acp::SessionId::new(subagent_id.clone());
     let agent_memory_scope = agent_memory_scope_for_mode(definition.memory, ctx.memory_mode);
     let agent_name_for_memory = definition.name.clone();
-    if let Some(scope) = agent_memory_scope && vendor.is_none() && effective_permission_caps.allow_mutations {
-        let memory_tools: Vec<xai_grok_tools::registry::types::ToolConfig> = vec![
-            (&grok_build::ReadFileTool).into(),
-            (&grok_build::SearchReplaceTool).into(),
-            (&opencode::OpenCodeWriteTool).into(),
-        ];
-        for tc in memory_tools {
-            if !definition.tool_config.tools.iter().any(|t| t.id == tc.id) {
-                definition.tool_config.tools.push(tc);
-            }
-        }
-        if let Some(injection) = agent_memory_prompt(scope, &agent_name_for_memory, &ctx.parent_cwd)
-        {
-            definition
-                .prompt_body
-                .get_or_insert_default()
-                .push_str(&injection);
-        }
-    }
+    configure_child_tools(
+        &mut definition,
+        effective_permission_caps,
+        agent_memory_scope.filter(|_| vendor.is_none()),
+        &ctx.parent_cwd,
+    );
     let isolated = resume_source.as_ref().map_or(
         effective_runtime.isolation != xai_tool_types::SubagentIsolationMode::None,
         |source| source.worktree_path.is_some(),
@@ -1013,6 +1036,53 @@ pub(crate) async fn run_shell_child(
     let prompt = if stateless { request.prompt.clone() } else { prompt };
     let runtime = if vendor.is_some() { "mod" } else { "native" };
     let model = vendor.unwrap_or_else(|| effective_model_id.0.to_string());
+    // R34: Compute the permitted team coordination tool subset BEFORE freezing
+    // `definition.tool_config.tools` and `allowed_tools` (and before revival subset
+    // filtering) so writable team workers retain their coordination tools in AgentBuilder.
+    let native_agent_child = request.runtime_overrides.native_agent.is_some();
+    let model_row = ctx
+        .models_manager
+        .models()
+        .get(effective_model_id.0.as_ref())
+        .and_then(|entry| entry.info.multi_agent_v2);
+    let child_team_coordination = crate::session::agent_rebuild::team_coordination_enabled_for(
+        allow_nested_subagents,
+        child_depth,
+        native_agent_child,
+        crate::util::config::resolve_agent_teams_feature(),
+        ctx.feature(crate::agent::config::Feature::MultiAgentV2).value,
+        model_row,
+    );
+    if !stateless
+        && child_team_coordination
+        && definition.inject_default_tools
+        && definition.permission_mode != xai_grok_agent::config::PermissionMode::Plan
+        && effective_runtime
+            .capability_mode
+            .is_none_or(|mode| mode.allows_tool_kind(xai_grok_tools::types::tool::ToolKind::TeamCoordination))
+    {
+        use xai_grok_tools::implementations::grok_build::native_agents;
+        let mut coord_tools: Vec<xai_grok_tools::registry::types::ToolConfig> = vec![
+            (&native_agents::SendMessageTool).into(),
+            (&native_agents::FollowupTaskTool).into(),
+            (&native_agents::ListAgentsTool).into(),
+            (&native_agents::WaitAgentTool).into(),
+            (&native_agents::InterruptAgentTool).into(),
+        ];
+        if allow_nested_subagents {
+            coord_tools.push((&native_agents::SpawnAgentTool).into());
+        }
+        for tool in coord_tools {
+            if !definition
+                .tool_config
+                .tools
+                .iter()
+                .any(|existing| existing.id == tool.id)
+            {
+                definition.tool_config.tools.push(tool);
+            }
+        }
+    }
     if let Some(prior) = &revival {
         if prior.contract.runtime != runtime || prior.contract.model != model {
             return child_run_output(failure_result(&request, "Subagent runtime or model changed"), completion_data, None);
@@ -1333,6 +1403,47 @@ pub(crate) async fn run_shell_child(
         None => None,
     };
     let worktree_freshly_created = resume_source.is_none() && worktree_path.is_some();
+    struct PristineWorktreeGuard {
+        path: Option<std::path::PathBuf>,
+    }
+    impl PristineWorktreeGuard {
+        async fn cleanup_now(&mut self) {
+            if let Some(wt) = self.path.take()
+                && let Err(e) = crate::session::worktree::remove_subagent_worktree(&wt).await
+            {
+                tracing::warn!(
+                    worktree_path = %wt.display(),
+                    error = %e,
+                    "failed to remove pristine worktree on pre-launch failure"
+                );
+            }
+        }
+        fn disarm(&mut self) {
+            self.path = None;
+        }
+    }
+    impl Drop for PristineWorktreeGuard {
+        fn drop(&mut self) {
+            if let Some(wt) = self.path.take()
+                && let Ok(handle) = tokio::runtime::Handle::try_current()
+            {
+                handle.spawn(async move {
+                    if let Err(e) = crate::session::worktree::remove_subagent_worktree(&wt).await {
+                        tracing::warn!(
+                            worktree_path = %wt.display(),
+                            error = %e,
+                            "failed to remove pristine worktree on pre-launch cancellation"
+                        );
+                    }
+                });
+            }
+        }
+    }
+    let mut pristine_worktree = PristineWorktreeGuard {
+        path: worktree_freshly_created
+            .then(|| worktree_path.clone())
+            .flatten(),
+    };
     if let Some(root) = &spawn_root {
         let isolation = if worktree_path.is_some() {
             "worktree"
@@ -1377,6 +1488,7 @@ pub(crate) async fn run_shell_child(
         match prepare_fork(&request, resume_source.as_ref(), &ctx, &child_session_info, &effective_sampling_config).await {
             Ok(fork) => fork,
             Err(error) => {
+                pristine_worktree.cleanup_now().await;
                 let msg = format!("Cannot pin child source: {error}");
                 return child_run_output(failure_result(&request, &msg), completion_data, None);
             }
@@ -1407,8 +1519,37 @@ pub(crate) async fn run_shell_child(
         group: request.runtime_overrides.group.clone(),
         time_limit_ms: request.runtime_overrides.time_limit_ms,
         spawning_turn: request.parent_prompt_id.clone(),
+        team_id: request
+            .runtime_overrides
+            .native_agent
+            .as_ref()
+            .map(|_| ctx.parent_session_id.clone()),
+        team_role: request
+            .runtime_overrides
+            .native_agent
+            .as_ref()
+            .map(|_| request.subagent_type.clone()),
+        topology_mode: request
+            .runtime_overrides
+            .native_agent
+            .as_ref()
+            .map(|_| ctx.team_topology_mode.as_str().to_owned()),
     };
+    if let Some(prior) = &revival
+        && !admission::subset(&contract, &prior.contract)
+    {
+        pristine_worktree.cleanup_now().await;
+        return child_run_output(
+            failure_result(
+                &request,
+                "Subagent contract widened or changed team/topology invariants on revival",
+            ),
+            completion_data,
+            None,
+        );
+    }
     if let Err(error) = completion_data.admit(contract, is_wake).await {
+        pristine_worktree.cleanup_now().await;
         let msg = format!("Subagent admission was not confirmed: {error}");
         return child_run_output(SubagentResult::indeterminate(request.id.clone(), request.id, msg), completion_data, None);
     }
@@ -1420,9 +1561,11 @@ pub(crate) async fn run_shell_child(
         )
         .await;
     if cancel_token.is_cancelled() {
+        pristine_worktree.cleanup_now().await;
         return child_run_output(cancelled_result(&request, "Subagent cancelled at admission"), completion_data, None);
     }
     if let Some(validated) = mod_runtime {
+        pristine_worktree.disarm();
         return super::mod_adapter::run(super::mod_adapter::Dispatch {
             validated,
             ceiling,
@@ -1495,6 +1638,7 @@ pub(crate) async fn run_shell_child(
     {
         BootstrapInitialContext::Ready(ctx) => ctx,
         BootstrapInitialContext::ResumeAbort(msg) => {
+            pristine_worktree.cleanup_now().await;
             tracing::error!(
                 subagent_id = %request.id,
                 error = %msg,
@@ -1865,13 +2009,18 @@ pub(crate) async fn run_shell_child(
             }
         }
     }
-    let agent_mcp_servers = crate::session::agent_mcp::materialize_agent_mcp_servers(
-        &definition,
-        &ctx.parent_mcp_configs,
-        &ctx.parent_cwd,
-    );
-    let parent_mcp_pool =
-        resolve_inherited_mcp_pool(ctx.parent_mcp_pool.take(), &definition.mcp_inheritance);
+    let (agent_mcp_servers, parent_mcp_pool) = if effective_permission_caps.allow_mutations {
+        (
+            crate::session::agent_mcp::materialize_agent_mcp_servers(
+                &definition,
+                &ctx.parent_mcp_configs,
+                &ctx.parent_cwd,
+            ),
+            resolve_inherited_mcp_pool(ctx.parent_mcp_pool.take(), &definition.mcp_inheritance),
+        )
+    } else {
+        (Vec::new(), None)
+    };
     let mcp_inherited_count = parent_mcp_pool
         .as_ref()
         .map(|p| p.len() as u32)
@@ -2118,7 +2267,7 @@ pub(crate) async fn run_shell_child(
         ctx.subagents_max_depth,
         ctx.workflow_max_concurrent_agents,
         ctx.media_gen_batch_limits,
-        ctx.ask_user_question_enabled,
+        ctx.ask_user_question_enabled && effective_permission_caps.allow_prompt,
         ctx.client_hooks.clone(),
         None,
         std::collections::HashMap::new(),
@@ -2147,13 +2296,13 @@ pub(crate) async fn run_shell_child(
         ctx.remote_settings.clone(),
         std::mem::take(&mut ctx.laziness_debug_log),
         ctx.parent_terminal_backend.clone(),
-        if request.owner.is_workflow() {
+        if request.owner.is_workflow() || !effective_permission_caps.allow_mutations {
             None
         } else {
             ctx.parent_scheduler_handle.clone()
         },
         subagent_max_turns,
-        if verbatim_mirror_fork && !request.owner.is_workflow() {
+        if verbatim_mirror_fork && !request.owner.is_workflow() && effective_permission_caps.allow_mutations {
             std::mem::take(&mut ctx.parent_tool_definitions)
         } else {
             None
@@ -2178,6 +2327,7 @@ pub(crate) async fn run_shell_child(
     let (child_init, child_thread) = match spawn_result {
         Ok(r) => r,
         Err(e) => {
+            pristine_worktree.cleanup_now().await;
             let msg = format!("Failed to spawn child session: {e}");
             let mut result = if !stateless && completion_data.has_emitted_spawned_notification() {
                 fail_subagent(
@@ -2203,11 +2353,131 @@ pub(crate) async fn run_shell_child(
         deferred_history_install,
         ..
     } = child_init;
+    struct ChildActorExitState {
+        cmd_tx: mpsc::UnboundedSender<SessionCommand>,
+        persistence_tx: mpsc::UnboundedSender<crate::session::persistence::PersistenceMsg>,
+        child_info: SessionInfo,
+        child_thread: crate::session::SessionThread,
+        workspace_ops: xai_grok_workspace::WorkspaceOps,
+        child_session_id: String,
+        stateless: bool,
+    }
+    struct ChildActorExitGuard {
+        state: Option<ChildActorExitState>,
+    }
+    impl ChildActorExitGuard {
+        fn thread(&self) -> Option<&crate::session::SessionThread> {
+            self.state.as_ref().map(|s| &s.child_thread)
+        }
+        fn disarm(&mut self) {
+            self.state = None;
+        }
+    }
+    impl Drop for ChildActorExitGuard {
+        fn drop(&mut self) {
+            let Some(state) = self.state.take() else {
+                return;
+            };
+            let _ = state.cmd_tx.send(SessionCommand::Cancel(
+                crate::session::CancelOptions {
+                    cancel_subagents: true,
+                    kill_background_tasks: true,
+                    ..Default::default()
+                },
+            ));
+            let _ = state.cmd_tx.send(SessionCommand::Shutdown(
+                crate::session::ShutdownKind::CancelRunningTurn,
+            ));
+            let spawn_reaper = |handle: &tokio::runtime::Handle| {
+                handle.spawn(async move {
+                    let exited = await_session_thread_exit(
+                        &state.child_thread,
+                        UNPROMOTED_SESSION_THREAD_EXIT_TIMEOUT,
+                    )
+                    .await;
+                    if exited {
+                        if !state.stateless {
+                            crate::session::persistence::retire_writer(&state.persistence_tx);
+                        }
+                        state
+                            .workspace_ops
+                            .end_local_session(&state.child_session_id);
+                    } else {
+                        tracing::warn!(
+                            child_session_id = %state.child_session_id,
+                            "reaped child actor did not exit before teardown bound; quarantining workspace"
+                        );
+                        if !state.stateless {
+                            let (done_tx, done_rx) = tokio::sync::watch::channel(());
+                            crate::session::persistence::defer_retire_until(
+                                &state.child_info,
+                                &state.persistence_tx,
+                                done_rx,
+                            )
+                            .await;
+                            let thread = state.child_thread;
+                            let tx = state.persistence_tx;
+                            tokio::spawn(async move {
+                                let _ = await_session_thread_exit(
+                                    &thread,
+                                    std::time::Duration::from_secs(300),
+                                )
+                                .await;
+                                crate::session::persistence::retire_writer(&tx);
+                                drop(done_tx);
+                            });
+                        }
+                    }
+                });
+            };
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                spawn_reaper(&handle);
+            } else if let Ok(handle) = super::spawn::worker_runtime() {
+                spawn_reaper(&handle);
+            }
+        }
+    }
+    let mut child_exit_guard = ChildActorExitGuard {
+        state: Some(ChildActorExitState {
+            cmd_tx: child_handle.cmd_tx.clone(),
+            persistence_tx: child_handle.persistence_tx.clone(),
+            child_info: child_handle.info.clone(),
+            child_thread,
+            workspace_ops: ctx.workspace_ops.clone(),
+            child_session_id: child_session_id.0.to_string(),
+            stateless,
+        }),
+    };
     if stateless && !admission::check_inventory(&child_toolset) {
         let _ = child_handle.cmd_tx.send(SessionCommand::Shutdown(crate::session::ShutdownKind::Graceful));
-        let _ = await_session_thread_exit(&child_thread, UNPROMOTED_SESSION_THREAD_EXIT_TIMEOUT).await;
+        let exited = match child_exit_guard.thread() {
+            Some(t) => await_session_thread_exit(t, UNPROMOTED_SESSION_THREAD_EXIT_TIMEOUT).await,
+            None => true,
+        };
+        if !exited {
+            tracing::warn!(
+                subagent_id = %request.id,
+                child_session_id = %child_session_id.0,
+                "stateless child rejected on inventory did not exit before teardown bound"
+            );
+            completion_data.state.lock().abandoned = true;
+            return child_run_output(
+                SubagentResult::indeterminate(
+                    request.id.clone(),
+                    request.id,
+                    "Child exit unconfirmed after inventory rejection, workspace quarantined",
+                ),
+                completion_data,
+                None,
+            );
+        }
+        child_exit_guard.disarm();
+        ctx.workspace_ops
+            .end_local_session(child_session_id.0.as_ref());
+        pristine_worktree.cleanup_now().await;
         return child_run_output(failure_result(&request, "Stateless worker inventory exceeded its read-only ceiling"), completion_data, None);
     }
+    pristine_worktree.disarm();
     let _monitor = completion_data.monitor_native(&child_handle, ctx.parent_pending_interactions.clone(), ctx.inference_idle_timeout_secs);
     session::bind_installed_toolset(
         &ctx.workspace_ops,
@@ -2457,9 +2727,10 @@ pub(crate) async fn run_shell_child(
     if !promoted && completed_before_ack.is_none() {
         ready_to_first_turn_span.close();
         drop(spawn_root.take());
+        let child_persistence_tx = child_handle.persistence_tx.clone();
         let mut result = cancel_pending_shell_child(
             &child_handle.cmd_tx,
-            child_thread,
+            child_exit_guard.thread().expect("child_exit_guard armed"),
             &ctx.workspace_ops,
             &subagent_id,
             &child_session_id,
@@ -2474,6 +2745,9 @@ pub(crate) async fn run_shell_child(
             &completion_data,
         )
         .await;
+        if !result.is_indeterminate() {
+            child_exit_guard.disarm();
+        }
         if restore_wake_after_teardown && !result.is_indeterminate() {
             if let Some(wake_persistence_tx) = wake_persistence_tx.as_ref() {
                 wake_persistence
@@ -2481,6 +2755,9 @@ pub(crate) async fn run_shell_child(
                     .await;
             }
             let _ = reporter.settle_deferred_start(false).await;
+        }
+        if !result.is_indeterminate() && !stateless {
+            crate::session::persistence::retire_writer(&child_persistence_tx);
         }
         result.warnings.extend(model_notices.drain(..));
         return child_run_output(result, completion_data, None);
@@ -2870,11 +3147,16 @@ pub(crate) async fn run_shell_child(
         }
     }
     crate::waterfall::mark(&request.id, crate::waterfall::stage::FLUSH_DONE);
+    let child_persistence_tx = child_handle.persistence_tx.clone();
     let _ = child_handle.cmd_tx.send(SessionCommand::Shutdown(
         crate::session::ShutdownKind::Graceful,
     ));
     drop(child_handle);
-    if !await_session_thread_exit(&child_thread, UNPROMOTED_SESSION_THREAD_EXIT_TIMEOUT).await {
+    let exited = match child_exit_guard.thread() {
+        Some(t) => await_session_thread_exit(t, UNPROMOTED_SESSION_THREAD_EXIT_TIMEOUT).await,
+        None => true,
+    };
+    if !exited {
         tracing::warn!(
             subagent_id = %request.id,
             child_session_id = %child_session_id.0,
@@ -2882,6 +3164,10 @@ pub(crate) async fn run_shell_child(
         );
         completion_data.state.lock().abandoned = true;
         return child_run_output(SubagentResult::indeterminate(request.id.clone(), request.id, "Child exit unconfirmed, workspace quarantined"), completion_data, None);
+    }
+    child_exit_guard.disarm();
+    if !stateless {
+        crate::session::persistence::retire_writer(&child_persistence_tx);
     }
     ctx.workspace_ops
         .end_local_session(child_session_id.0.as_ref());
@@ -3066,5 +3352,80 @@ pub(crate) async fn dispose_worktree_after_completion(
     Disposal::Snapshotted {
         snapshot_ref,
         worktree_removed,
+    }
+}
+
+#[cfg(test)]
+mod child_tool_tests {
+    use super::*;
+    use xai_grok_agent::config::{AgentDefinition, MemoryScope};
+    use xai_grok_tools::computer::local::{LocalFs, LocalTerminalBackend};
+    use xai_grok_tools::notification::ToolNotificationHandle;
+    use xai_grok_tools::registry::types::{SessionContext, ToolRegistryBuilder};
+
+    #[tokio::test]
+    async fn plan_ceiling_filters_legacy_memory_and_scheduler_writes_from_final_schema() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut definition = AgentDefinition::general_purpose();
+        definition.memory = Some(MemoryScope::Project);
+        definition.permission_mode = PermissionMode::Plan;
+        definition.capability_mode = None;
+        let caps = definition.child_permission_ceiling();
+        let scope =
+            agent_memory_scope_for_mode(definition.memory, crate::config::MemoryMode::Legacy);
+        assert!(scope.is_some());
+        configure_child_tools(&mut definition, caps, scope, tmp.path());
+        xai_grok_subagent_resolution::apply_child_tool_policy(&mut definition, None, false);
+        assert!(matches!(definition.mcp_inheritance, McpInheritance::None));
+        assert!(definition.mcp_servers.is_empty());
+        assert!(!definition.tool_config.tools.iter().any(|t| {
+            matches!(
+                t.kind,
+                Some(ToolKind::Edit | ToolKind::Write | ToolKind::UseTool)
+            )
+        }));
+
+        let context = SessionContext {
+            backend: Arc::new(LocalTerminalBackend::new()),
+            fs: Arc::new(LocalFs),
+            cwd: tmp.path().to_path_buf(),
+            session_folder: tmp.path().join("session"),
+            session_env: Arc::new(Default::default()),
+            notification_handle: ToolNotificationHandle::noop(),
+            owner_session_id: None,
+            subagent: None,
+            parent_scheduler_handle: None,
+            skills: vec![],
+            state_path: tmp.path().join("state.json"),
+            memory_backend: None,
+            web_search_config: Default::default(),
+            web_fetch_config: Default::default(),
+            lsp: None,
+            image_gen_config: Default::default(),
+            video_gen_config: Default::default(),
+            app_builder_deployer_config: Default::default(),
+            api_key_provider: None,
+            auth_provider: None,
+            attribution_callback: None,
+            system_reminder_tag: xai_grok_tools::reminders::DEFAULT_REMINDER_TAG,
+        };
+        let toolset = ToolRegistryBuilder::new()
+            .finalize(definition.tool_config, context)
+            .unwrap();
+        let schemas = toolset.tool_definitions();
+        let names: Vec<_> = schemas.iter().map(|d| d.function.name.as_str()).collect();
+        assert!(names.contains(&"read_file"));
+        for forbidden in [
+            "write",
+            "search_replace",
+            "apply_patch",
+            "hashline_edit",
+            "scheduler_create",
+            "scheduler_delete",
+            "scheduler_list",
+            "use_tool",
+        ] {
+            assert!(!names.contains(&forbidden), "{names:?}");
+        }
     }
 }

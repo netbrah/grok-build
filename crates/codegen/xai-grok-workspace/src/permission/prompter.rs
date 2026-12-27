@@ -750,6 +750,26 @@ impl AcpPrompter {
         hook_ask: Option<&HookAsk>,
         subagent: Option<&crate::permission::types::SubagentAttribution>,
     ) -> PromptOutcome {
+        self.request_scoped(
+            access,
+            tool_call_update,
+            protected_edit,
+            hook_ask,
+            subagent,
+            subagent.is_some(),
+        )
+        .await
+    }
+
+    pub(crate) async fn request_scoped(
+        &self,
+        access: &AccessKind,
+        tool_call_update: &acp::ToolCallUpdate,
+        protected_edit: Option<crate::permission::ProtectedEditReason>,
+        hook_ask: Option<&HookAsk>,
+        subagent: Option<&crate::permission::types::SubagentAttribution>,
+        once_only: bool,
+    ) -> PromptOutcome {
         let tool_name = tool_name_for_access(access);
         // events.jsonl: `PermissionRequested` at prompt-start
         // The `Instant` captured here makes the paired `PermissionResolved.wait_ms` measure the user-facing prompt, not earlier manager bookkeeping
@@ -774,8 +794,11 @@ impl AcpPrompter {
                     tool_call_update.tool_call_id.0.as_ref(),
                     hook_ask,
                     subagent,
-                    // The manager records "always" answers in its own store.
-                    xai_tool_runtime::ToolApprovalPolicy::GrantsAllowed,
+                    if once_only {
+                        xai_tool_runtime::ToolApprovalPolicy::AlwaysPrompt
+                    } else {
+                        xai_tool_runtime::ToolApprovalPolicy::GrantsAllowed
+                    },
                 );
                 if matches!(access, AccessKind::Tool(name) if name == "apply_patch")
                     && let (Some(locations), Some(content)) = (
@@ -788,7 +811,12 @@ impl AcpPrompter {
                 request_permission_with_payload(transport.as_ref(), access, payload).await
             }
             None => {
-                let permission_options = self.build_options(access);
+                let mut permission_options = self.build_options(access);
+                if once_only {
+                    // The client's global always-approve toggle also has kind AllowOnce.
+                    permission_options
+                        .retain(|id, _| matches!(id.0.as_ref(), "allow-once" | "reject-once"));
+                }
                 let req = acp::RequestPermissionRequest::new(
                     self.session_id.clone(),
                     with_hook_ask_header(tool_call_update, hook_ask, &tool_name),

@@ -152,8 +152,12 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
                 .unwrap_or(id.as_str());
             if self
                 .retiring
-                .keys()
-                .any(|other| self.graph.is_ancestor(other, session) || self.graph.is_ancestor(other, &id))
+                .iter()
+                .any(|(other, state)| {
+                    !state.abandoned
+                        && (self.graph.is_ancestor(other, session)
+                            || self.graph.is_ancestor(other, &id))
+                })
             {
                 continue;
             }

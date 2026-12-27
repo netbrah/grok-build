@@ -56,7 +56,9 @@ def pairing(events):
         if target not in WIRES or profile not in PROFILES:
             raise ValueError("unknown wire or profile")
         for pair in pairs:
-            name, call, result = fields(pair, "name", "call", "result")
+            entry, ordinal, name, call, result = fields(
+                pair, "entry", "ordinal", "name", "call", "result")
+            numbers(entry, ordinal)
             strings(name)
             if not isinstance(call, str) or not isinstance(result, str):
                 raise ValueError("expected string wire IDs")
@@ -64,7 +66,14 @@ def pairing(events):
                 strings(call, result)
         if sorted(live) != PROFILES[profile]:
             raise Violation("LiveToolProfileIndependentOfHistory")
-        if [pair["name"] for pair in pairs] != list(completion_order.values()):
+        expected_pairs = [
+            (entry, ordinal, name)
+            for (entry, ordinal), name in completion_order.items()
+        ]
+        observed_pairs = [
+            (pair["entry"], pair["ordinal"], pair["name"]) for pair in pairs
+        ]
+        if observed_pairs != expected_pairs:
             raise Violation("HistoricalForeignToolProfileReplaysCleanly")
 
         used = set()

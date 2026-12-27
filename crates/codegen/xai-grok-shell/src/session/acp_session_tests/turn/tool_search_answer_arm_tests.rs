@@ -635,7 +635,9 @@ fn failed_journal_commit_blocks_search_visibility_and_tool_dispatch() {
             tokio::task::spawn_local(async move {
                 while let Some(message) = rx.recv().await {
                     match message {
-                        PersistenceMsg::RecordToolIntent { items, respond_to } => {
+                        PersistenceMsg::RecordToolIntent {
+                            items, respond_to, ..
+                        } => {
                             observed_tx.send(items).unwrap();
                             let _ = respond_to.send(Err(std::io::ErrorKind::StorageFull.into()));
                         }

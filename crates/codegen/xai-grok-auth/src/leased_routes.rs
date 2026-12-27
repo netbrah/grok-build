@@ -154,12 +154,16 @@ pub enum LeasedRouteError {
 /// Strictly validate that `url` matches the exact fixed HTTPS origin for `kind`
 /// with default port 443 and zero embedded userinfo, query string, or fragment.
 pub fn validate_leased_destination(kind: LeasedRouteKind, url: &str) -> Result<(), LeasedRouteError> {
+    let parsed = Url::parse(url);
     let mismatch = || LeasedRouteError::OriginMismatch {
         kind,
-        destination: url.to_owned(),
+        destination: parsed.as_ref().map_or_else(
+            |_| "<invalid url>".to_owned(),
+            |url| url.origin().ascii_serialization(),
+        ),
         expected: kind.expected_origin(),
     };
-    let parsed = Url::parse(url).map_err(|_| mismatch())?;
+    let parsed = parsed.as_ref().map_err(|_| mismatch())?;
     if parsed.scheme() != "https"
         || !parsed.username().is_empty()
         || parsed.password().is_some()
@@ -360,6 +364,18 @@ impl AuthCredentialProvider for LeasedCredentialProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mismatch_does_not_retain_credentials_or_invalid_input() {
+        for input in [
+            "https://secret:secret@api.openai.com/v1/secret?api_key=secret#secret",
+            "not a URL: secret",
+        ] {
+            let error =
+                validate_leased_destination(LeasedRouteKind::ChatGptPlan, input).unwrap_err();
+            assert!(!format!("{error} {error:?}").contains("secret"));
+        }
+    }
 
     #[test]
     fn validate_leased_destination_enforces_exact_pinned_origins() {

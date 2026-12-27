@@ -66,7 +66,7 @@ class Branch:
             strings(model, effort, *loads, *overlays)
             if self.pending() or len(set(ordinals)) != len(ordinals):
                 raise Violation("UnansweredCallRecoveredOnce")
-            if not entry or entry in self.entries or parent != self.head:
+            if entry != len(self.entries) + 1 or parent != self.head:
                 raise Violation("TreeBranchHeadValidAfterRewind")
             self.entries[entry] = (body, gen)
             self.head = entry

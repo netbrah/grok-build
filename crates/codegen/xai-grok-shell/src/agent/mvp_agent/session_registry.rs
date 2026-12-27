@@ -391,6 +391,31 @@ impl SessionRegistry {
         })
         .flatten()
     }
+    /// Attach an exit watcher to a still-running session thread, replacing it with a
+    /// handle that stays unfinished until both thread exit and `on_exit` complete (A3/F16).
+    /// Returns `true` if a live thread was wrapped; `false` if no live thread remains.
+    pub(super) fn attach_exit_watcher(
+        &self,
+        id: &acp::SessionId,
+        on_exit: impl FnOnce() + Send + 'static,
+    ) -> bool {
+        let mut sessions = self.sessions.borrow_mut();
+        let Some(entry) = sessions.get_mut(id) else {
+            return false;
+        };
+        let Some(presence) = entry.presence.as_mut() else {
+            return false;
+        };
+        if !presence.thread().is_some_and(|t| !t.is_finished()) {
+            return false;
+        }
+        if let Some(thread) = presence.take_thread() {
+            let watched = thread.watch_exit(on_exit);
+            presence.replace_thread(watched);
+            return true;
+        }
+        false
+    }
     pub(super) fn finished_threads(&self) -> Vec<acp::SessionId> {
         self.sessions
             .borrow()

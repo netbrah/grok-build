@@ -16,12 +16,12 @@ ExpectedLaneKey(log, seq, hash) ==
     IN <<prev, seq, hash>>
 
 VARIABLES driverGen, stepState, intended, replayPolicy, attempts,
-          crashRestarts, sideEffectExecs, signals, signalConsumes,
+          crashRestarts, sideEffectExecs, lastEffectAttempt, signals, signalConsumes,
           budgetLeases, parentOf, detached, cancelRequested,
           parkReason, parkPayload, outcome, firstOutcome, wfLog,
           parkedInterrupted, leaseLeaked, spawnedUnderBadParent
 
-stepCore == <<stepState, intended, replayPolicy, attempts, crashRestarts, sideEffectExecs>>
+stepCore == <<stepState, intended, replayPolicy, attempts, crashRestarts, sideEffectExecs, lastEffectAttempt>>
 stepMeta == <<parentOf, detached, cancelRequested, parkReason, parkPayload>>
 stepSignals == <<signals, signalConsumes>>
 stepOutcomes == <<outcome, firstOutcome, budgetLeases>>
@@ -36,6 +36,7 @@ Init ==
     /\ attempts = [s \in Steps |-> 0]
     /\ crashRestarts = [s \in Steps |-> 0]
     /\ sideEffectExecs = [s \in Steps |-> 0]
+    /\ lastEffectAttempt = [s \in Steps |-> 0]
     /\ signals = [p \in {1} \X SignalKeys |-> None]
     /\ signalConsumes = [p \in {1} \X SignalKeys |-> 0]
     /\ budgetLeases = [s \in Steps |-> None]
@@ -86,25 +87,27 @@ CommitStepIntent(s, parent, isDetached, toolSafe, callerSafe, hasLease, isWorkfl
           /\ wfLog' = IF isWorkflow
                       THEN Append(wfLog, [seq |-> wfSeq, hash |-> wfHash, laneKey |-> wfKey])
                       ELSE wfLog
-    /\ UNCHANGED <<driverGen, attempts, crashRestarts, sideEffectExecs,
+    /\ UNCHANGED <<driverGen, attempts, crashRestarts, sideEffectExecs, lastEffectAttempt,
                    cancelRequested, parkReason, parkPayload, stepSignals,
                    outcome, firstOutcome, parkedInterrupted, leaseLeaked>>
 
 \* Commit durable StepAttemptStarted before running a step attempt.
 StartStepAttempt(s) ==
     /\ stepState[s] = "Intended"
+    /\ ~cancelRequested[s]
     /\ (replayPolicy[s] = "Never" => attempts[s] = 0 \/ Mutant = "M_SE2_RetryNeverOnRecover")
     /\ stepState' = [stepState EXCEPT ![s] = "Running"]
     /\ attempts' = [attempts EXCEPT ![s] = @ + 1]
-    /\ UNCHANGED <<driverGen, intended, replayPolicy, crashRestarts, sideEffectExecs,
+    /\ UNCHANGED <<driverGen, intended, replayPolicy, crashRestarts, sideEffectExecs, lastEffectAttempt,
                    stepMeta, stepSignals, stepOutcomes, wfLog, faultFlags>>
 
-\* Side effect execution requires durable StepIntended and StepAttemptStarted.
+\* Side effect execution requires durable StepIntended and StepAttemptStarted on the active attempt.
 ExecuteSideEffect(s) ==
     /\ s = 1
-    /\ \/ (stepState[s] = "Running" /\ intended[s] /\ attempts[s] >= 1 /\ sideEffectExecs[s] < attempts[s])
+    /\ \/ (stepState[s] = "Running" /\ intended[s] /\ attempts[s] >= 1 /\ lastEffectAttempt[s] < attempts[s])
        \/ (Mutant = "M_SE1_ExecBeforeIntent" /\ stepState[s] = "Pending" /\ sideEffectExecs[s] = 0)
     /\ sideEffectExecs' = [sideEffectExecs EXCEPT ![s] = @ + 1]
+    /\ lastEffectAttempt' = [lastEffectAttempt EXCEPT ![s] = attempts[s]]
     /\ UNCHANGED <<driverGen, stepState, intended, replayPolicy, attempts, crashRestarts,
                    stepMeta, stepSignals, stepOutcomes, wfLog, faultFlags>>
 
@@ -113,7 +116,7 @@ CheckpointStepProgress(s) ==
     /\ stepState[s] = "Running"
     /\ crashRestarts[s] > 0
     /\ crashRestarts' = [crashRestarts EXCEPT ![s] = 0]
-    /\ UNCHANGED <<driverGen, stepState, intended, replayPolicy, attempts, sideEffectExecs,
+    /\ UNCHANGED <<driverGen, stepState, intended, replayPolicy, attempts, sideEffectExecs, lastEffectAttempt,
                    stepMeta, stepSignals, stepOutcomes, wfLog, faultFlags>>
 
 \* Park a running step. HumanInteraction requires a mandatory CAS prompt_payload_blob.
@@ -127,7 +130,7 @@ ParkStep(s, reason, hasPayloadBlob) ==
     /\ crashRestarts' = [crashRestarts EXCEPT ![s] = 0]
     /\ parkReason' = [parkReason EXCEPT ![s] = reason]
     /\ parkPayload' = [parkPayload EXCEPT ![s] = IF hasPayloadBlob THEN "BlobHash" ELSE None]
-    /\ UNCHANGED <<driverGen, intended, replayPolicy, attempts, sideEffectExecs,
+    /\ UNCHANGED <<driverGen, intended, replayPolicy, attempts, sideEffectExecs, lastEffectAttempt,
                    parentOf, detached, cancelRequested, stepSignals, stepOutcomes,
                    wfLog, faultFlags>>
 
@@ -153,7 +156,7 @@ WakeParkedStep(s) ==
     /\ signalConsumes' = IF parkReason[s] = "Signal"
                          THEN [signalConsumes EXCEPT ![<<1, "k1">>] = @ + 1]
                          ELSE signalConsumes
-    /\ UNCHANGED <<driverGen, intended, replayPolicy, attempts, crashRestarts, sideEffectExecs,
+    /\ UNCHANGED <<driverGen, intended, replayPolicy, attempts, crashRestarts, sideEffectExecs, lastEffectAttempt,
                    parentOf, detached, cancelRequested, stepOutcomes, wfLog, faultFlags>>
 
 \* Non-destructive wait interrupt resumes the parked waiter without cancelling waited children.
@@ -163,7 +166,7 @@ InterruptWaitNonDestructive(s) ==
     /\ stepState' = [stepState EXCEPT ![s] = "Running"]
     /\ parkReason' = [parkReason EXCEPT ![s] = None]
     /\ parkPayload' = [parkPayload EXCEPT ![s] = None]
-    /\ UNCHANGED <<driverGen, intended, replayPolicy, attempts, crashRestarts, sideEffectExecs,
+    /\ UNCHANGED <<driverGen, intended, replayPolicy, attempts, crashRestarts, sideEffectExecs, lastEffectAttempt,
                    parentOf, detached, cancelRequested, stepSignals, stepOutcomes, wfLog, faultFlags>>
 
 \* Out-of-band cancel request. Drains parent if live non-detached children exist.
@@ -181,14 +184,14 @@ RequestCancelStep(s) ==
     /\ parkPayload' = IF HasLiveChild(s, stepState, parentOf, detached)
                       THEN [parkPayload EXCEPT ![s] = None]
                       ELSE parkPayload
-    /\ UNCHANGED <<driverGen, intended, replayPolicy, attempts, crashRestarts, sideEffectExecs,
+    /\ UNCHANGED <<driverGen, intended, replayPolicy, attempts, crashRestarts, sideEffectExecs, lastEffectAttempt,
                    parentOf, detached, stepSignals, stepOutcomes, wfLog, faultFlags>>
 
 \* Commit step result or enter Completing drain while non-detached children remain live.
 CommitStepResultOrDrain(s) ==
     LET out == IF cancelRequested[s] THEN "Cancelled" ELSE "Succeeded"
         liveChild == HasLiveChild(s, stepState, parentOf, detached)
-    IN /\ \/ (stepState[s] \in {"Running", "Parked"} /\
+    IN /\ \/ ((stepState[s] \in {"Running", "Parked"} \/ (stepState[s] = "Intended" /\ cancelRequested[s])) /\
               IF liveChild /\ Mutant # "M_SE9_SettleParentWithLiveChild"
               THEN /\ stepState' = [stepState EXCEPT ![s] = "Completing"]
                    /\ outcome' = outcome
@@ -207,7 +210,7 @@ CommitStepResultOrDrain(s) ==
               /\ budgetLeases' = budgetLeases)
        /\ parkReason' = [parkReason EXCEPT ![s] = None]
        /\ parkPayload' = [parkPayload EXCEPT ![s] = None]
-       /\ UNCHANGED <<driverGen, intended, replayPolicy, attempts, crashRestarts, sideEffectExecs,
+       /\ UNCHANGED <<driverGen, intended, replayPolicy, attempts, crashRestarts, sideEffectExecs, lastEffectAttempt,
                       parentOf, detached, cancelRequested, stepSignals, wfLog, faultFlags>>
 
 \* Finalize a draining parent once all non-detached children have settled.
@@ -221,11 +224,12 @@ FinalizeDrainedStep(s) ==
           /\ firstOutcome' = [firstOutcome EXCEPT ![s] = IF @ = None THEN out ELSE @]
           /\ budgetLeases' = [budgetLeases EXCEPT ![s] =
                 IF @ = "Active" THEN "Released" ELSE @]
-    /\ UNCHANGED <<driverGen, intended, replayPolicy, attempts, crashRestarts, sideEffectExecs,
+    /\ UNCHANGED <<driverGen, intended, replayPolicy, attempts, crashRestarts, sideEffectExecs, lastEffectAttempt,
                    stepMeta, stepSignals, wfLog, faultFlags>>
 
 \* Crash and successor generation recovery.
 \* Parked steps survive uninterrupted; active leases on Running steps are charged;
+\* Cancelled Running steps settle Cancelled (never Intended);
 \* Never steps settle Interrupted; Safe steps retry up to MaxCrashRestarts.
 CrashAndRecover ==
     /\ driverGen < MaxGen
@@ -235,7 +239,9 @@ CrashAndRecover ==
                IF stepState[s] = "Parked" THEN
                    IF Mutant = "M_SE4_CrashInterruptsParkedStep" THEN "Settled" ELSE "Parked"
                ELSE IF stepState[s] = "Running" THEN
-                   IF replayPolicy[s] = "Never" THEN
+                   IF cancelRequested[s] THEN
+                       "Settled"
+                   ELSE IF replayPolicy[s] = "Never" THEN
                        IF Mutant = "M_SE2_RetryNeverOnRecover" THEN "Intended"
                        ELSE "Settled"
                    ELSE \* Safe
@@ -251,11 +257,12 @@ CrashAndRecover ==
                ELSE nextStateFor(s)
            nextOutcome(s) ==
                IF stepState[s] = "Parked" /\ Mutant = "M_SE4_CrashInterruptsParkedStep" THEN "Interrupted"
+               ELSE IF stepState[s] = "Running" /\ cancelRequested[s] THEN "Cancelled"
                ELSE IF stepState[s] = "Running" /\ nextStateFor(s) = "Settled" THEN
                    IF replayPolicy[s] = "Never" THEN "Interrupted" ELSE "RestartLimitExceeded"
                ELSE outcome[s]
            nextRestarts(s) ==
-               IF stepState[s] = "Running" /\ replayPolicy[s] = "Safe" /\ nextStateFor(s) = "Intended"
+               IF stepState[s] = "Running" /\ ~cancelRequested[s] /\ replayPolicy[s] = "Safe" /\ nextStateFor(s) = "Intended"
                THEN crashRestarts[s] + 1
                ELSE crashRestarts[s]
            nextLease(s) ==
@@ -280,7 +287,7 @@ CrashAndRecover ==
                 IF stepState[s] = "Parked" /\ Mutant = "M_SE4_CrashInterruptsParkedStep" THEN None ELSE parkReason[s]]
           /\ parkPayload' = [s \in Steps |->
                 IF stepState[s] = "Parked" /\ Mutant = "M_SE4_CrashInterruptsParkedStep" THEN None ELSE parkPayload[s]]
-    /\ UNCHANGED <<intended, replayPolicy, attempts, sideEffectExecs,
+    /\ UNCHANGED <<intended, replayPolicy, attempts, sideEffectExecs, lastEffectAttempt,
                    parentOf, detached, cancelRequested, stepSignals, wfLog,
                    spawnedUnderBadParent>>
 
@@ -315,7 +322,7 @@ Next ==
 IntentAndAttemptBeforeEffect ==
     \A s \in Steps :
         sideEffectExecs[s] > 0 =>
-            (intended[s] /\ attempts[s] >= 1 /\ sideEffectExecs[s] <= attempts[s])
+            (intended[s] /\ attempts[s] >= 1 /\ sideEffectExecs[s] <= attempts[s] /\ lastEffectAttempt[s] <= attempts[s])
 
 NeverStepAtMostOnce ==
     \A s \in Steps :

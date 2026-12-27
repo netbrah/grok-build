@@ -1,0 +1,27 @@
+{
+  "model": "SubagentTopology",
+  "events": [
+    {
+      "op": "spawn",
+      "worker": "a1",
+      "parent": "root",
+      "plane": "StatelessTask",
+      "team_scope": null,
+      "cap_mode": "ReadOnly",
+      "depth": 1,
+      "has_team_tools": false,
+      "group_id": null
+    },
+    {
+      "op": "spawn",
+      "worker": "a2",
+      "parent": "a1",
+      "plane": "StatelessTask",
+      "team_scope": null,
+      "cap_mode": "Write",
+      "depth": 2,
+      "has_team_tools": false,
+      "group_id": null
+    }
+  ]
+}

@@ -83,7 +83,37 @@ impl SessionTranscriptReader {
     }
 }
 
+pub(super) fn has_live_writer(dir: &Path) -> bool {
+    let Ok(key) = dunce::canonicalize(dir) else {
+        return false;
+    };
+    let Ok(slots) = WRITERS.lock() else {
+        return true;
+    };
+    let Some(slot) = slots.get(&key) else {
+        return false;
+    };
+    let Ok(guard) = slot.writer.lock() else {
+        return true;
+    };
+    guard
+        .upgrade()
+        .is_some_and(|writer| writer.lock().map_or(true, |w| w.is_usable()))
+}
+
 impl Journal {
+    pub(crate) fn is_usable(&self) -> bool {
+        !self.closed && !self.segment.frozen
+    }
+
+    pub(crate) fn is_frozen(&self) -> bool {
+        self.segment.frozen
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed
+    }
+
     pub(crate) fn acquire(root: &Path) -> io::Result<Writer> {
         if root
             .parent()
@@ -106,6 +136,8 @@ impl Journal {
                     .unwrap_or_default(),
             )?;
         }
+        // Serialize writer acquisition with cross-process TTL expiration using an external lock (B1).
+        let _dir_lock = super::lock_session_dir_for_acquire(root)?;
         fs::ensure_dir(root)?;
         let key = dunce::canonicalize(root)?;
         let mut slots = WRITERS
@@ -119,10 +151,10 @@ impl Journal {
             .lock()
             .map_err(|_| invalid("writer election poisoned"))?;
         if let Some(writer) = guard.upgrade()
-            && !writer
+            && writer
                 .lock()
                 .map_err(|_| invalid("journal poisoned"))?
-                .closed
+                .is_usable()
         {
             return Ok(writer);
         }
@@ -152,14 +184,23 @@ impl Journal {
             }
             owner.require_quiescent()?;
         }
+        // B2: Before sealing a successor generation, flush every accepted predecessor
+        // segment and the journal directory to durable storage, then revalidate the cut
+        // so a power failure can never leave a durable successor referencing unsynced bytes.
+        if !disk.segments.is_empty() {
+            for seg_path in &disk.segments {
+                let file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(seg_path)
+                    .or_else(|_| fs::open(seg_path))?;
+                file.sync_all()?;
+            }
+            fs::sync_dir(&root.join("journal"))?;
+        }
         // An owner can finish a final append and exit between discovery
         // and the process probe. Never seal a shorter pre-probe prefix.
-        if let Some(latest) = disk.leases.last()
-            && (!released
-                || folded
-                    .tail
-                    .is_none_or(|cut| cut.prev_gen != latest.generation))
-        {
+        if disk.leases.last().is_some() {
             let stable = recovery::scan(root)?;
             if disk.leases != stable.leases || disk.frames != stable.frames {
                 return Err(io::Error::new(
@@ -269,10 +310,13 @@ impl Journal {
     fn append_frame(&mut self, frame: Frame) -> io::Result<()> {
         // append verifies the new file and lease after syncing both data and directory.
         let result = self.segment.append(&self.root, frame);
-        if result.is_err()
-            && let Ok(mut published) = self.slot.published.lock()
-        {
-            *published = Publication::Unavailable;
+        if result.is_err() {
+            if self.segment.frozen {
+                self.segment.lease.retire_local();
+            }
+            if let Ok(mut published) = self.slot.published.lock() {
+                *published = Publication::Unavailable;
+            }
         }
         result
     }
@@ -287,11 +331,14 @@ impl Journal {
             id.clone(),
             "Interrupted before a durable tool result was recorded.",
         );
-        self.answer(key, &item, true)?;
+        self.answer(key, &item, true, None)?;
         Ok(true)
     }
 
     pub(crate) fn sync(&self) -> io::Result<()> {
+        if self.closed {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
         self.segment.sync(&self.root)
     }
 
@@ -556,10 +603,12 @@ impl Journal {
         let frame = Frame::with_class(self.segment.lease.generation, seq, class, entry)
             .map_err(invalid)?;
         let mut next_state = self.step_state.clone();
-        step_fold::apply_step_frame(&mut next_state, &frame, max_crash_restarts)
+        // Enforce DEFAULT_MAX_CRASH_RESTARTS uniformly across takeover, read_step_state,
+        // and live appends so callers cannot drift from recovery bounds (F-21).
+        let _ = max_crash_restarts;
+        step_fold::apply_step_frame(&mut next_state, &frame, DEFAULT_MAX_CRASH_RESTARTS)
             .map_err(invalid)?;
         self.append_frame(frame)?;
-        self.sync()?;
         self.step_state = next_state;
         self.refresh_publication();
         Ok(self.step_state.clone())
@@ -718,11 +767,12 @@ impl Journal {
         key: CallRef,
         item: &ConversationItem,
         interrupted: bool,
+        fence: xai_chat_state::persistence::AttemptFence,
     ) -> io::Result<()> {
         let items = std::slice::from_ref(item);
         let bytes = to_jsonl_bytes(items)?;
         let output = cas::persist(&self.root, &bytes)?;
-        self.commit(
+        self.commit_guarded(
             Entry::ToolResult(ToolResult {
                 call: key,
                 interrupted,
@@ -730,12 +780,22 @@ impl Journal {
             }),
             vec![(Kind::ChatAppend, bytes), self.chat_meta(items, false)?],
             format!("result:{}:{}", key.entry_id, key.ordinal),
+            || fence.is_none_or(|ticket| ticket.is_current()),
         )?;
         self.pending.remove(&key);
         Ok(())
     }
 
     pub(crate) fn append(&mut self, items: &[ConversationItem], attempt: bool) -> io::Result<()> {
+        self.append_guarded(items, attempt, None)
+    }
+
+    pub(crate) fn append_guarded(
+        &mut self,
+        items: &[ConversationItem],
+        attempt: bool,
+        fence: xai_chat_state::persistence::AttemptFence,
+    ) -> io::Result<()> {
         if items.is_empty() {
             return Ok(());
         }
@@ -745,7 +805,10 @@ impl Journal {
                 .iter()
                 .find(|(_, id)| **id == result.tool_call_id)
         {
-            return self.answer(key, item, false);
+            return self.answer(key, item, false, fence);
+        }
+        if fence.is_some() {
+            return Err(invalid("tool result has no pending declaration"));
         }
         let bytes = to_jsonl_bytes(items)?;
         let mut id = items
@@ -933,6 +996,31 @@ impl Journal {
                 "stale session head",
             ));
         }
+        // Settle any pending same-generation tool calls before writing the replacement
+        // snapshot or BranchHeadMoved frame, so subsequent TxBatch/compaction/rewind/close
+        // never wedge on stale `self.pending` entries and reopen never duplicates results.
+        if !self.pending.is_empty() {
+            let pending: Vec<(CallRef, String)> = self
+                .pending
+                .iter()
+                .map(|(&key, call_id)| (key, call_id.clone()))
+                .collect();
+            for (key, call_id) in pending {
+                let item = items
+                    .iter()
+                    .find(|item| {
+                        matches!(item, ConversationItem::ToolResult(r) if r.tool_call_id == call_id)
+                    })
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        ConversationItem::tool_result_error(
+                            call_id,
+                            "Interrupted before history replacement.",
+                        )
+                    });
+                self.answer(key, &item, false, None)?;
+            }
+        }
         let mut changes = vec![(Kind::ChatSnapshot, to_jsonl_bytes(items)?)];
         let mut summary: Summary = serde_json::from_slice(&self.chat_meta(items, true)?.1)?;
         let entry = if let Some(target) = rewind {
@@ -1101,6 +1189,9 @@ impl Drop for Journal {
     fn drop(&mut self) {
         if self.close().is_err() {
             self.segment.lease.retire_local();
+            if let Ok(mut published) = self.slot.published.lock() {
+                *published = Publication::Offline;
+            }
         }
     }
 }
@@ -1588,5 +1679,98 @@ mod tests {
         );
         assert_eq!(pin.chat_history().unwrap().len(), 1);
         assert_eq!(w.snapshot().unwrap().chat_history().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn replace_settles_pending_tool_calls_without_wedging_or_duplicating() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let owner = seed(root);
+        let call = xai_grok_sampling_types::ToolCall {
+            id: "pending-call-1".into(),
+            namespace: None,
+            name: "shell".into(),
+            arguments: "{}".into(),
+        };
+        {
+            let mut w = owner.lock().unwrap();
+            w.append(
+                &[ConversationItem::assistant_tool_calls(vec![call.clone()])],
+                false,
+            )
+            .unwrap();
+            assert!(!w.pending.is_empty());
+            // F3: replace with items that do not answer `pending-call-1` must settle self.pending
+            // cleanly rather than wedging subsequent TxBatch, replace, or close.
+            w.replace(&[ConversationItem::user("after-cancel")], None, Some(1))
+                .unwrap();
+            assert!(w.pending.is_empty());
+            // Follow-up TxBatch append, second replace, and clean close must all succeed.
+            w.append(&[ConversationItem::assistant("next-turn")], false)
+                .unwrap();
+            w.replace(
+                &[
+                    ConversationItem::user("compacted"),
+                    ConversationItem::assistant("summary"),
+                ],
+                None,
+                None,
+            )
+            .unwrap();
+            w.close().unwrap();
+        }
+        // Reopening must not emit any duplicate synthetic ToolResult for pending-call-1.
+        let reopened = Journal::acquire(root).unwrap();
+        let items = reopened.lock().unwrap().chat().unwrap();
+        assert_eq!(items.len(), 2);
+        let synthetic_results = items
+            .iter()
+            .filter(|i| matches!(i, ConversationItem::ToolResult(r) if r.tool_call_id == "pending-call-1"))
+            .count();
+        assert_eq!(synthetic_results, 0);
+        // Also check when replace provides a matching ToolResult explicitly.
+        {
+            let mut w = reopened.lock().unwrap();
+            w.append(
+                &[ConversationItem::assistant_tool_calls(vec![call])],
+                false,
+            )
+            .unwrap();
+            assert!(!w.pending.is_empty());
+            let answered = ConversationItem::tool_result("pending-call-1", "ok");
+            w.replace(&[ConversationItem::user("kept"), answered], None, None)
+                .unwrap();
+            assert!(w.pending.is_empty());
+            w.append(&[ConversationItem::assistant("done")], false)
+                .unwrap();
+            w.close().unwrap();
+        }
+    }
+
+    #[test]
+    fn takeover_syncs_predecessor_segments_before_sealing_successor() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        {
+            let gen1 = seed(root);
+            let mut w = gen1.lock().unwrap();
+            w.append(&[ConversationItem::user("from-gen1")], false)
+                .unwrap();
+            // Simulate crash without close().
+        }
+        // B2: Gen 2 takeover syncs predecessor segment(s) + journal dir before sealing.
+        let gen2 = Journal::acquire(root).unwrap();
+        {
+            let mut w = gen2.lock().unwrap();
+            assert_eq!(w.chat().unwrap().len(), 1);
+            w.append(&[ConversationItem::assistant("from-gen2")], false)
+                .unwrap();
+            w.close().unwrap();
+        }
+        let reader = SessionTranscriptReader::open(root).unwrap();
+        let history = reader.chat_history().unwrap();
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].text_content(), "from-gen1");
+        assert_eq!(history[1].text_content(), "from-gen2");
     }
 }

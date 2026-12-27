@@ -1883,7 +1883,7 @@ pub fn build_messages_request_for_session(
         .json_schema
         .as_ref()
         .map(|schema| crate::messages::OutputFormat::JsonSchema {
-            schema: super::lower_json_schema(schema),
+            schema: schema.clone(),
         });
 
     // Per-model thinking knowledge (D4): the table row wins when the slug

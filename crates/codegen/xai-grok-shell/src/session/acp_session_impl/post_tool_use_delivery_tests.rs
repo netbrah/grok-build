@@ -86,6 +86,22 @@ fn mcp(value: serde_json::Value) -> PostToolUseResult {
 }
 
 #[test]
+fn spill_redacts_hook_replacement_keys_and_nested_credentials() {
+    let original = ToolsToolOutput::MCP(MCPOutput::okay_output(
+        "search".into(),
+        "memory".into(),
+        "original".into(),
+    ));
+    let replacement = mcp(serde_json::json!({
+        "results": [{"password": "ordinary"}, {"https://example.org/?api_key=sentinel1234": "ok"}]
+    }));
+    let text = plan(replacement, &original).model_output.unwrap();
+    let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(value["results"][0]["password"], "[REDACTED_SECRET]");
+    assert!(!text.contains("sentinel"));
+}
+
+#[test]
 fn spill_gets_the_full_scrubbed_hook_replacement_before_preview() {
     let original = bash("ls", "original listing");
     let big = format!(

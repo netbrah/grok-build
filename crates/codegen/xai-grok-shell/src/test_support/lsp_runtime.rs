@@ -133,5 +133,6 @@ pub(crate) fn ctx_with_toggle(toggle: HashMap<String, bool>) -> SubagentSpawnCon
         parent_permission_capabilities: None,
         parent_pending_interactions: None,
         interaction_routing_session_id: None,
+        team_topology_mode: Default::default(),
     }
 }

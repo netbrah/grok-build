@@ -84,6 +84,7 @@ fn registered_settings() {
                 "responses_websocket_v2",
                 ("GROK_RESPONSES_WEBSOCKET_V2", false),
             ),
+            ("agent_teams", ("GROK_AGENT_TEAMS", false)),
         ]),
     );
 }
@@ -132,6 +133,10 @@ fn every_registered_feature_reads_its_own_remote_setting() {
                 continue;
             }
             Feature::ResponsesWebsocketV2 => {
+                assert!(spec.remote.is_none(), "{} grew a remote tier", spec.key);
+                continue;
+            }
+            Feature::AgentTeams => {
                 assert!(spec.remote.is_none(), "{} grew a remote tier", spec.key);
                 continue;
             }

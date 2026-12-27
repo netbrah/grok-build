@@ -63,12 +63,21 @@ fn memory_schemas_are_portable_on_all_five_wires() {
     legacy["properties"]["observations"]["items"]["properties"]["statement"]["maxLength"] =
         json!(1024);
     assert_eq!(lower_json_schema(&legacy), extraction_schema());
+    let native = route(ApiBackend::Responses, StructuredOutput::NativeJsonSchema)
+        .prepare(request(legacy.clone(), "notes"), 16_384);
+    assert_eq!(native.json_schema.as_ref(), Some(&legacy));
+    let guided = route(ApiBackend::Responses, StructuredOutput::PromptGuidedJson)
+        .prepare(request(legacy, "notes"), 16_384);
+    let ConversationItem::System(system) = &guided.items[0] else {
+        panic!("missing memory contract");
+    };
+    assert!(system.content.contains(&extraction_schema().to_string()));
     let literal = json!({"type":"object","properties":{"maxLength":{"type":"string","pattern":"x"}},"default":{"maxLength":40}});
     let lowered = lower_json_schema(&literal);
     assert_eq!(lowered["properties"]["maxLength"], json!({"type":"string"}));
     assert_eq!(lowered["default"], literal["default"]);
     for schema in [
-        legacy,
+        extraction_schema(),
         super::super::v2_memory_dream::dream_plan_schema(),
         xai_grok_memory::batch_dream::response_schema(),
     ] {
@@ -132,6 +141,68 @@ fn route(backend: ApiBackend, output: StructuredOutput) -> MemoryRoute {
     let credentials = resolve_credentials_enforced(&entry, None, false);
     let config = sampling_config_for_model(&entry, credentials, None, None, None, None);
     MemoryRoute::checked(config, None).unwrap()
+}
+
+#[test]
+fn memory_small_windows_leave_room_for_capture_and_both_dream_paths() {
+    use super::super::memory_capture::{build_extraction_request, extraction_budget};
+    use crate::session::memory::capture_transcript::condense_turn_transcript;
+    let range = xai_grok_memory::CaptureRange::try_new(1, 1).unwrap();
+    for window in [8192, 16_384, 32_768] {
+        let mut entry = row(
+            "small",
+            ApiBackend::Responses,
+            StructuredOutput::NativeJsonSchema,
+        );
+        entry
+            .info
+            .wire_capabilities
+            .as_mut()
+            .unwrap()
+            .max_output_tokens = None;
+        let credentials = resolve_credentials_enforced(&entry, None, false);
+        let mut config = sampling_config_for_model(&entry, credentials, None, None, None, None);
+        config.context_window = window;
+        config.max_completion_tokens = None;
+        let route = MemoryRoute::checked(config, None).unwrap();
+        let (output, budget) = extraction_budget(&route, "session", range, 1).unwrap();
+        let transcript =
+            condense_turn_transcript(vec![ConversationItem::user("short")], budget).unwrap();
+        assert!(transcript.json.contains("short"));
+        let prepared = route.prepare(
+            build_extraction_request("session", range, transcript),
+            output,
+        );
+        assert_eq!(prepared.max_output_tokens, Some(output));
+        let body = serde_json::to_vec(&rs::CreateResponse::from(&prepared)).unwrap();
+        assert!(body.len() <= route.input_limit(output));
+        assert!(output > 0);
+        assert!(extraction_budget(&route, &"x".repeat(window as usize), range, 1).is_none());
+        for desired in [16_384, 32_768] {
+            assert!(route.input_limit(desired) >= window as usize / 2);
+            assert_eq!(route.budget(desired), window as u32 / 2);
+        }
+    }
+}
+
+#[test]
+fn memory_jobs_reject_plan_bindings_even_with_a_static_key() {
+    use xai_grok_config::RouteProfile;
+    for profile in [RouteProfile::ChatGptPlan, RouteProfile::CopilotPlan] {
+        let mut entry = row(
+            "plan",
+            ApiBackend::Responses,
+            StructuredOutput::NativeJsonSchema,
+        );
+        entry.info.provider.profile = Some(profile);
+        let credentials = resolve_credentials_enforced(&entry, None, false);
+        let mut config = sampling_config_for_model(&entry, credentials, None, None, None, None);
+        config.api_key = Some("static".into());
+        assert!(matches!(
+            MemoryRoute::checked(config, None),
+            Err("memory jobs cannot use plan credentials")
+        ));
+    }
 }
 
 #[test]

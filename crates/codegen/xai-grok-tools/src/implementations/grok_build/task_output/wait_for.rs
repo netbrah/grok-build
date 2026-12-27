@@ -89,9 +89,7 @@ impl Tool for WaitForTool {
                 return Ok(super::format_subagent_snapshot(&snapshot, wait_hint));
             }
             WorkerControlOutcome::NotFound => {
-                return Ok(TaskOutputOutput::TaskNotFound(format!(
-                    "Worker {target} not found."
-                )));
+                return Ok(TaskOutputOutput::TaskNotFound(target));
             }
             WorkerControlOutcome::Pending => (
                 "pending",

@@ -60,17 +60,7 @@ pub(super) fn protect(result: &mut Result<ToolRunResult, ToolError>) {
     }
 }
 
-pub(super) fn scrub_json(value: &mut Value) -> bool {
-    let mut changed = false;
-    xai_grok_secrets::walk_json_strings(value, &mut |text| {
-        let clean = scrub(text);
-        if clean != *text {
-            *text = clean;
-            changed = true;
-        }
-    });
-    changed
-}
+pub(super) use xai_grok_tools::util::spill::scrub_json;
 
 fn scrub_typed(output: &mut ToolsToolOutput) -> bool {
     // Opaque image bytes must survive exactly. They are drained separately

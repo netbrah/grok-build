@@ -287,7 +287,53 @@ fn capture_failure_is_terminal(attempt: u32, retry: CaptureRetry) -> bool {
     retry == CaptureRetry::Never || attempt >= MAX_CAPTURE_ATTEMPTS
 }
 
-fn build_extraction_request(
+pub(super) fn extraction_budget(
+    route: &super::memory_route::MemoryRoute,
+    session_id: &str,
+    range: xai_grok_memory::CaptureRange,
+    attempt: u32,
+) -> Option<(u32, TranscriptBudget)> {
+    let fixed = route.prepare(
+        build_extraction_request(
+            session_id,
+            range,
+            CondensedTranscript {
+                json: String::new(),
+                stats: Default::default(),
+            },
+        ),
+        EXTRACTION_MAX_OUTPUT_TOKENS,
+    );
+    let fixed_bytes = fixed
+        .items
+        .iter()
+        .map(|item| serde_json::to_vec(item).map_or(usize::MAX / 4, |v| v.len()))
+        .sum::<usize>()
+        + fixed
+            .json_schema
+            .map_or(0, |schema| schema.to_string().len())
+        + 512;
+    const MIN_TRANSCRIPT_BYTES: usize = 512;
+    let remaining = route
+        .context_window
+        .checked_sub(fixed_bytes + MIN_TRANSCRIPT_BYTES)?;
+    let output = route
+        .budget(EXTRACTION_MAX_OUTPUT_TOKENS)
+        .min(u32::try_from(remaining).unwrap_or(u32::MAX));
+    if output == 0 {
+        return None;
+    }
+    let budget = TranscriptBudget::for_context_window(
+        route.context_window,
+        output as usize,
+        fixed_bytes,
+        route.max_bytes.saturating_sub(fixed_bytes),
+        attempt,
+    )?;
+    Some((output, budget))
+}
+
+pub(super) fn build_extraction_request(
     session_id: &str,
     range: xai_grok_memory::CaptureRange,
     transcript: CondensedTranscript,
@@ -548,6 +594,10 @@ impl SessionActor {
         if !self.memory.can_capture_v2() || storage.preflight_v2().is_err() {
             return;
         }
+        let route_pin = match &route {
+            CaptureRoute::Pinned(route, _) => Some(route.capture_pin()),
+            CaptureRoute::Unavailable => None,
+        };
         self.memory
             .capture_routes
             .borrow_mut()
@@ -560,11 +610,12 @@ impl SessionActor {
             let Some(range) = missing_range(cursors.requested, completed_turn)? else {
                 return Ok(None);
             };
-            store.enqueue_for_prompt_with_visibility(
+            store.enqueue_pinned(
                 &session_id,
                 range,
                 source_prompt_index,
                 is_exposed,
+                route_pin,
             )?;
             Ok::<_, xai_grok_memory::V2CaptureError>(Some(range))
         })
@@ -781,11 +832,8 @@ impl SessionActor {
             let started_at = std::time::Instant::now();
             let outcome = Self::extract_v2_observations(
                 &session,
-                &session_id,
+                &lease.job,
                 session_dir.clone(),
-                range,
-                lease.job.source_prompt_index,
-                lease.job.attempt,
                 clock.clone(),
                 &cancel,
             )
@@ -993,11 +1041,8 @@ impl SessionActor {
 
     async fn extract_v2_observations(
         session: &std::sync::Weak<Self>,
-        session_id: &str,
+        job: &xai_grok_memory::CaptureJob,
         session_dir: std::path::PathBuf,
-        range: xai_grok_memory::CaptureRange,
-        source_prompt_index: u32,
-        attempt: u32,
         clock: SharedV2Clock,
         cancel: &tokio_util::sync::CancellationToken,
     ) -> Result<
@@ -1013,12 +1058,16 @@ impl SessionActor {
                 "capture worker cancelled".to_owned(),
             ));
         };
+        let session_id = &job.session_id;
+        let (range, source_prompt_index, attempt) =
+            (job.range, job.source_prompt_index, job.attempt);
+        let unavailable = || CaptureExtractionFailure::terminal("missing extraction route");
+        let expected = job.route_pin.ok_or_else(unavailable)?;
         let saved = session_snapshot
             .memory
             .capture_routes
             .borrow_mut()
             .remove(&source_prompt_index);
-        let unavailable = || CaptureExtractionFailure::terminal("missing extraction route");
         let (route, deadline) = match saved {
             Some(CaptureRoute::Pinned(route, deadline)) => (route, deadline),
             Some(CaptureRoute::Unavailable) => return Err(unavailable()),
@@ -1031,42 +1080,21 @@ impl SessionActor {
                 (Box::new(route), None)
             }
         };
+        if route.capture_pin() != expected {
+            return Err(CaptureExtractionFailure::terminal(
+                "extraction route or account changed",
+            ));
+        }
         let deadline = deadline.unwrap_or_else(|| tokio::time::Instant::now() + EXTRACTION_TIMEOUT);
         session_snapshot.memory.capture_routes.borrow_mut().insert(
             source_prompt_index,
             CaptureRoute::Pinned(route.clone(), Some(deadline)),
         );
         let model = route.model.clone();
-        let fixed = route.prepare(
-            build_extraction_request(
-                session_id,
-                range,
-                CondensedTranscript {
-                    json: String::new(),
-                    stats: Default::default(),
-                },
-            ),
-            EXTRACTION_MAX_OUTPUT_TOKENS,
-        );
-        let fixed_bytes = fixed
-            .items
-            .iter()
-            .map(|item| serde_json::to_vec(item).map_or(usize::MAX / 4, |v| v.len()))
-            .sum::<usize>()
-            + fixed
-                .json_schema
-                .map_or(0, |schema| schema.to_string().len())
-            + 512;
-        let no_room =
-            || CaptureExtractionFailure::terminal("extraction input exceeds route capacity");
-        let mut budget = TranscriptBudget::for_context_window(
-            route.context_window,
-            route.budget(EXTRACTION_MAX_OUTPUT_TOKENS) as usize,
-            fixed_bytes,
-            route.max_bytes.saturating_sub(fixed_bytes),
-            attempt,
-        )
-        .ok_or_else(no_room)?;
+        let (output, mut budget) = extraction_budget(&route, session_id, range, attempt)
+            .ok_or_else(|| {
+                CaptureExtractionFailure::terminal("extraction input exceeds route capacity")
+            })?;
         let storage = session_snapshot
             .memory
             .writable_storage()
@@ -1086,12 +1114,12 @@ impl SessionActor {
             drop(session_snapshot);
             log_condensation(range, attempt, &transcript.stats);
             let sampling_client = route
-                .client(EXTRACTION_MAX_OUTPUT_TOKENS)
+                .client(output)
                 .await
                 .map_err(CaptureExtractionFailure::terminal)?;
             let request = route.prepare(
                 build_extraction_request(session_id, range, transcript),
-                EXTRACTION_MAX_OUTPUT_TOKENS,
+                output,
             );
             if storage.preflight_v2().is_err() {
                 return Err(cancelled_read());
@@ -2263,6 +2291,100 @@ mod tests {
             })
             .await;
         });
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn capture_restart_on_another_provider_rejects_retry_before_read_or_send() {
+        use super::super::support::{actor_on_row, entry_with_search_flag, manager_with_entries};
+        use xai_grok_shell_base::provider::AuthMethod;
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (models, temp) = manager_with_entries();
+                let actor = actor_on_row("chat", models).await;
+                let root = temp.path().join("memory-v2");
+                let workspace = root.join("workspaces/ws");
+                init_v2_scopes(&root, &root.join("global"), &workspace);
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let mut binding = actor.memory_binding().await.unwrap();
+                let mut entry = entry_with_search_flag("chat", false);
+                let bind =
+                    |binding: &mut xai_chat_state::RequestTransportBinding,
+                     endpoint: &str,
+                     entry: &mut crate::agent::config::ModelEntry| {
+                        entry.info.base_url = endpoint.into();
+                        binding.config.base_url = endpoint.into();
+                        binding.credentials = xai_chat_state::Credentials {
+                            route: Some(entry.info.bind(endpoint, AuthMethod::ApiKey)),
+                            api_key: Some("fixture".into()),
+                            auth_type: xai_chat_state::AuthType::ApiKey,
+                            ..Default::default()
+                        };
+                    };
+                bind(&mut binding, "https://a.example/v1", &mut entry);
+                actor
+                    .chat_state_handle
+                    .install_transport_binding(binding.clone())
+                    .await
+                    .unwrap();
+                let original = actor.memory_route(AuxiliaryRole::Extract).await.unwrap();
+                let store = V2CaptureStore::open(&workspace, V2MemoryScope::Workspace).unwrap();
+                let session_id = actor.session_info.id.to_string();
+                store
+                    .enqueue_pinned(
+                        &session_id,
+                        seed_range(),
+                        0,
+                        true,
+                        Some(original.capture_pin()),
+                    )
+                    .unwrap();
+                let claim = |store: &V2CaptureStore, now| {
+                    store
+                        .claim(&ClaimRequest {
+                            owner: "worker".into(),
+                            now,
+                            duration: CAPTURE_LEASE,
+                        })
+                        .unwrap()
+                        .unwrap()
+                };
+                store
+                    .fail_retryable(&claim(&store, 10), 11, "retry")
+                    .unwrap();
+                drop(store);
+                drop(original);
+                bind(
+                    &mut binding,
+                    &format!("http://{}/v1", listener.local_addr().unwrap()),
+                    &mut entry,
+                );
+                actor
+                    .chat_state_handle
+                    .install_transport_binding(binding)
+                    .await
+                    .unwrap();
+                assert!(actor.memory.capture_routes.borrow().is_empty());
+                let store = V2CaptureStore::open(&workspace, V2MemoryScope::Workspace).unwrap();
+                let retry = claim(&store, 12);
+                let failure = SessionActor::extract_v2_observations(
+                    &Arc::downgrade(&actor),
+                    &retry.job,
+                    temp.path().to_owned(),
+                    Arc::new(FixedCaptureClock(12)),
+                    &tokio_util::sync::CancellationToken::new(),
+                )
+                .await
+                .err()
+                .unwrap();
+                assert_eq!(failure.retry, CaptureRetry::Never);
+                assert_eq!(failure.detail, "extraction route or account changed");
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(20), listener.accept())
+                        .await
+                        .is_err()
+                );
+            })
+            .await;
     }
 
     #[test]

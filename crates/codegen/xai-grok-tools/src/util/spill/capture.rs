@@ -15,9 +15,25 @@ pub struct Pipes {
     pub incomplete: bool,
 }
 
+struct TerminalText<'a>(&'a mut Vec<u8>);
+
+impl vte::Perform for TerminalText<'_> {
+    fn print(&mut self, ch: char) {
+        self.0
+            .extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes());
+    }
+
+    fn execute(&mut self, byte: u8) {
+        if matches!(byte, b'\n' | b'\r' | b'\t') {
+            self.0.push(byte);
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Capture {
     pending: Pipes,
+    parsers: [vte::Parser; 2],
     // Monitors may emit complete scrubbed events immediately while their
     // original records remain pending in the overlap for the durable output.
     visible: [usize; 2],
@@ -46,12 +62,13 @@ impl Capture {
             return String::new();
         }
         let mut out = String::new();
-        for ((pending, next), visible) in [
+        for (((pending, next), visible), parser) in [
             (&mut self.pending.stdout, pipes.stdout),
             (&mut self.pending.stderr, pipes.stderr),
         ]
         .into_iter()
         .zip(&mut self.visible)
+        .zip(&mut self.parsers)
         {
             if next.is_empty() && !finish {
                 continue;
@@ -67,11 +84,8 @@ impl Capture {
                 return out;
             }
             let previous = pending.len();
-            if pending.is_empty() {
-                *pending = next;
-            } else {
-                pending.extend(next);
-            }
+            // Keep split control sequences and UTF-8 local to each pipe.
+            parser.advance(&mut TerminalText(pending), &next);
             let from = previous.saturating_sub(SECRET_SCRUB_SEAM_OVERLAP_BYTES);
             let through = pending
                 .len()
@@ -226,6 +240,45 @@ mod tests {
             )
         );
         assert_eq!(spill.read(REFERENCE).await.unwrap(), logged);
+    }
+
+    #[tokio::test]
+    async fn spill_holds_colored_multiline_credentials_across_pipe_chunks() {
+        let input = format!(
+            "safe\n-----BE\x1b[32mGIN PRIVATE KEY-----\x1b[0m\n{}-----END PRIVATE KEY-----\napi_key:\x1b[0m\nfixtureCredential123\n{}",
+            "inert-body\n".repeat(600),
+            "after\n".repeat(3000)
+        );
+        for chunk in [1, 7, 4096, 5000] {
+            let spill = SpillContext::new(Arc::new(Store::default()));
+            let mut capture = Capture::new(Some(spill.clone()));
+            let mut logged = String::new();
+            for bytes in input.as_bytes().chunks(chunk) {
+                logged.push_str(&capture.push(
+                    Pipes {
+                        stdout: bytes.to_vec(),
+                        ..Pipes::default()
+                    },
+                    false,
+                    true,
+                ));
+            }
+            logged.push_str(&capture.push(Pipes::default(), true, true));
+            capture.finish(500, "").await;
+            for text in [
+                logged,
+                spill.read(REFERENCE).await.unwrap(),
+                capture.preview.unwrap(),
+            ] {
+                assert!(text.contains("safe"));
+                assert!(!text.contains("inert-body"));
+                assert!(!text.contains("fixtureCredential"));
+            }
+        }
+        assert_eq!(
+            terminal_boundary(b"Authorization: Bearer\x1b[0m\n", true),
+            0
+        );
     }
 
     #[tokio::test]

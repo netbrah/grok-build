@@ -504,7 +504,72 @@ impl ProviderRefreshOutcome {
     }
 }
 
+/// Plan helpers own their OAuth refresh. Never seed or read the ordinary helper
+/// token slot, which would let a rejected lease survive cache invalidation.
+#[derive(Debug)]
+struct PlanBearer {
+    issuer: AuthProviderRef,
+    lease: xai_grok_auth::LeasedCredentialProvider,
+}
+
+impl xai_grok_sampler::BearerResolver for PlanBearer {
+    fn leased_credential(&self) -> Option<&xai_grok_auth::LeasedCredentialProvider> {
+        Some(&self.lease)
+    }
+
+    fn current_bearer(&self) -> Option<String> {
+        self.lease.current_bearer()
+    }
+
+    fn permits_destination(&self, url: &str) -> bool {
+        self.issuer.authorized() && self.lease.permits_destination(url)
+    }
+
+    fn prepare_for_send(
+        &self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            let Some(_issuance_guard) = self.issuer.locked_slot().await else {
+                self.lease.invalidate_cached_lease();
+                return;
+            };
+            let token = mint_provider_token(&self.issuer, false, None)
+                .await
+                .ok()
+                .filter(|minted| !minted_token_is_stale(minted, &self.issuer.config))
+                .map(|minted| minted.token);
+            self.lease.set_lease_token(token);
+        })
+    }
+}
+
 impl AuthProviderRef {
+    pub fn plan_resolver(
+        &self,
+        binding: &xai_grok_shell_base::provider::ModelBinding,
+        model: &str,
+        base_url: &str,
+    ) -> Option<xai_grok_sampler::SharedBearerResolver> {
+        use xai_grok_auth::{LeasedCredentialProvider, LeasedRouteKind};
+        use xai_grok_shell_base::provider::RouteProfile;
+
+        let kind = match binding.provider.profile {
+            RouteProfile::ChatGptPlan => LeasedRouteKind::ChatGptPlan,
+            RouteProfile::CopilotPlan => LeasedRouteKind::CopilotPlan,
+            _ => return None,
+        };
+        if !binding.provider.admits_openai(base_url)
+            || !self.permits(model, base_url)
+            || self.scope() != binding.helper_scope
+        {
+            return None;
+        }
+        Some(std::sync::Arc::new(PlanBearer {
+            issuer: self.clone(),
+            lease: LeasedCredentialProvider::new(kind, None),
+        }))
+    }
+
     /// The slot, locked for a mutating operation.
     /// A removed provider drops its cached token and yields `None`, failing closed.
     /// An unresolved ref (revived from bytes) fails closed without touching the shared slot.

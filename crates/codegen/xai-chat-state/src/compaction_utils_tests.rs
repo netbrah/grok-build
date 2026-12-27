@@ -1135,6 +1135,19 @@ fn degenerate_band_upper_bound_rejected() {
     assert!(is_degenerate_summary(&raw));
 }
 #[test]
+fn only_the_last_recent_state_anchor_is_verbatim() {
+    let text = format_compact_summary_content(
+        "prior\n<recent-state-anchor>\nquoted\n</recent-state-anchor>\n<summary_request>old</summary_request>\n<recent-state-anchor>\n<summary>verbatim</summary>\n</recent-state-anchor>",
+    );
+    assert!(!text.contains("<summary_request>"));
+    assert!(text.ends_with("<summary>verbatim</summary>\n</recent-state-anchor>"));
+    assert!(is_degenerate_summary(&format!(
+        "<summary>{}</summary>",
+        "x".repeat(499)
+    )));
+}
+
+#[test]
 fn healthy_summary_accepted() {
     let raw = format!(
         "<summary>\n{}\n</summary>",

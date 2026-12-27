@@ -271,7 +271,7 @@ impl SessionActor {
         let is_error = matches!(&item, ConversationItem::ToolResult(tool) if tool.is_error);
         let accepted = self
             .chat_state_handle
-            .accept_tool_result(item, position, ticket.token())
+            .accept_tool_result(item, position, Box::new(ticket))
             .await;
         CURRENT_BATCH.with(|batch| match accepted {
             Ok(true) => {
@@ -681,6 +681,67 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn tool_calls_skipped_after_an_earlier_result_are_fenced_and_counted() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                for stopped in [false, true] {
+                    let (actor, _gateway) = super::super::support::build_actor().await;
+                    let head = actor
+                        .chat_state_handle
+                        .capture_turn_snapshot()
+                        .await
+                        .unwrap()
+                        .head;
+                    let items = vec![ConversationItem::assistant_tool_calls(vec![call(
+                        "skipped", "{}",
+                    )])];
+                    let pending = PendingStep::new(head, &items);
+                    actor
+                        .chat_state_handle
+                        .push_attempt_response(items, false, head, Default::default())
+                        .await
+                        .unwrap();
+                    let worker = actor.compaction.cancel.worker();
+                    worker
+                        .scope(pending.scope(async {
+                            if stopped {
+                                actor.compaction.cancel.request_cancel();
+                            }
+                            let skipped = crate::sampling::types::ToolCallResponse {
+                                id: "skipped".into(),
+                                kind: "function".into(),
+                                function: crate::sampling::types::ToolCallFunction::new(
+                                    "lookup", "{}",
+                                ),
+                            };
+                            actor
+                                .execute_tool_calls_batch(
+                                    &actor.turn_inventory(),
+                                    vec![skipped],
+                                    &mut vec![],
+                                    &mut Some(super::super::ToolLoop::Cancelled),
+                                    None,
+                                    None,
+                                )
+                                .await
+                                .unwrap();
+                        }))
+                        .await;
+                    let mut guard = LoopGuard::default();
+                    guard
+                        .finish(pending, "lookup".into(), StepKind::Ordinary)
+                        .unwrap();
+                    assert_eq!(guard.run_len, if stopped { 0 } else { 1 });
+                    assert_eq!(
+                        actor.chat_state_handle.get_conversation().await.len(),
+                        head.item_count + if stopped { 1 } else { 2 }
+                    );
+                }
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn stop_between_parallel_answers_never_completes_a_step() {
         tokio::task::LocalSet::new()
             .run_until(async {
@@ -766,7 +827,7 @@ mod tests {
                             .accept_tool_result(
                                 ConversationItem::tool_result("b", "old"),
                                 old,
-                                Default::default(),
+                                Box::new(actor.compaction.cancel.ticket()),
                             )
                             .await
                             .unwrap();

@@ -188,6 +188,7 @@ pub struct ExitStatus {
 }
 
 enum TerminalCommand {
+    ReapOrphans,
     /// A detached post-exit drain finished; complete the task with its output.
     DrainedOutput {
         task_id: String,
@@ -196,12 +197,14 @@ enum TerminalCommand {
     },
 
     Run {
+        cancelled: CancellationToken,
         request: TerminalRunRequest,
         spill: Option<SpillContext>,
         reply: oneshot::Sender<Result<TerminalRunResult, ComputerError>>,
     },
 
     RunBackground {
+        cancelled: CancellationToken,
         request: TerminalRunRequest,
         spill: Option<SpillContext>,
         reply: oneshot::Sender<Result<BackgroundHandle, ComputerError>>,
@@ -309,6 +312,8 @@ impl BackgroundReason {
 }
 
 struct ProcessState {
+    // Remains armed through the handoff, including a queued but unread reply.
+    cancelled: CancellationToken,
     child: tokio::process::Child,
     workspace_permit: Option<Arc<crate::contract::WorkspacePermit>>,
     /// Unix: dropped to `None` at reap — kept through the completed-task TTL,
@@ -404,9 +409,39 @@ impl ProcessState {
     }
 
     fn notify_waiters(&mut self, result: Result<TerminalRunResult, ComputerError>) {
+        let mut delivered = false;
         for waiter in self.completion_waiters.drain(..) {
-            let _ = waiter.send(result.clone());
+            delivered |= waiter.send(result.clone()).is_ok();
         }
+        if !delivered && self.is_running() {
+            self.cancelled.cancel();
+        }
+    }
+
+    fn orphaned(&self) -> bool {
+        self.is_running()
+            && (self.cancelled.is_cancelled()
+                || (!self.bg_status.is_backgrounded()
+                    && self
+                        .completion_waiters
+                        .iter()
+                        .all(oneshot::Sender::is_closed)))
+    }
+
+    fn cancel_orphan(&mut self) {
+        send_sigkill_to_group(self);
+        if let Some(handle) = self.state_dump_handle.take() {
+            handle.abort();
+        }
+        self.explicitly_killed = true;
+        self.capture.incomplete = true;
+        self.end_wall_time = Some(std::time::SystemTime::now());
+        // The normal exiting path retries the reap and retains the permit
+        // until the child is collected, even if the first wait would block.
+        self.mark_exited(ExitStatus {
+            exit_code: None,
+            signal: Some("cancelled".to_owned()),
+        });
     }
 
     /// Front-and-back truncation by char count (not bytes); `to_result` re-joins the halves.
@@ -1070,6 +1105,13 @@ impl LocalTerminalActor {
 
     async fn handle_command(&mut self, cmd: TerminalCommand) {
         match cmd {
+            TerminalCommand::ReapOrphans => {
+                for process in self.processes.values_mut() {
+                    if process.orphaned() {
+                        process.cancel_orphan();
+                    }
+                }
+            }
             TerminalCommand::DrainedOutput {
                 task_id,
                 output,
@@ -1105,18 +1147,21 @@ impl LocalTerminalActor {
                 }
             }
             TerminalCommand::Run {
+                cancelled,
                 request,
                 spill,
                 reply,
             } if !reply.is_closed() => {
-                self.handle_run(request, spill, reply).await;
+                self.handle_run(request, spill, cancelled, reply).await;
             }
             TerminalCommand::RunBackground {
+                cancelled,
                 request,
                 spill,
                 reply,
             } if !reply.is_closed() => {
-                self.handle_run_background(request, spill, reply).await;
+                self.handle_run_background(request, spill, cancelled, reply)
+                    .await;
             }
             TerminalCommand::Run { .. } | TerminalCommand::RunBackground { .. } => {}
             TerminalCommand::GetTask { task_id, reply } => {
@@ -1259,6 +1304,7 @@ impl LocalTerminalActor {
         &mut self,
         request: TerminalRunRequest,
         spill: Option<SpillContext>,
+        cancelled: CancellationToken,
         reply: oneshot::Sender<Result<TerminalRunResult, ComputerError>>,
     ) {
         // Foreground callers never see this id; the reply goes back on the oneshot.
@@ -1302,7 +1348,8 @@ impl LocalTerminalActor {
             }
         };
 
-        let process_state = ProcessState {
+        let mut process_state = ProcessState {
+            cancelled,
             child,
             workspace_permit: request.workspace_permit,
             process_group: Some(self.enroll_spawned(process_group)),
@@ -1364,6 +1411,9 @@ impl LocalTerminalActor {
         if let Some(pid) = process_state.child.id() {
             self.child_exit.watch(pid);
         }
+        if process_state.orphaned() {
+            process_state.cancel_orphan();
+        }
         self.processes.insert(internal_id, process_state);
     }
 
@@ -1418,6 +1468,7 @@ impl LocalTerminalActor {
         &mut self,
         request: TerminalRunRequest,
         spill: Option<SpillContext>,
+        cancelled: CancellationToken,
         reply: oneshot::Sender<Result<BackgroundHandle, ComputerError>>,
     ) {
         // Background commands fork the current shell state but don't update it on exit.
@@ -1461,7 +1512,8 @@ impl LocalTerminalActor {
 
         let task_id = uuid::Uuid::now_v7().to_string();
 
-        let process_state = ProcessState {
+        let mut process_state = ProcessState {
+            cancelled,
             child,
             workspace_permit: request.workspace_permit,
             process_group: Some(self.enroll_spawned(process_group)),
@@ -1517,13 +1569,20 @@ impl LocalTerminalActor {
         if let Some(pid) = pid {
             self.child_exit.watch(pid);
         }
-        self.processes.insert(task_id.clone(), process_state);
-
-        let _ = reply.send(Ok(BackgroundHandle {
-            task_id,
-            output_file: request.output_file,
-            pid,
-        }));
+        if reply
+            .send(Ok(BackgroundHandle {
+                task_id: task_id.clone(),
+                output_file: request.output_file,
+                pid,
+            }))
+            .is_err()
+            || process_state.orphaned()
+        {
+            process_state.cancel_orphan();
+        } else if let Some(permit) = &process_state.workspace_permit {
+            permit.background(&task_id);
+        }
+        self.processes.insert(task_id, process_state);
     }
 
     /// Register a completion waiter and return immediately.
@@ -1917,6 +1976,10 @@ impl LocalTerminalActor {
             return;
         }
 
+        if process.orphaned() {
+            process.cancel_orphan();
+        }
+
         // An exited task may still hold a live child. Escalate to SIGKILL if
         // needed, drain the pipes once it dies, and keep trying to collect it.
         if let Some(recorded_status) = process.lifecycle.exit_status().cloned() {
@@ -2152,7 +2215,15 @@ impl LocalTerminalActor {
         process.timeout = BACKGROUND_MAX_RUNTIME;
         let result = Ok(process.to_result());
         process.notify_waiters(result);
+        if process.orphaned() {
+            process.cancel_orphan();
+            self.processes.insert(old_key.to_owned(), process);
+            return false;
+        }
         let tool_call_id = process.tool_call_id.clone();
+        if let Some(permit) = &process.workspace_permit {
+            permit.background(&tool_call_id);
+        }
 
         tracing::info!(
             tool_call_id = %tool_call_id,
@@ -2674,6 +2745,50 @@ impl LocalTerminalBackend {
     }
 }
 
+/// The actor can enqueue a successful reply just before the caller disappears.
+/// Only consuming it transfers ownership, even for explicitly backgrounded runs.
+struct PendingRun<'a> {
+    tx: &'a mpsc::Sender<TerminalCommand>,
+    cancelled: Option<CancellationToken>,
+}
+
+impl Drop for PendingRun<'_> {
+    fn drop(&mut self) {
+        if let Some(cancelled) = self.cancelled.take() {
+            cancelled.cancel();
+            // A full queue cannot lose the cancellation. The next sweep also
+            // checks the token before considering auto-backgrounding.
+            let _ = self.tx.try_send(TerminalCommand::ReapOrphans);
+        }
+    }
+}
+
+impl LocalTerminalBackend {
+    async fn submit_run<T>(
+        &self,
+        command: impl FnOnce(
+            CancellationToken,
+            oneshot::Sender<Result<T, ComputerError>>,
+        ) -> TerminalCommand,
+    ) -> Result<T, ComputerError> {
+        let (tx, rx) = oneshot::channel();
+        let cancelled = CancellationToken::new();
+        self.cmd_tx
+            .send(command(cancelled.clone(), tx))
+            .await
+            .map_err(|_| ComputerError::io("terminal actor shut down"))?;
+        let mut pending = PendingRun {
+            tx: &self.cmd_tx,
+            cancelled: Some(cancelled),
+        };
+        let result = rx
+            .await
+            .map_err(|_| ComputerError::io("terminal actor dropped reply channel"))?;
+        pending.cancelled = None;
+        result
+    }
+}
+
 impl Default for LocalTerminalBackend {
     fn default() -> Self {
         Self::new()
@@ -2691,20 +2806,13 @@ impl TerminalBackend for LocalTerminalBackend {
         request: TerminalRunRequest,
         spill: Option<SpillContext>,
     ) -> Result<TerminalRunResult, ComputerError> {
-        let (reply_tx, reply_rx) = oneshot::channel();
-
-        self.cmd_tx
-            .send(TerminalCommand::Run {
-                request,
-                spill,
-                reply: reply_tx,
-            })
-            .await
-            .map_err(|_| ComputerError::io("terminal actor shut down"))?;
-
-        reply_rx
-            .await
-            .map_err(|_| ComputerError::io("terminal actor dropped reply channel"))?
+        self.submit_run(|cancelled, reply| TerminalCommand::Run {
+            request,
+            spill,
+            cancelled,
+            reply,
+        })
+        .await
     }
 
     async fn run_background(
@@ -2719,20 +2827,13 @@ impl TerminalBackend for LocalTerminalBackend {
         request: TerminalRunRequest,
         spill: Option<SpillContext>,
     ) -> Result<BackgroundHandle, ComputerError> {
-        let (reply_tx, reply_rx) = oneshot::channel();
-
-        self.cmd_tx
-            .send(TerminalCommand::RunBackground {
-                request,
-                spill,
-                reply: reply_tx,
-            })
-            .await
-            .map_err(|_| ComputerError::io("terminal actor shut down"))?;
-
-        reply_rx
-            .await
-            .map_err(|_| ComputerError::io("terminal actor dropped reply channel"))?
+        self.submit_run(|cancelled, reply| TerminalCommand::RunBackground {
+            request,
+            spill,
+            cancelled,
+            reply,
+        })
+        .await
     }
 
     async fn get_task(&self, task_id: &str) -> Option<TaskSnapshot> {
@@ -3539,6 +3640,49 @@ mod tests {
     use crate::computer::types::TaskKind;
     use std::ffi::OsString;
     use std::path::PathBuf;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn tool_dispatch_reaps_dropped_foreground_and_unread_background_replies() {
+        use crate::contract::{WorkspaceLock, WorkspacePermit};
+
+        let backend = LocalTerminalBackend::new();
+        for mode in ["foreground", "transition", "background"] {
+            let lock = Arc::new(WorkspaceLock::default());
+            let mut request = make_request("exec sleep 60");
+            request.auto_background_on_timeout = true;
+            request.workspace_permit =
+                Some(WorkspacePermit::write(lock.clone(), None).await.unwrap());
+            // Poll exactly once. Subsequent actor commands provide a FIFO barrier
+            // without letting the caller consume a queued background reply.
+            if mode == "background" {
+                let mut run = backend.run_background(request);
+                assert!(futures::poll!(&mut run).is_pending());
+                assert!(
+                    backend
+                        .list_tasks()
+                        .await
+                        .iter()
+                        .any(|task| task.exit_code.is_none())
+                );
+                assert!(lock.try_read().is_err());
+                drop(run);
+            } else {
+                let mut run = backend.run(request);
+                assert!(futures::poll!(&mut run).is_pending());
+                if mode == "transition" {
+                    assert!(backend.background_foreground_command("test").await);
+                } else {
+                    let _ = backend.list_tasks().await;
+                }
+                assert!(lock.try_read().is_err());
+                drop(run);
+            }
+            let _guard = tokio::time::timeout(Duration::from_secs(5), lock.write())
+                .await
+                .unwrap_or_else(|_| panic!("{mode} orphan retained workspace"));
+        }
+    }
 
     fn make_request(command: &str) -> TerminalRunRequest {
         let output_file = std::env::temp_dir().join(format!(
@@ -4657,11 +4801,19 @@ mod tests {
         let backend = std::sync::Arc::new(LocalTerminalBackend::new_with_tick_interval(
             Duration::from_millis(20),
         ));
+        let (notifications, mut spawned) = ToolNotificationHandle::channel();
         let run = tokio::spawn({
             let backend = backend.clone();
-            async move { backend.run(make_request("sleep 5 &\necho done")).await }
+            async move {
+                let mut request = make_request("sleep 5 &\necho done");
+                request.notification_handle = notifications;
+                backend.run(request).await
+            }
         });
 
+        // The initial chunk follows spawn. Login shell initialization alone
+        // can exceed the delay intended for the shell to exit into the drain.
+        spawned.recv().await.expect("foreground command spawned");
         tokio::time::sleep(Duration::from_millis(500)).await;
         backend.kill_foreground_commands().await;
 
