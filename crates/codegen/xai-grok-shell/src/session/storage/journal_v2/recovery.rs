@@ -19,6 +19,7 @@ pub(super) struct Disk {
     pub frames: Vec<Frame>,
     pub leases: Vec<Lease>,
     pub active: Option<PathBuf>,
+    pub segments: Vec<PathBuf>,
 }
 
 fn segments(root: &Path, leases: &[Lease], last: u64) -> io::Result<BTreeMap<u64, BTreeSet<u64>>> {
@@ -122,6 +123,7 @@ pub(super) fn scan_at(root: &Path, cut: Option<SegmentCutRef>) -> io::Result<Dis
     }
     let mut frames = Vec::new();
     let mut active = None;
+    let mut accepted_segments = Vec::new();
     for (lease, indices, seal) in chain.into_iter().rev() {
         let mut reached = false;
         'segments: for (expected, &index) in (0..).zip(indices) {
@@ -129,6 +131,7 @@ pub(super) fn scan_at(root: &Path, cut: Option<SegmentCutRef>) -> io::Result<Dis
                 return Err(invalid("missing rolled segment"));
             }
             let path = segment::path(root, lease, index);
+            accepted_segments.push(path.clone());
             let mut reader = BufReader::new(fs::open(&path)?);
             let mut used = 0;
             while let Some(frame) = line(&mut reader, &mut buf, SEGMENT_LIMIT - used)? {
@@ -174,5 +177,6 @@ pub(super) fn scan_at(root: &Path, cut: Option<SegmentCutRef>) -> io::Result<Dis
         frames,
         leases,
         active,
+        segments: accepted_segments,
     })
 }

@@ -108,6 +108,7 @@ impl crate::session::SessionTranscriptReader {
                     | "announcement_state.json"
                     | "rewind_points.jsonl"
                     | "btw_history.jsonl"
+                    | "feedback.jsonl"
             ) || checkpoints.contains(*name)
         })
     }

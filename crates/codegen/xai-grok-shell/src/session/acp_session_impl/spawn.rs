@@ -2719,6 +2719,51 @@ impl SessionThread {
         }
     }
 
+    /// Transfer exit cleanup to a background watcher that runs `on_exit` once the
+    /// underlying session thread/task exits, returning a replacement handle whose
+    /// `is_finished()` stays `false` until both exit and `on_exit` complete (A3/F16).
+    pub fn watch_exit(self, on_exit: impl FnOnce() + Send + 'static) -> Self {
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        match self.0 {
+            SessionExit::Root(handle) => {
+                let on_exit = std::sync::Arc::new(std::sync::Mutex::new(Some(on_exit)));
+                let on_exit_thread = std::sync::Arc::clone(&on_exit);
+                if std::thread::Builder::new()
+                    .name("session-exit-watcher".into())
+                    .spawn(move || {
+                        let _done = done_rx;
+                        let _ = handle.join();
+                        if let Some(f) = on_exit_thread
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .take()
+                        {
+                            f();
+                        }
+                    })
+                    .is_err()
+                {
+                    if let Some(f) = on_exit
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take()
+                    {
+                        f();
+                    }
+                }
+                Self(SessionExit::Child(done_tx))
+            }
+            SessionExit::Child(mut exit) => {
+                tokio::spawn(async move {
+                    let _done = done_rx;
+                    exit.closed().await;
+                    on_exit();
+                });
+                Self(SessionExit::Child(done_tx))
+            }
+        }
+    }
+
     #[cfg(test)]
     pub fn from_handle(handle: std::thread::JoinHandle<()>) -> Self {
         Self(SessionExit::Root(handle))

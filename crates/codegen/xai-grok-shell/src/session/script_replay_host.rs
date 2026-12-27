@@ -220,11 +220,6 @@ impl SessionScriptReplayHost {
         }
     }
 
-    pub fn with_max_crash_restarts(mut self, max_crash_restarts: u8) -> Self {
-        self.max_crash_restarts = max_crash_restarts;
-        self
-    }
-
     pub fn persistence_tx(&self) -> &mpsc::UnboundedSender<PersistenceMsg> {
         &self.persistence_tx
     }

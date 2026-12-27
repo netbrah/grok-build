@@ -39,6 +39,7 @@ def subagent_topology(events):
 
     workers = {}
     mailbox = {}
+    recipient_queues = {}
     reserved_names = set()
     waiters = {}
     groups = {}
@@ -236,6 +237,12 @@ def subagent_topology(events):
                 raise ValueError("unknown sender")
             if recipient != "root" and recipient not in workers:
                 raise ValueError("unknown recipient")
+            if root_state == "TornDown":
+                raise Violation("BoundedLifetimeAndTeardown")
+            if sender != "root" and workers[sender]["state"] != "Running":
+                raise Violation("BoundedLifetimeAndTeardown")
+            if recipient != "root" and workers[recipient]["state"] not in ("Running", "IdleParked"):
+                raise Violation("BoundedLifetimeAndTeardown")
             if author_path != _canonical_path(sender):
                 raise Violation("AuthorIntegrity")
             sender_team = root_team if sender == "root" else workers[sender]["team_scope"]
@@ -255,6 +262,7 @@ def subagent_topology(events):
                 "team_scope": team_scope,
                 "status": "PendingDelivery",
             }
+            recipient_queues.setdefault(recipient, []).append(msg_id)
 
         elif op == "deliver":
             _, msg_id = fields(event, "op", "msg_id")
@@ -262,10 +270,18 @@ def subagent_topology(events):
             if msg_id not in mailbox or mailbox[msg_id]["status"] != "PendingDelivery":
                 raise ValueError("deliver requires PendingDelivery message")
             recip = mailbox[msg_id]["recipient"]
+            if recip == "root" and root_state != "Running":
+                raise Violation("BoundedLifetimeAndTeardown")
             if recip != "root" and (
                 workers[recip]["state"] != "Running" or not workers[recip]["resident"]
             ):
                 raise ValueError("deliver requires resident Running recipient")
+            queue = recipient_queues.get(recip, [])
+            for earlier_id in queue:
+                if earlier_id == msg_id:
+                    break
+                if mailbox[earlier_id]["status"] == "PendingDelivery":
+                    raise Violation("NoSilentMailboxLoss")
             mailbox[msg_id]["status"] = "Delivered"
 
         elif op == "consume":
@@ -273,6 +289,13 @@ def subagent_topology(events):
             strings(msg_id)
             if msg_id not in mailbox or mailbox[msg_id]["status"] != "Delivered":
                 raise ValueError("consume requires Delivered message")
+            recip = mailbox[msg_id]["recipient"]
+            queue = recipient_queues.get(recip, [])
+            for earlier_id in queue:
+                if earlier_id == msg_id:
+                    break
+                if mailbox[earlier_id]["status"] in ("PendingDelivery", "Delivered"):
+                    raise Violation("NoSilentMailboxLoss")
             mailbox[msg_id]["status"] = "Consumed"
 
         elif op == "register_waiter":
@@ -368,9 +391,18 @@ def subagent_topology(events):
                 raise Violation("GroupWakeCompleteness")
 
         elif op == "teardown_root":
-            _, woken_waiters, remaining_names = fields(
-                event, "op", "woken_waiters", "remaining_names"
-            )
+            if "rejected_msg_ids" in event:
+                _, woken_waiters, remaining_names, rejected_root_ids = fields(
+                    event, "op", "woken_waiters", "remaining_names", "rejected_msg_ids"
+                )
+                if not isinstance(rejected_root_ids, list):
+                    raise ValueError("rejected_msg_ids must be a list")
+                strings(*rejected_root_ids)
+            else:
+                _, woken_waiters, remaining_names = fields(
+                    event, "op", "woken_waiters", "remaining_names"
+                )
+                rejected_root_ids = []
             if not isinstance(woken_waiters, list) or not isinstance(remaining_names, list):
                 raise ValueError("woken_waiters and remaining_names must be lists")
             strings(*woken_waiters)
@@ -383,6 +415,16 @@ def subagent_topology(events):
                 or reserved_names
             ):
                 raise Violation("BoundedLifetimeAndTeardown")
+            unread_for_root = {
+                mid
+                for mid, msg in mailbox.items()
+                if msg["recipient"] == "root"
+                and msg["status"] in ("PendingDelivery", "Delivered")
+            }
+            if not unread_for_root.issubset(set(rejected_root_ids)):
+                raise Violation("NoSilentMailboxLoss")
+            for mid in unread_for_root:
+                mailbox[mid]["status"] = "ExplicitlyRejected"
             for waiter_id in woken_waiters:
                 if waiter_id in waiters:
                     waiters[waiter_id]["woken"] = True

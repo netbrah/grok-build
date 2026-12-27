@@ -10,11 +10,17 @@ pub enum PullResult {
     NotFound,
 }
 
-/// Fetch and publish one backend session.
-pub async fn pull_session_to_local(
+/// Fetched remote session payload awaiting fenced local hydration under `Opening` (F5).
+pub(crate) struct FetchedRemoteSession {
+    pub(crate) info: crate::session::info::Info,
+    loaded: crate::remote::client::LoadDataResponse,
+}
+
+/// Fetch and validate one backend session without touching the local filesystem (F5).
+pub(crate) async fn fetch_remote_session(
     session_id: &str,
     client: &BackendClient,
-) -> Result<PullResult, BackendError> {
+) -> Result<Option<FetchedRemoteSession>, BackendError> {
     crate::session::storage::journal_v2::validate_id(session_id).map_err(|source| {
         BackendError::Hydration {
             path: Default::default(),
@@ -28,13 +34,13 @@ pub async fn pull_session_to_local(
     }
     let loaded = match client.load_session_data(session_id).await {
         Ok(resp) => resp,
-        Err(BackendError::SessionNotFound { .. }) => return Ok(PullResult::NotFound),
+        Err(BackendError::SessionNotFound { .. }) => return Ok(None),
         Err(e) => return Err(e),
     };
 
     let remote = match loaded.session.as_ref() {
         Some(s) => s,
-        None => return Ok(PullResult::NotFound),
+        None => return Ok(None),
     };
 
     // cwd is required for local dir placement; null means the session predates cwd writeback
@@ -42,7 +48,7 @@ pub async fn pull_session_to_local(
         Some(cwd) => cwd,
         None => {
             tracing::warn!(session_id, "Cannot pull session: backend has cwd=null");
-            return Ok(PullResult::NotFound);
+            return Ok(None);
         }
     };
 
@@ -60,6 +66,16 @@ pub async fn pull_session_to_local(
             ),
         });
     }
+    Ok(Some(FetchedRemoteSession { info, loaded }))
+}
+
+/// Hydrate an already-fetched remote session into its local directory (must be called
+/// under the target directory's `Opening` reservation).
+pub(crate) async fn hydrate_fetched_session(
+    fetched: FetchedRemoteSession,
+) -> Result<crate::session::info::Info, BackendError> {
+    let FetchedRemoteSession { info, loaded } = fetched;
+    let dir = crate::session::persistence::session_dir(&info);
     #[cfg(test)]
     let home = crate::session::persistence::effective_grok_home();
     #[cfg(not(test))]
@@ -78,8 +94,25 @@ pub async fn pull_session_to_local(
         source: std::io::Error::other(e),
     })??;
 
-    tracing::info!(session_id, cwd = %info.cwd, num_messages, "Pulled session from backend");
+    tracing::info!(
+        session_id = %info.id.0,
+        cwd = %info.cwd,
+        num_messages,
+        "Pulled session from backend"
+    );
 
+    Ok(info)
+}
+
+/// Fetch and publish one backend session.
+pub async fn pull_session_to_local(
+    session_id: &str,
+    client: &BackendClient,
+) -> Result<PullResult, BackendError> {
+    let Some(fetched) = fetch_remote_session(session_id, client).await? else {
+        return Ok(PullResult::NotFound);
+    };
+    let info = hydrate_fetched_session(fetched).await?;
     Ok(PullResult::Hydrated(info))
 }
 

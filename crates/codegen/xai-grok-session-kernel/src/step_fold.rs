@@ -6,7 +6,7 @@ use thiserror::Error;
 
 use crate::frame::{
     AttemptId, Blake3Hash, BudgetLease, Frame, FrameClass, JournalEntryKind, ParkReason, Payload,
-    ReplayPolicy, SignalKey, StepEffect, StepId, StepOutcome, WakeReason,
+    ReplayPolicy, SignalKey, StepEffect, StepId, StepOutcome, WaitPolicy, WakeReason,
     entry_allows_out_of_band, workflow_lane_key, workflow_root_lane_key,
 };
 
@@ -46,6 +46,7 @@ pub enum CrashSettlement {
     None,
     Interrupted,
     RestartLimitExceeded,
+    Cancelled,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -84,11 +85,30 @@ pub enum StepFoldError {
 
 /// Pure core guard: a `Never` step may start at most one attempt; a `Safe` step
 /// may start from `Intended` (initial or post-crash) or warm-retry from `Running`.
-pub const fn can_start_attempt(replay: ReplayPolicy, attempts: u32, phase: StepPhase) -> bool {
+/// Cancelled steps may never start a new attempt.
+pub const fn can_start_attempt(
+    replay: ReplayPolicy,
+    attempts: u32,
+    phase: StepPhase,
+    cancel_requested: bool,
+) -> bool {
+    if cancel_requested {
+        return false;
+    }
     match replay {
         ReplayPolicy::Never => matches!(phase, StepPhase::Intended) && attempts == 0,
         ReplayPolicy::Safe => matches!(phase, StepPhase::Intended | StepPhase::Running),
     }
+}
+
+/// Pure core guard: bind side-effect execution to the current active attempt
+/// so at most one effect executes per started attempt.
+pub const fn can_execute_effect(
+    phase: StepPhase,
+    attempts: u32,
+    last_effect_attempt: u32,
+) -> bool {
+    matches!(phase, StepPhase::Running) && attempts >= 1 && last_effect_attempt < attempts
 }
 
 /// Pure core guard: crash recovery transition for a single step.
@@ -98,6 +118,7 @@ pub const fn recover_step_phase(
     crash_restarts: u8,
     max_crash_restarts: u8,
     has_live_non_detached_child: bool,
+    cancel_requested: bool,
 ) -> RecoveryDecision {
     match phase {
         StepPhase::Parked => RecoveryDecision {
@@ -106,39 +127,53 @@ pub const fn recover_step_phase(
             settlement: CrashSettlement::None,
             charge_lease: false,
         },
-        StepPhase::Running => match replay {
-            ReplayPolicy::Never => RecoveryDecision {
-                next_phase: if has_live_non_detached_child {
-                    StepPhase::Completing
-                } else {
-                    StepPhase::Settled
+        StepPhase::Running => {
+            if cancel_requested {
+                return RecoveryDecision {
+                    next_phase: if has_live_non_detached_child {
+                        StepPhase::Completing
+                    } else {
+                        StepPhase::Settled
+                    },
+                    next_crash_restarts: crash_restarts,
+                    settlement: CrashSettlement::Cancelled,
+                    charge_lease: true,
+                };
+            }
+            match replay {
+                ReplayPolicy::Never => RecoveryDecision {
+                    next_phase: if has_live_non_detached_child {
+                        StepPhase::Completing
+                    } else {
+                        StepPhase::Settled
+                    },
+                    next_crash_restarts: crash_restarts,
+                    settlement: CrashSettlement::Interrupted,
+                    charge_lease: true,
                 },
-                next_crash_restarts: crash_restarts,
-                settlement: CrashSettlement::Interrupted,
-                charge_lease: true,
-            },
-            ReplayPolicy::Safe => {
-                if crash_restarts >= max_crash_restarts {
-                    RecoveryDecision {
-                        next_phase: if has_live_non_detached_child {
-                            StepPhase::Completing
-                        } else {
-                            StepPhase::Settled
-                        },
-                        next_crash_restarts: crash_restarts,
-                        settlement: CrashSettlement::RestartLimitExceeded,
-                        charge_lease: true,
-                    }
-                } else {
-                    RecoveryDecision {
-                        next_phase: StepPhase::Intended,
-                        next_crash_restarts: crash_restarts.saturating_add(1),
-                        settlement: CrashSettlement::None,
-                        charge_lease: true,
+                ReplayPolicy::Safe => {
+                    if crash_restarts >= max_crash_restarts {
+                        RecoveryDecision {
+                            next_phase: if has_live_non_detached_child {
+                                StepPhase::Completing
+                            } else {
+                                StepPhase::Settled
+                            },
+                            next_crash_restarts: crash_restarts,
+                            settlement: CrashSettlement::RestartLimitExceeded,
+                            charge_lease: true,
+                        }
+                    } else {
+                        RecoveryDecision {
+                            next_phase: StepPhase::Intended,
+                            next_crash_restarts: crash_restarts.saturating_add(1),
+                            settlement: CrashSettlement::None,
+                            charge_lease: true,
+                        }
                     }
                 }
             }
-        },
+        }
         StepPhase::Intended | StepPhase::Completing | StepPhase::Settled => RecoveryDecision {
             next_phase: phase,
             next_crash_restarts: crash_restarts,
@@ -320,6 +355,7 @@ fn run_crash_recovery(state: &mut StepFoldState, max_crash_restarts: u8) {
                     step.crash_restarts,
                     max_crash_restarts,
                     false,
+                    step.cancel_requested,
                 ),
             )
         })
@@ -351,6 +387,7 @@ fn run_crash_recovery(state: &mut StepFoldState, max_crash_restarts: u8) {
                     step.crash_restarts,
                     max_crash_restarts,
                     true,
+                    step.cancel_requested,
                 );
                 if decisions.get(step_id) != Some(&updated) {
                     decisions.insert(step_id.clone(), updated);
@@ -392,6 +429,7 @@ fn run_crash_recovery(state: &mut StepFoldState, max_crash_restarts: u8) {
             CrashSettlement::RestartLimitExceeded => Some(StepOutcome::RestartLimitExceeded {
                 crash_restarts: step.crash_restarts.saturating_add(1),
             }),
+            CrashSettlement::Cancelled => Some(StepOutcome::Cancelled),
         };
 
         if let Some(outcome) = settled_outcome {
@@ -465,6 +503,19 @@ pub fn apply_step_frame(
         } => {
             if state.steps.contains_key(step_id) {
                 return Err(StepFoldError::DuplicateStepId);
+            }
+            if matches!(
+                effect,
+                StepEffect::NestedToolCall { parent_step, .. }
+                    if parent_step_id.as_ref() != Some(parent_step)
+            ) || matches!(
+                effect,
+                StepEffect::SubagentInvocation {
+                    detached: effect_detached,
+                    ..
+                } if *detached != *effect_detached
+            ) {
+                return Err(StepFoldError::InvalidTransition);
             }
             if let Some(parent_id) = parent_step_id {
                 let parent = state
@@ -580,7 +631,12 @@ pub fn apply_step_frame(
             if step.crash_restarts > max_crash_restarts {
                 return Err(StepFoldError::RestartLimitExceeded);
             }
-            if !can_start_attempt(step.replay, step.attempts, step.phase) {
+            if !can_start_attempt(
+                step.replay,
+                step.attempts,
+                step.phase,
+                step.cancel_requested,
+            ) {
                 return Err(StepFoldError::InvalidTransition);
             }
             if Some(*attempt_no) != step.attempts.checked_add(1) {
@@ -698,16 +754,99 @@ pub fn apply_step_frame(
             Ok(())
         }
         JournalEntryKind::StepResumed { step_id, wake } => {
-            let phase = state
+            let step = state
                 .steps
                 .get(step_id)
-                .ok_or(StepFoldError::InvalidTransition)?
-                .phase;
-            if phase != StepPhase::Parked {
+                .ok_or(StepFoldError::InvalidTransition)?;
+            if step.phase != StepPhase::Parked {
                 return Err(StepFoldError::InvalidTransition);
             }
-            if let WakeReason::Signal { key, .. } = wake {
-                let slot_key = (step_id.clone(), key.clone());
+            let consume_signal_key: Option<SignalKey> = match wake {
+                WakeReason::Signal { key, .. } => {
+                    let key_registered = step.signal_keys.contains(key)
+                        || (step.signal_keys.is_empty()
+                            && matches!(step.park_reason, Some(ParkReason::ExternalSignal)));
+                    if !key_registered {
+                        return Err(StepFoldError::InvalidTransition);
+                    }
+                    let slot_key = (step_id.clone(), key.clone());
+                    let prev = state.signals.get(&slot_key).copied().unwrap_or_default();
+                    advance_signal_slot(prev, SignalOp::Consume)?;
+                    Some(key.clone())
+                }
+                WakeReason::HumanResponse { interaction_id } => {
+                    match &step.park_reason {
+                        Some(ParkReason::HumanInteraction {
+                            interaction_id: parked_id,
+                            ..
+                        }) if parked_id == interaction_id => {}
+                        _ => return Err(StepFoldError::InvalidTransition),
+                    }
+                    let sig_key = SignalKey::new(interaction_id.clone());
+                    let slot_key = (step_id.clone(), sig_key.clone());
+                    match state.signals.get(&slot_key).copied().unwrap_or_default() {
+                        SignalSlot::Buffered => Some(sig_key),
+                        SignalSlot::Consumed => return Err(StepFoldError::InvalidTransition),
+                        SignalSlot::None => None,
+                    }
+                }
+                WakeReason::ChildSettled { child_step_id } => {
+                    let Some(ParkReason::ChildSteps { wait_on, policy }) = &step.park_reason else {
+                        return Err(StepFoldError::InvalidTransition);
+                    };
+                    if !wait_on.is_empty() && !wait_on.contains(child_step_id) {
+                        return Err(StepFoldError::InvalidTransition);
+                    }
+                    let child = state
+                        .steps
+                        .get(child_step_id)
+                        .ok_or(StepFoldError::InvalidTransition)?;
+                    if child.parent_step_id.as_ref() != Some(step_id)
+                        || child.phase != StepPhase::Settled
+                    {
+                        return Err(StepFoldError::InvalidTransition);
+                    }
+                    if matches!(policy, WaitPolicy::AllSettled) {
+                        let all_settled = if wait_on.is_empty() {
+                            !state.has_live_non_detached_children(step_id)
+                        } else {
+                            wait_on.iter().all(|cid| {
+                                state
+                                    .steps
+                                    .get(cid)
+                                    .is_some_and(|c| c.phase == StepPhase::Settled)
+                            })
+                        };
+                        if !all_settled {
+                            return Err(StepFoldError::InvalidTransition);
+                        }
+                    }
+                    None
+                }
+                WakeReason::TimerElapsed => {
+                    if !matches!(step.park_reason, Some(ParkReason::Timer))
+                        && step.wake_at_ms.is_none()
+                    {
+                        return Err(StepFoldError::InvalidTransition);
+                    }
+                    None
+                }
+                WakeReason::QuotaRestored => {
+                    if !matches!(step.park_reason, Some(ParkReason::QuotaReset)) {
+                        return Err(StepFoldError::InvalidTransition);
+                    }
+                    None
+                }
+                WakeReason::WorkflowResumed => {
+                    if !matches!(step.park_reason, Some(ParkReason::WorkflowPause { .. })) {
+                        return Err(StepFoldError::InvalidTransition);
+                    }
+                    None
+                }
+                WakeReason::Interrupted { .. } => None,
+            };
+            if let Some(key) = consume_signal_key {
+                let slot_key = (step_id.clone(), key);
                 let prev = state.signals.get(&slot_key).copied().unwrap_or_default();
                 let next = advance_signal_slot(prev, SignalOp::Consume)?;
                 state.signals.insert(slot_key, next);
@@ -721,6 +860,7 @@ pub fn apply_step_frame(
             Ok(())
         }
         JournalEntryKind::StepCancelRequested { step_id, .. } => {
+            let has_live_child = state.has_live_non_detached_children(step_id);
             let step = state
                 .steps
                 .get_mut(step_id)
@@ -729,6 +869,16 @@ pub fn apply_step_frame(
                 return Err(StepFoldError::InvalidTransition);
             }
             step.cancel_requested = true;
+            if has_live_child && step.phase != StepPhase::Completing {
+                step.phase = StepPhase::Completing;
+                step.park_reason = None;
+                step.wake_at_ms = None;
+                step.signal_keys.clear();
+                step.ready_to_resume = false;
+                if step.pending_outcome.is_none() {
+                    step.pending_outcome = Some(StepOutcome::Cancelled);
+                }
+            }
             Ok(())
         }
         JournalEntryKind::StepDraining {
@@ -751,16 +901,22 @@ pub fn apply_step_frame(
             Ok(())
         }
         JournalEntryKind::StepSettled { step_id, outcome } => {
-            let phase = state
+            let step = state
                 .steps
                 .get(step_id)
-                .ok_or(StepFoldError::InvalidTransition)?
-                .phase;
-            if phase == StepPhase::Settled {
+                .ok_or(StepFoldError::InvalidTransition)?;
+            if step.phase == StepPhase::Settled {
                 return Err(StepFoldError::InvalidTransition);
             }
             if !can_settle_parent(state.has_live_non_detached_children(step_id)) {
                 return Err(StepFoldError::UnsettledChildren);
+            }
+            if step
+                .pending_outcome
+                .as_ref()
+                .is_some_and(|expected| expected != outcome)
+            {
+                return Err(StepFoldError::InvalidTransition);
             }
             let workflow_key = {
                 let step = state.steps.get_mut(step_id).expect("step exists");
@@ -1680,5 +1836,328 @@ mod tests {
             Err(StepFoldError::InvalidTransition)
         );
         assert!(!state.steps[&StepId::from("s1")].cancel_requested);
+    }
+
+    #[test]
+    fn wake_reason_must_match_park_reason_and_human_response_consumes_signal_slot() {
+        // R01 & F-22: Wrong signal key, wrong interaction_id, wrong TimerElapsed, or
+        // ChildSettled for a still-running child must be rejected without mutating state.
+        let mut state = StepFoldState::default();
+        for frame in [
+            lease_frame(1, 1),
+            intend(1, 2, "p", None, false, ReplayPolicy::Never, None),
+            Frame::new(
+                1,
+                3,
+                JournalEntryKind::StepAttemptStarted {
+                    step_id: StepId::from("p"),
+                    attempt_id: AttemptId(1),
+                    attempt_no: 1,
+                },
+            )
+            .unwrap(),
+            Frame::new(
+                1,
+                4,
+                JournalEntryKind::StepParked {
+                    step_id: StepId::from("p"),
+                    reason: ParkReason::HumanInteraction {
+                        kind: PendingKind::Permission,
+                        interaction_id: "A".into(),
+                        call_id: "c1".into(),
+                        hook_name: None,
+                        prompt_payload_blob: *blake3::hash(b"perm-A").as_bytes(),
+                    },
+                    wake_at_ms: None,
+                    signal_keys: vec![SignalKey::from("A")],
+                    checkpoint_blob: None,
+                },
+            )
+            .unwrap(),
+            Frame::with_class(
+                1,
+                5,
+                FrameClass::OutOfBand,
+                JournalEntryKind::SignalDelivered {
+                    target_step_id: StepId::from("p"),
+                    key: SignalKey::from("B"),
+                    delivery_id: "d-b".into(),
+                    payload: None,
+                },
+            )
+            .unwrap(),
+        ] {
+            apply_step_frame(&mut state, &frame, 2).unwrap();
+        }
+        let snapshot = state.clone();
+        for bad_wake in [
+            WakeReason::Signal {
+                key: SignalKey::from("B"),
+                delivery_id: "d-b".into(),
+            },
+            WakeReason::HumanResponse {
+                interaction_id: "B".into(),
+            },
+            WakeReason::TimerElapsed,
+            WakeReason::ChildSettled {
+                child_step_id: StepId::from("nonexistent"),
+            },
+        ] {
+            let f = Frame::new(
+                1,
+                6,
+                JournalEntryKind::StepResumed {
+                    step_id: StepId::from("p"),
+                    wake: bad_wake,
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                apply_step_frame(&mut state, &f, 2),
+                Err(StepFoldError::InvalidTransition)
+            );
+            assert_eq!(state, snapshot, "rejected wake must leave fold state unchanged");
+        }
+
+        // Deliver matching signal "A" and wake via HumanResponse("A"): must consume slot "A".
+        apply_step_frame(
+            &mut state,
+            &Frame::with_class(
+                1,
+                6,
+                FrameClass::OutOfBand,
+                JournalEntryKind::SignalDelivered {
+                    target_step_id: StepId::from("p"),
+                    key: SignalKey::from("A"),
+                    delivery_id: "d-a".into(),
+                    payload: None,
+                },
+            )
+            .unwrap(),
+            2,
+        )
+        .unwrap();
+        apply_step_frame(
+            &mut state,
+            &Frame::new(
+                1,
+                7,
+                JournalEntryKind::StepResumed {
+                    step_id: StepId::from("p"),
+                    wake: WakeReason::HumanResponse {
+                        interaction_id: "A".into(),
+                    },
+                },
+            )
+            .unwrap(),
+            2,
+        )
+        .unwrap();
+        assert_eq!(
+            state.signals.get(&(StepId::from("p"), SignalKey::from("A"))),
+            Some(&SignalSlot::Consumed)
+        );
+    }
+
+    #[test]
+    fn step_settled_enforces_pending_outcome_from_recovery_or_drain() {
+        // R02 / F-05: A Never parent crashing with a parked child recovers to Completing
+        // with pending_outcome = Interrupted; finalizing with Succeeded must be rejected.
+        let mut state = StepFoldState::default();
+        for frame in [
+            lease_frame(1, 1),
+            intend(1, 2, "p", None, false, ReplayPolicy::Never, Some("l1")),
+            Frame::new(
+                1,
+                3,
+                JournalEntryKind::StepAttemptStarted {
+                    step_id: StepId::from("p"),
+                    attempt_id: AttemptId(1),
+                    attempt_no: 1,
+                },
+            )
+            .unwrap(),
+            intend(1, 4, "c", Some("p"), false, ReplayPolicy::Never, None),
+            Frame::new(
+                1,
+                5,
+                JournalEntryKind::StepAttemptStarted {
+                    step_id: StepId::from("c"),
+                    attempt_id: AttemptId(1),
+                    attempt_no: 1,
+                },
+            )
+            .unwrap(),
+            Frame::new(
+                1,
+                6,
+                JournalEntryKind::StepParked {
+                    step_id: StepId::from("c"),
+                    reason: ParkReason::HumanInteraction {
+                        kind: PendingKind::Question,
+                        interaction_id: "ic".into(),
+                        call_id: "cc".into(),
+                        hook_name: None,
+                        prompt_payload_blob: *blake3::hash(b"q").as_bytes(),
+                    },
+                    wake_at_ms: None,
+                    signal_keys: Vec::new(),
+                    checkpoint_blob: None,
+                },
+            )
+            .unwrap(),
+            lease_frame(2, 7),
+            Frame::new(
+                2,
+                8,
+                JournalEntryKind::StepResumed {
+                    step_id: StepId::from("c"),
+                    wake: WakeReason::HumanResponse {
+                        interaction_id: "ic".into(),
+                    },
+                },
+            )
+            .unwrap(),
+            Frame::new(
+                2,
+                9,
+                JournalEntryKind::StepSettled {
+                    step_id: StepId::from("c"),
+                    outcome: StepOutcome::Succeeded { result: None },
+                },
+            )
+            .unwrap(),
+        ] {
+            apply_step_frame(&mut state, &frame, 2).unwrap();
+        }
+        assert_eq!(state.steps[&StepId::from("p")].phase, StepPhase::Completing);
+        // Conflicting Succeeded must fail.
+        let wrong_settle = Frame::new(
+            2,
+            10,
+            JournalEntryKind::StepSettled {
+                step_id: StepId::from("p"),
+                outcome: StepOutcome::Succeeded { result: None },
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            apply_step_frame(&mut state, &wrong_settle, 2),
+            Err(StepFoldError::InvalidTransition)
+        );
+        // Matching Interrupted succeeds.
+        let right_settle = Frame::new(
+            2,
+            10,
+            JournalEntryKind::StepSettled {
+                step_id: StepId::from("p"),
+                outcome: StepOutcome::Interrupted {
+                    partial_blob: None,
+                    attempts: 1,
+                },
+            },
+        )
+        .unwrap();
+        apply_step_frame(&mut state, &right_settle, 2).unwrap();
+        assert_eq!(state.steps[&StepId::from("p")].phase, StepPhase::Settled);
+    }
+
+    #[test]
+    fn cancelled_safe_step_never_reverts_to_intended_or_reexecutes_after_crash() {
+        // R03 / F-06: Cancelled Safe step (both childless and with live child) must never
+        // recover to Intended or allow a new attempt after crash.
+        let mut state = StepFoldState::default();
+        for frame in [
+            lease_frame(1, 1),
+            intend(1, 2, "solo", None, false, ReplayPolicy::Safe, Some("l-solo")),
+            Frame::new(
+                1,
+                3,
+                JournalEntryKind::StepAttemptStarted {
+                    step_id: StepId::from("solo"),
+                    attempt_id: AttemptId(1),
+                    attempt_no: 1,
+                },
+            )
+            .unwrap(),
+            Frame::with_class(
+                1,
+                4,
+                FrameClass::OutOfBand,
+                JournalEntryKind::StepCancelRequested {
+                    step_id: StepId::from("solo"),
+                    reason: "user cancel".into(),
+                },
+            )
+            .unwrap(),
+            // Parent with live child cancelled out-of-band immediately enters Completing.
+            intend(1, 5, "p", None, false, ReplayPolicy::Safe, Some("l-p")),
+            Frame::new(
+                1,
+                6,
+                JournalEntryKind::StepAttemptStarted {
+                    step_id: StepId::from("p"),
+                    attempt_id: AttemptId(1),
+                    attempt_no: 1,
+                },
+            )
+            .unwrap(),
+            intend(1, 7, "c", Some("p"), false, ReplayPolicy::Never, None),
+            Frame::new(
+                1,
+                8,
+                JournalEntryKind::StepAttemptStarted {
+                    step_id: StepId::from("c"),
+                    attempt_id: AttemptId(1),
+                    attempt_no: 1,
+                },
+            )
+            .unwrap(),
+            Frame::with_class(
+                1,
+                9,
+                FrameClass::OutOfBand,
+                JournalEntryKind::StepCancelRequested {
+                    step_id: StepId::from("p"),
+                    reason: "user cancel".into(),
+                },
+            )
+            .unwrap(),
+        ] {
+            apply_step_frame(&mut state, &frame, 2).unwrap();
+        }
+        assert_eq!(state.steps[&StepId::from("p")].phase, StepPhase::Completing);
+        assert_eq!(
+            state.steps[&StepId::from("p")].pending_outcome,
+            Some(StepOutcome::Cancelled)
+        );
+        // Crash & recover: solo must settle Cancelled (not Intended); p stays Completing.
+        apply_step_frame(&mut state, &lease_frame(2, 10), 2).unwrap();
+        assert_eq!(state.steps[&StepId::from("solo")].phase, StepPhase::Settled);
+        assert_eq!(
+            state.steps[&StepId::from("solo")].outcome,
+            Some(StepOutcome::Cancelled)
+        );
+        assert_eq!(state.steps[&StepId::from("p")].phase, StepPhase::Completing);
+        // Attempt 2 on either must be rejected.
+        for sid in ["solo", "p"] {
+            let retry = Frame::new(
+                2,
+                11,
+                JournalEntryKind::StepAttemptStarted {
+                    step_id: StepId::from(sid),
+                    attempt_id: AttemptId(2),
+                    attempt_no: 2,
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                apply_step_frame(&mut state, &retry, 2),
+                Err(StepFoldError::InvalidTransition)
+            );
+        }
+        // R04 pure helper: second effect on same active attempt must be rejected.
+        assert!(can_execute_effect(StepPhase::Running, 2, 0));
+        assert!(!can_execute_effect(StepPhase::Running, 2, 2));
     }
 }

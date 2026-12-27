@@ -9,6 +9,84 @@ use super::sampler_prewarm::spawn_sampler_transport_prewarm;
 use super::*;
 use crate::agent::session_metrics::SessionStartKind;
 use crate::sampling::EffortTarget;
+
+/// B4: Canonicalize valid UUIDs (e.g. uppercase hex) to lowercase hyphenated form at `session/new` ingress.
+fn canonicalize_new_session_id(raw: &str) -> Result<acp::SessionId, acp::Error> {
+    let parsed = uuid::Uuid::try_parse(raw).map_err(|e| {
+        acp::Error::invalid_params().data(format!(
+            "Invalid UUID format for _meta.sessionId '{}': {}",
+            raw, e
+        ))
+    })?;
+    Ok(acp::SessionId::new(parsed.hyphenated().to_string()))
+}
+
+/// B4: Canonicalize valid uppercase UUIDs at `session/load` / `session/resume` ingress unless
+/// an exact-spelling legacy v1 session directory exists on disk.
+fn canonicalize_attach_session_id(
+    raw: &acp::SessionId,
+    cwd: &std::path::Path,
+    grok_home: &std::path::Path,
+) -> acp::SessionId {
+    if let Ok(parsed) = uuid::Uuid::try_parse(raw.0.as_ref()) {
+        let canonical = parsed.hyphenated().to_string();
+        if canonical != raw.0.as_ref() {
+            let legacy_exact = AbsPathBuf::new(cwd.to_path_buf()).ok().is_some_and(|abs| {
+                grok_home
+                    .join("sessions")
+                    .join(xai_grok_config::encode_cwd_dirname(abs.as_str()))
+                    .join(raw.0.as_ref())
+                    .exists()
+            });
+            if !legacy_exact {
+                return acp::SessionId::new(canonical);
+            }
+        }
+    }
+    raw.clone()
+}
+
+/// Scoped, refcounted replay mute guard for a resident session's `gateway_enabled` gate (A4).
+/// Restores `gateway_enabled = true` when the last active mute owner drops, including on
+/// errors, superseding attaches, or task cancellation.
+struct ReplayMuteGuard {
+    gate: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+static REPLAY_MUTE_COUNTS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<usize, usize>>,
+> = std::sync::LazyLock::new(Default::default);
+
+impl ReplayMuteGuard {
+    fn acquire(gate: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Self {
+        let key = std::sync::Arc::as_ptr(&gate) as usize;
+        let mut counts = REPLAY_MUTE_COUNTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = counts.entry(key).or_insert(0);
+        *entry += 1;
+        gate.store(false, std::sync::atomic::Ordering::Release);
+        Self { gate }
+    }
+}
+
+impl Drop for ReplayMuteGuard {
+    fn drop(&mut self) {
+        let key = std::sync::Arc::as_ptr(&self.gate) as usize;
+        let mut counts = REPLAY_MUTE_COUNTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(count) = counts.get_mut(&key) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                counts.remove(&key);
+                self.gate.store(true, std::sync::atomic::Ordering::Release);
+            }
+        } else {
+            self.gate.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
 /// Refusals resume must give verbatim, so a test cannot mistake some other `invalid_params` for the guard it is pinning.
 pub(super) const RESUME_REFUSES_CHAT: &str =
     "session/resume is not supported for chat sessions; use session/load";
@@ -459,17 +537,17 @@ impl MvpAgent {
             session_yolo_mode,
         );
         let session_id = match client_session_id {
-            Some(s) => {
-                uuid::Uuid::try_parse(s).map_err(|e| {
-                    acp::Error::invalid_params().data(format!(
-                        "Invalid UUID format for _meta.sessionId '{}': {}",
-                        s, e
-                    ))
-                })?;
-                acp::SessionId::new(s.to_string())
-            }
+            Some(s) => canonicalize_new_session_id(s)?,
             None => acp::SessionId::new(uuid::Uuid::now_v7().to_string()),
         };
+        // A2: Reject duplicate session/new for an already-resident session without
+        // disturbing or retiring the active owner.
+        if self.is_resident(&session_id) {
+            return Err(acp::Error::invalid_params().data(format!(
+                "Session '{}' is already active",
+                session_id.0
+            )));
+        }
         SESSION_SETUP_CONTEXT
             .with(|ctx| ctx.borrow_mut().session_id = Some(session_id.0.to_string()));
         reject_direct_hub_cloud_meta(arguments.meta.as_ref())?;
@@ -930,20 +1008,23 @@ impl MvpAgent {
     }
     async fn attach_session(
         &self,
-        arguments: acp::LoadSessionRequest,
+        mut arguments: acp::LoadSessionRequest,
         op: AttachOperation,
     ) -> Result<acp::LoadSessionResponse, acp::Error> {
         let attach_started_at = std::time::Instant::now();
-        let load_guard = self.begin_session_load(&arguments.session_id);
+        // B4: Canonicalize valid uppercase UUIDs at ingress when no exact-spelling
+        // legacy directory exists on disk.
+        #[cfg(test)]
+        let attach_grok_home = crate::session::persistence::effective_grok_home();
+        #[cfg(not(test))]
+        let attach_grok_home = crate::util::grok_home::grok_home();
+        arguments.session_id =
+            canonicalize_attach_session_id(&arguments.session_id, &arguments.cwd, &attach_grok_home);
+        // A4: Validate request inputs and workspace BEFORE claiming the attach waiter
+        // so a failing/invalid load cannot supersede an in-flight valid attach.
         reject_chat_kind_without_feature(arguments.meta.as_ref())?;
         let live_cwd = AbsPathBuf::new(arguments.cwd.clone())
             .map_err(|e| acp::Error::invalid_params().data(e.to_string()))?;
-        let session_info = session_info_for(&arguments.session_id, &live_cwd);
-        spawn_session_sweep(&session_info);
-        self.sweep_dead_sessions();
-        if !self.is_resident(&arguments.session_id) {
-            self.drain_old_session_thread(&arguments.session_id).await;
-        }
         tracing::debug!("Received load session request {arguments:?}");
         let init = self.initialize_request.get().ok_or_else(|| {
             acp::Error::invalid_params().data("initialize must be called before load_session")
@@ -977,6 +1058,13 @@ impl MvpAgent {
         } = self
             .resolve_workspace(&cwd, client_mcp_servers, request_meta.as_ref())
             .await?;
+        let load_guard = self.begin_session_load(&session_id);
+        let session_info = session_info_for(&session_id, &live_cwd);
+        spawn_session_sweep(&session_info);
+        self.sweep_dead_sessions();
+        if !self.is_resident(&session_id) {
+            self.drain_old_session_thread(&session_id).await;
+        }
         let mut load_timer = crate::instrumentation_timer!("session.load_session");
         load_timer.with_field("session_id", session_id.0.as_ref());
         load_timer.with_field("cwd", cwd.as_str());
@@ -989,15 +1077,14 @@ impl MvpAgent {
         }
         let session_exists = self.is_resident(&session_id);
         let no_replay = policy.no_replay;
+        let mut replay_mute_guard: Option<ReplayMuteGuard> = None;
         if session_exists {
             tracing::info!(
                 session_id = %session_id.0,
                 "Reconnect detected: flushing persistence buffer before replay"
             );
             if !no_replay && let Some(handle) = self.resident_handle(&session_id) {
-                handle
-                    .gateway_enabled
-                    .store(false, std::sync::atomic::Ordering::Relaxed);
+                replay_mute_guard = Some(ReplayMuteGuard::acquire(handle.gateway_enabled.clone()));
             }
             let mut flush_timer = crate::instrumentation_timer!("session.reconnect_flush");
             flush_timer.with_field("session_id", session_id.0.as_ref());
@@ -1036,35 +1123,36 @@ impl MvpAgent {
             None
         };
         let registry_title_sync = self.registry_title_sync();
-        let (persistence_info, persistence) = crate::session::persistence::load_for_attach(
-            &session_info,
-            backend.as_ref(),
-            || {
-                if !self
-                    .session_registry
-                    .attach_waiter(&session_id)
-                    .is_some_and(|waiter| waiter.same_channel(&load_guard.rx))
-                {
-                    return Err(std::io::Error::other("session load was superseded"));
-                }
-                Ok(self
-                    .resident_handle(&session_id)
-                    .map(|handle| handle.persistence_tx))
-            },
-            crate::session::persistence::SessionDeps {
-                sampling_client: summary_client,
-                storage_mode: self.storage_mode.get(),
-                auth_manager: Some(self.auth_manager.clone()),
-                relay_sync,
-                gateway: Some(self.gateway.clone()),
-                session_summary_model: summary_model,
-                registry_title_sync,
-                search_index: self.search_index_cell(),
-                session_kind: None,
-            },
-        )
-        .await
-        .map_err(|e| crate::session::persistence::io_error_to_acp(&e))?;
+        let (persistence_info, mut persistence, reconnected) =
+            crate::session::persistence::load_for_attach_detailed(
+                &session_info,
+                backend.as_ref(),
+                || {
+                    if !self
+                        .session_registry
+                        .attach_waiter(&session_id)
+                        .is_some_and(|waiter| waiter.same_channel(&load_guard.rx))
+                    {
+                        return Err(std::io::Error::other("session load was superseded"));
+                    }
+                    Ok(self
+                        .resident_handle(&session_id)
+                        .map(|handle| handle.persistence_tx))
+                },
+                crate::session::persistence::SessionDeps {
+                    sampling_client: summary_client,
+                    storage_mode: self.storage_mode.get(),
+                    auth_manager: Some(self.auth_manager.clone()),
+                    relay_sync,
+                    gateway: Some(self.gateway.clone()),
+                    session_summary_model: summary_model,
+                    registry_title_sync,
+                    search_index: self.search_index_cell(),
+                    session_kind: None,
+                },
+            )
+            .await
+            .map_err(|e| crate::session::persistence::io_error_to_acp(&e))?;
         drop(persistence_timer);
         let crate::session::persistence::PersistedInfo {
             summary,
@@ -1188,6 +1276,7 @@ impl MvpAgent {
                 },
                 no_replay,
                 gateway_backed,
+                replay_mute_guard.take(),
             )
             .await?;
         self.attach_status_line(&session_id, request_meta.as_ref(), init);
@@ -1221,8 +1310,41 @@ impl MvpAgent {
                 .send(crate::session::SessionCommand::Shutdown(
                     crate::session::ShutdownKind::Graceful,
                 ));
+            // F16: Drain the old session thread before spawning the replacement actor so
+            // session-end hooks and memory pipelines do not race the new live actor.
+            self.drain_old_session_thread(&session_id).await;
         }
         let restored_from_disk = if !self.is_resident(&session_id) {
+            // F6: If we joined a warm PersistenceHandle earlier and residency dropped during
+            // attach awaits, drop the warm/retired handle and perform a fresh cold open before
+            // passing it to spawn_and_register_session.
+            if reconnected {
+                drop(persistence);
+                self.drain_old_session_thread(&session_id).await;
+                let (cold_summary_client, cold_summary_model) =
+                    self.build_summary_client(&load_session_sampling)?;
+                let cold_relay_sync = self.start_relay_sync(&session_id, &session_info);
+                let cold_registry_title_sync = self.registry_title_sync();
+                let (_, cold_persistence) = crate::session::persistence::load_for_attach(
+                    &session_info,
+                    backend.as_ref(),
+                    || Ok(None),
+                    crate::session::persistence::SessionDeps {
+                        sampling_client: cold_summary_client,
+                        storage_mode: self.storage_mode.get(),
+                        auth_manager: Some(self.auth_manager.clone()),
+                        relay_sync: cold_relay_sync,
+                        gateway: Some(self.gateway.clone()),
+                        session_summary_model: cold_summary_model,
+                        registry_title_sync: cold_registry_title_sync,
+                        search_index: self.search_index_cell(),
+                        session_kind: None,
+                    },
+                )
+                .await
+                .map_err(|e| crate::session::persistence::io_error_to_acp(&e))?;
+                persistence = cold_persistence;
+            }
             tracing::info!(
                 session_id = %session_id.0,
                 "load_session: spawning new session actor (session not in memory)"
@@ -1547,6 +1669,7 @@ impl MvpAgent {
         routing: ReplayRouting<'_>,
         no_replay: bool,
         skip_local_background_tasks_replay: bool,
+        replay_mute_guard: Option<ReplayMuteGuard>,
     ) -> Result<(u64, Vec<crate::session::storage::UnfinishedSubagent>), acp::Error> {
         let session_id = session_id.clone();
         let cwd = cwd.clone();
@@ -1609,11 +1732,7 @@ impl MvpAgent {
             };
             (tokens, completions, unfinished_subagents)
         };
-        if let Some(handle) = self.resident_handle(&session_id) {
-            handle
-                .gateway_enabled
-                .store(true, std::sync::atomic::Ordering::Relaxed);
-        }
+        drop(replay_mute_guard);
         for rx in delta_completions {
             let _ = rx.await;
         }
@@ -2179,5 +2298,70 @@ mod session_kind_claim_tests {
                 "{kind} must not be stamped"
             );
         }
+    }
+
+    #[test]
+    fn replay_mute_guard_restores_gateway_on_drop_and_refcounts() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let gate = Arc::new(AtomicBool::new(true));
+        {
+            let g1 = super::ReplayMuteGuard::acquire(Arc::clone(&gate));
+            assert!(!gate.load(Ordering::Acquire));
+            {
+                let g2 = super::ReplayMuteGuard::acquire(Arc::clone(&gate));
+                assert!(!gate.load(Ordering::Acquire));
+                drop(g2);
+            }
+            // Still muted until the outer guard drops.
+            assert!(!gate.load(Ordering::Acquire));
+            drop(g1);
+        }
+        assert!(gate.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn canonicalize_session_id_lowercases_uppercase_uuid_preserving_legacy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let upper = "550E8400-E29B-41D4-A716-446655440000";
+        let lower = "550e8400-e29b-41d4-a716-446655440000";
+        assert_eq!(super::canonicalize_new_session_id(upper).unwrap().0.as_ref(), lower);
+        assert!(super::canonicalize_new_session_id("not-a-uuid").is_err());
+
+        // Without an exact-spelling legacy directory, attach canonicalizes uppercase UUIDs.
+        let attach_id = acp::SessionId::new(upper);
+        assert_eq!(
+            super::canonicalize_attach_session_id(&attach_id, &ws, tmp.path())
+                .0
+                .as_ref(),
+            lower
+        );
+
+        // Non-UUID legacy IDs pass through untouched.
+        let legacy_non_uuid = acp::SessionId::new("Earlier-Session");
+        assert_eq!(
+            super::canonicalize_attach_session_id(&legacy_non_uuid, &ws, tmp.path())
+                .0
+                .as_ref(),
+            "Earlier-Session"
+        );
+
+        // When an exact-spelling legacy v1 directory exists, attach preserves exact spelling.
+        let exact_legacy = tmp
+            .path()
+            .join("sessions")
+            .join(xai_grok_config::encode_cwd_dirname(ws.to_str().unwrap()))
+            .join(upper);
+        std::fs::create_dir_all(&exact_legacy).unwrap();
+        assert_eq!(
+            super::canonicalize_attach_session_id(&attach_id, &ws, tmp.path())
+                .0
+                .as_ref(),
+            upper
+        );
     }
 }

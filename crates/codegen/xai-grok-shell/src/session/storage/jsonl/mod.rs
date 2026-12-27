@@ -190,7 +190,14 @@ impl JsonlStorageAdapter {
             .lock()
             .map_err(|_| io::Error::other("session writer unavailable"))?;
         if let Some(existing) = writers.get(&dir) {
-            return Ok(existing.clone());
+            let evict_frozen = existing
+                .lock()
+                .map(|w| !w.is_closed() && w.is_frozen())
+                .unwrap_or(true);
+            if !evict_frozen {
+                return Ok(existing.clone());
+            }
+            writers.remove(&dir);
         }
         self.create_session_dir_owner_only(info)?;
         let writer = Journal::acquire(&dir)?;
@@ -225,7 +232,8 @@ impl JsonlStorageAdapter {
             .map_err(io::Error::other)?
     }
     async fn sidecar(&self, info: &Info, path: PathBuf, bytes: Vec<u8>) -> io::Result<()> {
-        self.transact(info, move |_| {
+        self.transact(info, move |w| {
+            w.sync()?;
             fs::ensure_dir(path.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
             fs::publish(&path, &bytes, true)
         })
@@ -362,6 +370,7 @@ impl JsonlStorageAdapter {
     fn load_workflow_runs_sync(
         &self,
         info: &Info,
+        reader: Option<&SessionTranscriptReader>,
     ) -> io::Result<Vec<crate::session::workflow::store::RestoredWorkflowRun>> {
         use crate::session::workflow::store::{
             MAX_RESTORED_WORKFLOW_RUNS, MAX_WORKFLOW_ARGS_BYTES, MAX_WORKFLOW_MANIFEST_BYTES,
@@ -433,7 +442,14 @@ impl JsonlStorageAdapter {
                 });
             }
         }
-        let workflows_dir = self.workflows_dir(info);
+        let primary_workflows_dir = self.workflows_dir(info);
+        let workflows_dir = if std::fs::symlink_metadata(&primary_workflows_dir).is_ok() {
+            primary_workflows_dir
+        } else if reader.is_some_and(|r| r.accepted_cut().is_none()) {
+            journal_v2::legacy_workflows_dir(&session_dir).unwrap_or(primary_workflows_dir)
+        } else {
+            primary_workflows_dir
+        };
         match std::fs::symlink_metadata(&workflows_dir) {
             Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
                 return Ok(restored);
@@ -680,15 +696,15 @@ fn transform_session_id_in_update(
 }
 /// Next `segment_NNN` index in `compaction_dir`: one past the highest existing segment, or 0 when none exist.
 /// Resume-safe: the index is derived from disk, not memory.
-async fn next_compaction_segment_index(compaction_dir: &std::path::Path) -> u64 {
-    let Ok(mut entries) = tokio::fs::read_dir(compaction_dir).await else {
+fn next_compaction_segment_index_sync(compaction_dir: &std::path::Path) -> u64 {
+    let Ok(entries) = fs::list(compaction_dir) else {
         return 0;
     };
     let mut next = 0u64;
-    while let Ok(Some(entry)) = entries.next_entry().await {
-        if let Some(n) = entry
+    for path in entries {
+        if let Some(n) = path
             .file_name()
-            .to_str()
+            .and_then(|name| name.to_str())
             .and_then(xai_compaction_transcript::parse_segment_index)
         {
             next = next.max(n + 1);
@@ -1039,7 +1055,11 @@ impl StorageAdapter for JsonlStorageAdapter {
     }
     async fn delete_goal_mode_state(&self, info: &Info) -> io::Result<()> {
         let path = self.goal_mode_state_file(info);
-        self.transact(info, move |_| remove_optional(&path)).await
+        self.transact(info, move |w| {
+            w.sync()?;
+            remove_optional(&path)
+        })
+        .await
     }
     async fn write_workflow_run_state(
         &self,
@@ -1051,7 +1071,8 @@ impl StorageAdapter for JsonlStorageAdapter {
         let target = self.workflow_run_state_file(info, &manifest.state.run_id)?;
 
         let manifest = manifest.clone();
-        self.transact(info, move |_| {
+        self.transact(info, move |w| {
+            w.sync()?;
             let dir = target.parent().ok_or(io::ErrorKind::InvalidInput)?;
             fs::ensure_dir(dir)?;
             match fs::open(&dir.join("cleared")) {
@@ -1082,7 +1103,8 @@ impl StorageAdapter for JsonlStorageAdapter {
     async fn delete_workflow_run_state(&self, info: &Info, run_id: &str) -> io::Result<()> {
         let target = self.workflow_run_state_file(info, run_id)?;
 
-        self.transact(info, move |_| {
+        self.transact(info, move |w| {
+            w.sync()?;
             let dir = target.parent().ok_or(io::ErrorKind::InvalidInput)?;
             fs::ensure_dir(dir)?;
             fs::publish(&dir.join("cleared"), &[], true)?;
@@ -1100,7 +1122,7 @@ impl StorageAdapter for JsonlStorageAdapter {
             signals: decode_optional(&reader, super::SIGNALS_FILE)?,
             announcement_state: decode_optional(&reader, super::ANNOUNCEMENT_STATE_FILE)?,
             goal_mode_state: decode_optional(&reader, super::GOAL_STATE_FILE)?,
-            workflow_runs: self.load_workflow_runs_sync(info)?,
+            workflow_runs: self.load_workflow_runs_sync(info, Some(&reader))?,
             updates: reader.updates()?,
             rewind_points: journal_v2::decode_lines(
                 reader.bytes("rewind_points.jsonl").unwrap_or_default(),
@@ -1120,7 +1142,7 @@ impl StorageAdapter for JsonlStorageAdapter {
             signals: decode_optional(&reader, super::SIGNALS_FILE)?,
             announcement_state: decode_optional(&reader, super::ANNOUNCEMENT_STATE_FILE)?,
             goal_mode_state: decode_optional(&reader, super::GOAL_STATE_FILE)?,
-            workflow_runs: self.load_workflow_runs_sync(info)?,
+            workflow_runs: self.load_workflow_runs_sync(info, Some(&reader))?,
         })
     }
     async fn load_summary(&self, info: &Info) -> io::Result<Summary> {
@@ -1382,7 +1404,8 @@ impl StorageAdapter for JsonlStorageAdapter {
         let path = self.feedback_file(info);
 
         let bytes = super::to_jsonl_bytes(std::slice::from_ref(entry))?;
-        self.transact(info, move |_| {
+        self.transact(info, move |w| {
+            w.sync()?;
             let mut current = match fs::read(&path, 64 * 1024 * 1024) {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
                 other => other?,
@@ -1448,27 +1471,32 @@ impl StorageAdapter for JsonlStorageAdapter {
             render_segment_md, segment_filename,
         };
         let base = self.session_dir(info).join(COMPACTION_DIR);
-        fs::ensure_dir(&base)?;
-        let index = next_compaction_segment_index(&base).await;
-        let md = render_segment_md(
-            &segment.items,
-            &segment.summary,
-            index,
-            segment.detail,
-            &segment.timestamp,
-        );
+        let segment = segment.clone();
+        self.transact(info, move |w| {
+            w.sync()?;
+            fs::ensure_dir(&base)?;
+            let index = next_compaction_segment_index_sync(&base);
+            let md = render_segment_md(
+                &segment.items,
+                &segment.summary,
+                index,
+                segment.detail,
+                &segment.timestamp,
+            );
 
-        fs::publish(&base.join(segment_filename(index)), md.as_bytes(), false)?;
-        let path = base.join(INDEX_FILE);
-        let mut contents = match fs::read(&path, 64 * 1024 * 1024) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => INDEX_HEADER.as_bytes().to_vec(),
-            other => other?,
-        };
-        let keywords = extract_keywords(&segment.summary);
-        let row = render_index_row(index, segment.items.len(), md.len(), &keywords);
+            fs::publish(&base.join(segment_filename(index)), md.as_bytes(), false)?;
+            let path = base.join(INDEX_FILE);
+            let mut contents = match fs::read(&path, 64 * 1024 * 1024) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => INDEX_HEADER.as_bytes().to_vec(),
+                other => other?,
+            };
+            let keywords = extract_keywords(&segment.summary);
+            let row = render_index_row(index, segment.items.len(), md.len(), &keywords);
 
-        contents.extend(row.as_bytes());
-        fs::publish(&path, &contents, true)
+            contents.extend(row.as_bytes());
+            fs::publish(&path, &contents, true)
+        })
+        .await
     }
     async fn read_compaction_checkpoint(
         &self,

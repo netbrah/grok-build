@@ -5,10 +5,10 @@ use std::collections::BTreeMap;
 use thiserror::Error;
 
 use crate::{
-    affinity::ReplayOverlay,
+    affinity::{RejectedSignature, ReplayOverlay},
     frame::{
-        BranchHeadMoved, CallRef, Frame, FrameClass, JournalEntryKind, LeaseAcquired, Operation,
-        SegmentCursor, SegmentCutRef, ToolResult, TxBatch,
+        BranchHeadMoved, CallRef, Frame, FrameClass, FrameError, JournalEntryKind, LeaseAcquired,
+        Operation, SegmentCursor, SegmentCutRef, ToolResult, TxBatch, decode_segment_until,
     },
     pairing::DeferredToolsLoaded,
 };
@@ -108,6 +108,13 @@ pub struct BranchView<'a> {
     pub results: Vec<&'a ToolResult>,
     pub loads: Vec<(u64, &'a DeferredToolsLoaded)>,
     pub overlays: Vec<(u64, &'a ReplayOverlay)>,
+    pub rejections: Vec<(u64, &'a RejectedSignature)>,
+}
+
+enum PendingBranchMeta<'a> {
+    Loads(&'a DeferredToolsLoaded),
+    Overlay(&'a ReplayOverlay),
+    Rejection(&'a RejectedSignature),
 }
 
 impl<'a> Journal<'a> {
@@ -115,37 +122,134 @@ impl<'a> Journal<'a> {
         use JournalEntryKind as Entry;
         let mut active = vec![false; self.parents.len()];
         let mut head = self.head;
-        active[0] = true;
+        // Entry 0 is the root sentinel (Ancestors(es, 0) = {}): never owns branch metadata.
         while head != 0 {
             active[head as usize] = true;
             head = self.parents[head as usize];
         }
         let mut view = BranchView::default();
+        let mut rewound_at_head = false;
+        let mut pending_after_rewind: Vec<PendingBranchMeta<'a>> = Vec::new();
+        let push_meta = |view: &mut BranchView<'a>, owner: u64, meta: PendingBranchMeta<'a>| {
+            match meta {
+                PendingBranchMeta::Loads(loads) => view.loads.push((owner, loads)),
+                PendingBranchMeta::Overlay(overlay) => view.overlays.push((owner, overlay)),
+                PendingBranchMeta::Rejection(rejection) => {
+                    view.rejections.push((owner, rejection));
+                }
+            }
+        };
         for frame in &self.frames {
             match frame.entry() {
                 Entry::TxBatch(batch) => {
                     head = batch.entry_id;
+                    rewound_at_head = false;
+                    let pending = std::mem::take(&mut pending_after_rewind);
                     if active[head as usize] {
+                        for meta in pending {
+                            push_meta(&mut view, head, meta);
+                        }
                         view.entries.push(batch);
                         view.loads.push((head, &batch.loads));
                         view.overlays.push((head, &batch.overlays));
                     }
                 }
-                Entry::BranchHeadMoved(moved) => head = moved.entry_id,
+                Entry::BranchHeadMoved(moved) => {
+                    pending_after_rewind.clear();
+                    head = moved.entry_id;
+                    rewound_at_head = true;
+                }
                 Entry::ToolResult(result) if active[result.call.entry_id as usize] => {
                     view.results.push(result);
                 }
-                Entry::DeferredToolsLoaded(loads) if active[head as usize] => {
-                    view.loads.push((head, loads));
+                Entry::DeferredToolsLoaded(loads) if head != 0 => {
+                    if rewound_at_head {
+                        pending_after_rewind.push(PendingBranchMeta::Loads(loads));
+                    } else if active[head as usize] {
+                        view.loads.push((head, loads));
+                    }
                 }
-                Entry::ReplayOverlayCommitted(overlay) if active[head as usize] => {
-                    view.overlays.push((head, overlay));
+                Entry::ReplayOverlayCommitted(overlay) if head != 0 => {
+                    if rewound_at_head {
+                        pending_after_rewind.push(PendingBranchMeta::Overlay(overlay));
+                    } else if active[head as usize] {
+                        view.overlays.push((head, overlay));
+                    }
+                }
+                Entry::RejectedSignature(rejection) if head != 0 => {
+                    if rewound_at_head {
+                        pending_after_rewind.push(PendingBranchMeta::Rejection(rejection));
+                    } else if active[head as usize] {
+                        view.rejections.push((head, rejection));
+                    }
                 }
                 _ => {}
             }
         }
+        if head == self.head && head != 0 && active[head as usize] {
+            for meta in pending_after_rewind {
+                push_meta(&mut view, head, meta);
+            }
+        }
         view
     }
+}
+
+/// Tail-first raw segment decoder: reads successor `LeaseAcquired` seals first and
+/// decodes each sealed predecessor only up to its `accepted_through_seq` cut,
+/// so corrupt or oversized late frames past a sealed prefix never block recovery.
+pub fn decode_sealed_segments(raw_segments: &[(u64, &[u8])]) -> Result<Vec<Frame>, FrameError> {
+    let mut by_gen = BTreeMap::<u64, Vec<&[u8]>>::new();
+    for &(generation, bytes) in raw_segments {
+        by_gen.entry(generation).or_default().push(bytes);
+    }
+    let mut accepted_by_gen: Vec<(u64, Vec<Frame>)> = Vec::new();
+    let mut seal: Option<SegmentCutRef> = None;
+    for (generation, segments) in by_gen.into_iter().rev() {
+        let mut gen_frames = Vec::new();
+        let cut_seq = match seal {
+            Some(cut) if cut.prev_gen == generation => Some(cut.accepted_through_seq),
+            Some(_) => {
+                // Intermediate generation between sealed predecessor and successor:
+                // only empty or torn-first-frame segments may be skipped.
+                for (idx, bytes) in segments.iter().enumerate() {
+                    let decoded = decode_segment_until(generation, bytes, None)?;
+                    if !decoded.is_empty() || idx > 0 {
+                        gen_frames.extend(decoded);
+                    }
+                }
+                if !gen_frames.is_empty() {
+                    accepted_by_gen.push((generation, gen_frames));
+                }
+                continue;
+            }
+            None => None,
+        };
+        for bytes in segments {
+            let decoded = decode_segment_until(generation, bytes, cut_seq)?;
+            let reached = cut_seq.is_some_and(|cut| {
+                decoded.last().is_some_and(|frame| frame.seq() >= cut)
+            });
+            gen_frames.extend(decoded);
+            if reached {
+                break;
+            }
+        }
+        if gen_frames.is_empty() {
+            continue;
+        }
+        if let JournalEntryKind::LeaseAcquired(header) = gen_frames[0].entry() {
+            seal = header.prev_cut;
+        } else {
+            seal = None;
+        }
+        accepted_by_gen.push((generation, gen_frames));
+    }
+    accepted_by_gen.reverse();
+    Ok(accepted_by_gen
+        .into_iter()
+        .flat_map(|(_, frames)| frames)
+        .collect())
 }
 
 /// Input preserves physical order within each generation. Delivery across
@@ -696,5 +800,141 @@ mod tests {
         *rolled = Frame::new(1, rolled.seq(), rolled.entry().clone()).unwrap();
         disk.truncate(end.accepted_through_seq as usize);
         assert_eq!(fold(&disk), Err(ChainError::InvalidSegment));
+    }
+
+    #[test]
+    fn decode_sealed_segments_ignores_corrupt_late_frame_after_cut_and_rejects_before_cut() {
+        // F06 / P1-6: Gen 2 seals Gen 1 through seq 2; a fenced Gen 1 writer appends a bad-CRC
+        // line at seq 3. Tail-first decoding must recover Gen 1..=2 + Gen 2.
+        let g1_f1 = lease(1, 1, None);
+        let g1_f2 = batch(2, 1, 0);
+        let seal = fold(&[g1_f1.clone(), g1_f2.clone()]).unwrap().tail.unwrap();
+        let g2_f1 = lease(2, 3, Some(seal));
+
+        let mut bad_late = batch(3, 2, 1).encode().to_vec();
+        let idx = bad_late.len() - 4;
+        bad_late[idx] ^= 0x01;
+
+        let mut g1_bytes = Vec::new();
+        g1_bytes.extend_from_slice(g1_f1.encode());
+        g1_bytes.extend_from_slice(g1_f2.encode());
+        g1_bytes.extend_from_slice(&bad_late);
+
+        let frames =
+            decode_sealed_segments(&[(1, g1_bytes.as_slice()), (2, g2_f1.encode())]).unwrap();
+        let journal = fold(&frames).unwrap();
+        assert_eq!(journal.frames.len(), 3);
+        assert_eq!(journal.head, 1);
+
+        // Corrupting seq 2 (inside the sealed prefix) must still fail recovery.
+        let mut bad_g1_f2 = g1_f2.encode().to_vec();
+        let idx2 = bad_g1_f2.len() - 4;
+        bad_g1_f2[idx2] ^= 0x01;
+        let mut broken_prefix = Vec::new();
+        broken_prefix.extend_from_slice(g1_f1.encode());
+        broken_prefix.extend_from_slice(&bad_g1_f2);
+        assert_eq!(
+            decode_sealed_segments(&[(1, broken_prefix.as_slice()), (2, g2_f1.encode())]),
+            Err(FrameError::ChecksumMismatch)
+        );
+    }
+
+    #[test]
+    fn active_branch_scopes_standalone_metadata_across_root_rewinds_and_sibling_forks() {
+        use crate::{
+            Wire,
+            affinity::{RejectedSignature, ReplayAffinity},
+        };
+        let aff = ReplayAffinity {
+            provider_id: "anthropic".into(),
+            wire: Wire::Messages,
+            endpoint_origin: "https://api.anthropic.com".into(),
+            wire_model_id: "claude".into(),
+            account_scope: "acct".into(),
+            enc_affinity_pin: "pin".into(),
+            responses_framing: "v1".into(),
+            thinking_enabled: true,
+            replay_affecting_betas: Default::default(),
+        };
+        let rej = |h: &str| RejectedSignature {
+            block_hash: h.into(),
+            target_affinity: aff.clone(),
+        };
+
+        // 1. Root rewind must not retain root-level (head=0) standalone loads/overlays/rejections.
+        let root_disk = vec![
+            lease(1, 1, None),
+            Frame::new(
+                1,
+                2,
+                Entry::DeferredToolsLoaded(DeferredToolsLoaded {
+                    names: vec!["root_tool".into()],
+                }),
+            )
+            .unwrap(),
+            Frame::new(1, 3, Entry::RejectedSignature(rej("root_rej"))).unwrap(),
+            batch(4, 1, 0),
+            rewind(5, 0, 0),
+        ];
+        let rewound = fold(&root_disk).unwrap().active_branch();
+        assert!(rewound.entries.is_empty());
+        assert!(rewound.loads.is_empty());
+        assert!(rewound.overlays.is_empty());
+        assert!(rewound.rejections.is_empty());
+
+        // 2. Sibling fork standalone loads/overlays/rejections must not leak into earlier sibling.
+        let mut fork_disk = vec![
+            lease(1, 1, None),
+            batch(2, 1, 0),
+            Frame::new(1, 3, Entry::RejectedSignature(rej("shared_rej"))).unwrap(),
+            batch(4, 2, 1), // branch A
+            rewind(5, 1, 0),
+            Frame::new(
+                1,
+                6,
+                Entry::DeferredToolsLoaded(DeferredToolsLoaded {
+                    names: vec!["b_only".into()],
+                }),
+            )
+            .unwrap(),
+            Frame::new(1, 7, Entry::RejectedSignature(rej("b_rej"))).unwrap(),
+            batch(8, 3, 1), // branch B
+            rewind(9, 2, 1), // switch back to branch A
+        ];
+        let branch_a = fold(&fork_disk).unwrap().active_branch();
+        assert!(
+            branch_a
+                .loads
+                .iter()
+                .all(|(_, l)| !l.names.iter().any(|n| n == "b_only")),
+            "branch B standalone load leaked into branch A: {:?}",
+            branch_a.loads
+        );
+        assert_eq!(
+            branch_a
+                .rejections
+                .iter()
+                .map(|(_, r)| r.block_hash.as_str())
+                .collect::<Vec<_>>(),
+            vec!["shared_rej"]
+        );
+
+        // Switching to branch B sees both shared_rej and b_only / b_rej.
+        fork_disk.push(rewind(10, 3, 1));
+        let branch_b = fold(&fork_disk).unwrap().active_branch();
+        assert!(
+            branch_b
+                .loads
+                .iter()
+                .any(|(_, l)| l.names.iter().any(|n| n == "b_only"))
+        );
+        assert_eq!(
+            branch_b
+                .rejections
+                .iter()
+                .map(|(_, r)| r.block_hash.as_str())
+                .collect::<Vec<_>>(),
+            vec!["shared_rej", "b_rej"]
+        );
     }
 }

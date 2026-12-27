@@ -10,7 +10,7 @@ Topologies == {"HubAndSpoke", "PeerMesh"}
 CapModes == {"ReadOnly", "Plan", "Write"}
 MaxDepth == 2
 MaxResident == 1
-MaxMessages == 1
+MaxMessages == 2
 None == "None"
 
 CapRank(c) ==
@@ -227,21 +227,25 @@ SendTeamMessage(sender, recipient) ==
           /\ mailbox' = mailbox \cup {msg}
     /\ UNCHANGED <<teamTopology, rootState, workerCore, workerCaps, lifecycleVars>>
 
-\* Deliver a PendingDelivery message to a resident Running recipient.
+\* Deliver the head PendingDelivery message (FIFO per recipient) to a resident Running recipient.
 DeliverMessage(id) ==
     /\ \E m \in mailbox :
            /\ m.id = id
            /\ m.status = "PendingDelivery"
+           /\ ~\E m0 \in mailbox :
+                  m0.recipient = m.recipient /\ m0.status = "PendingDelivery" /\ m0.id < m.id
            /\ (m.recipient = "root" => rootState = "Running")
            /\ (m.recipient \in Workers => state[m.recipient] = "Running" /\ resident[m.recipient])
            /\ mailbox' = (mailbox \ {m}) \cup {[m EXCEPT !.status = "Delivered"]}
     /\ UNCHANGED <<teamTopology, rootState, workerCore, workerCaps, sentMsgIds, msgCounter, lifecycleVars>>
 
-\* Ack-on-consume a Delivered message on the recipient.
+\* Ack-on-consume the head Delivered message (FIFO per recipient) on the recipient.
 ConsumeMessage(id) ==
     /\ \E m \in mailbox :
            /\ m.id = id
            /\ m.status = "Delivered"
+           /\ ~\E m0 \in mailbox :
+                  m0.recipient = m.recipient /\ m0.status \in {"PendingDelivery", "Delivered"} /\ m0.id < m.id
            /\ mailbox' = (mailbox \ {m}) \cup {[m EXCEPT !.status = "Consumed"]}
     /\ UNCHANGED <<teamTopology, rootState, workerCore, workerCaps, sentMsgIds, msgCounter, lifecycleVars>>
 
@@ -350,7 +354,13 @@ FinalizeRootTeardown ==
           IF waiterActive /\ Mutant # "M_ST10_AbandonGuardSilentlyDropsWaiter"
           THEN TRUE
           ELSE waiterWoken
-    /\ UNCHANGED <<teamTopology, workerCore, workerCaps, mailVars,
+    /\ mailbox' =
+          IF Mutant = "M_ST4_DropMessageOnEvictOrTeardown"
+          THEN {m \in mailbox : ~(m.recipient = "root" /\ m.status \in {"PendingDelivery", "Delivered"})}
+          ELSE {IF m.recipient = "root" /\ m.status \in {"PendingDelivery", "Delivered"}
+                THEN [m EXCEPT !.status = "ExplicitlyRejected"]
+                ELSE m : m \in mailbox}
+    /\ UNCHANGED <<teamTopology, workerCore, workerCaps, sentMsgIds, msgCounter,
                    reservedNames, attachedHandles, reattached, waiterActive,
                    groupWakeEmitted, groupWokenMembers, settledResults,
                    journaledLanes, spawnedWhileParentDraining>>
@@ -411,7 +421,8 @@ NoSilentMailboxLoss ==
     \A id \in sentMsgIds :
         \E m \in mailbox :
             /\ m.id = id
-            /\ (m.recipient \in Workers /\ state[m.recipient] = "TornDown" =>
+            /\ (((m.recipient \in Workers /\ state[m.recipient] = "TornDown")
+                 \/ (m.recipient = "root" /\ rootState = "TornDown")) =>
                     m.status \in {"Consumed", "ExplicitlyRejected"})
 
 ZeroTokenIdlePark ==

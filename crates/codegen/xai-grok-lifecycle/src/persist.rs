@@ -63,24 +63,33 @@ impl BootId {
         }
         #[cfg(target_os = "macos")]
         {
-            let mut value = std::mem::MaybeUninit::<libc::timeval>::uninit();
-            let mut len = size_of::<libc::timeval>();
-            // SAFETY: sysctlbyname receives a sized, aligned output and no input.
+            const MAX_BOOT_UUID_BYTES: usize = 64;
+            let mut buf = [0u8; MAX_BOOT_UUID_BYTES];
+            let mut len = buf.len();
+            // SAFETY: sysctlbyname writes at most `len` bytes into `buf` and takes no input.
             let status = unsafe {
                 libc::sysctlbyname(
-                    c"kern.boottime".as_ptr(),
-                    value.as_mut_ptr().cast(),
+                    c"kern.bootsessionuuid".as_ptr(),
+                    buf.as_mut_ptr().cast(),
                     &mut len,
                     std::ptr::null_mut(),
                     0,
                 )
             };
-            if status != 0 || len != size_of::<libc::timeval>() {
+            if status != 0 || len == 0 || len > buf.len() {
+                tracing::warn!(
+                    status,
+                    len,
+                    "kern.bootsessionuuid unavailable; lifecycle registrations stay in memory"
+                );
                 return None;
             }
-            // SAFETY: the kernel supplied the complete timeval.
-            let time = unsafe { value.assume_init() };
-            (time.tv_sec > 0).then(|| Self(format!("{}.{}", time.tv_sec, time.tv_usec)))
+            let raw = &buf[..len];
+            std::str::from_utf8(raw)
+                .ok()
+                .map(|s| s.trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace()))
+                .filter(|s| !s.is_empty())
+                .map(Self::from)
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
@@ -94,7 +103,26 @@ impl BootId {
 fn boot_identity_is_available_and_repeatable() {
     let id = BootId::current().unwrap();
     assert!(!id.as_str().is_empty());
-    assert_eq!(Some(id), BootId::current());
+    assert_eq!(Some(id.clone()), BootId::current());
+    #[cfg(target_os = "macos")]
+    {
+        // Must be the immutable kern.bootsessionuuid (UUID format), not mutable kern.boottime (sec.usec).
+        let parts: Vec<&str> = id.as_str().split('-').collect();
+        assert_eq!(parts.len(), 5, "expected UUID format, got {:?}", id.as_str());
+        assert_eq!(
+            parts.iter().map(|p| p.len()).collect::<Vec<_>>(),
+            vec![8, 4, 4, 4, 12],
+            "expected UUID segment lengths, got {:?}",
+            id.as_str()
+        );
+        assert!(
+            parts
+                .iter()
+                .all(|p| p.bytes().all(|b| b.is_ascii_hexdigit())),
+            "expected hex UUID digits, got {:?}",
+            id.as_str()
+        );
+    }
 }
 
 /// On-disk home of the registered handlers.

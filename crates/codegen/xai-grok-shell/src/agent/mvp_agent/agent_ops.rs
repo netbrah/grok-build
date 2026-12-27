@@ -1361,8 +1361,12 @@ impl MvpAgent {
                     kind = "existing_workspace_handshake_failed",
                     "chat+local handshake failed; reaping session"
                 );
+                let target = self.resident_handle(session_id);
                 self.request_session_shutdown(session_id);
                 self.remove_session(session_id);
+                if let Some(target) = target {
+                    crate::session::persistence::retire_writer(&target.persistence_tx);
+                }
                 Err(err.into_acp_error())
             }
             Err(_) => {
@@ -1371,8 +1375,12 @@ impl MvpAgent {
                     kind = "existing_workspace_handshake_timeout",
                     "chat+local handshake timed out; reaping session"
                 );
+                let target = self.resident_handle(session_id);
                 self.request_session_shutdown(session_id);
                 self.remove_session(session_id);
+                if let Some(target) = target {
+                    crate::session::persistence::retire_writer(&target.persistence_tx);
+                }
                 Err(
                     acp::Error::internal_error().data("gateway bridge connect timed out"),
                 )
@@ -2661,7 +2669,8 @@ impl MvpAgent {
                 );
                 continue;
             }
-            if let Some(handle) = self.resident_handle(&id) {
+            let evicted_handle = self.resident_handle(&id);
+            if let Some(handle) = &evicted_handle {
                 handle.persist_resume_status().await;
             }
             self.request_session_shutdown(&id);
@@ -2670,6 +2679,15 @@ impl MvpAgent {
                 self.session_registry.remove_retired_root(&id);
                 self.session_registry.clear_resident(&id);
                 self.set_session_live_state(&id, SessionLiveState::Dormant);
+                // F16: Retire the unloaded idle session's store actor once its session thread exits.
+                if let Some(handle) = evicted_handle {
+                    let tx = handle.persistence_tx.clone();
+                    if !self.session_registry.attach_exit_watcher(&id, move || {
+                        crate::session::persistence::retire_writer(&tx);
+                    }) {
+                        crate::session::persistence::retire_writer(&handle.persistence_tx);
+                    }
+                }
                 unloaded += 1;
                 tracing::debug!(session_id = %id.0, "idle session unloaded to disk on disconnect");
             }
@@ -2681,19 +2699,22 @@ impl MvpAgent {
     /// That sends `Shutdown`, drops the `SessionHandle`, and keeps the `SessionThread`. (Sessions with live work stay fully resident and skip this path.)
     /// If the client reconnects and loads the same session, wait for the old actor to finish flushing to disk before replaying `updates.jsonl`. Uses async polling (never blocks the `LocalSet` runtime) with a 5s deadline to handle slow shutdowns (e.g., embedding API timeouts).
     pub(super) async fn drain_old_session_thread(&self, session_id: &acp::SessionId) {
-        self.drain_old_session_thread_within(session_id, DRAIN_OLD_THREAD_WAIT).await;
+        let _ = self
+            .drain_old_session_thread_within(session_id, DRAIN_OLD_THREAD_WAIT)
+            .await;
     }
     /// [`Self::drain_old_session_thread`] under a caller-supplied budget.
+    /// Returns `true` when no live thread remains, `false` on timeout (A3).
     pub(super) async fn drain_old_session_thread_within(
         &self,
         session_id: &acp::SessionId,
         budget: std::time::Duration,
-    ) {
+    ) -> bool {
         match self.session_registry.thread_is_finished(session_id) {
-            None => return,
+            None => return true,
             Some(true) => {
                 self.session_registry.clear_thread(session_id);
-                return;
+                return true;
             }
             Some(false) => {}
         }
@@ -2704,14 +2725,14 @@ impl MvpAgent {
         let deadline = tokio::time::Instant::now() + budget;
         loop {
             match self.session_registry.thread_is_finished(session_id) {
-                None => return,
+                None => return true,
                 Some(true) => {
                     self.session_registry.clear_thread(session_id);
                     tracing::debug!(
                         session_id = %session_id.0,
                         "Old session thread finished cleanly"
                     );
-                    return;
+                    return true;
                 }
                 Some(false) => {}
             }
@@ -2722,7 +2743,7 @@ impl MvpAgent {
                     "Old session thread still running at the drain budget; proceeding. \
                      Session data may be incomplete if the old actor is still writing."
                 );
-                return;
+                return false;
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }

@@ -409,7 +409,6 @@ enum ExternalEffect {
         auth_manager: Arc<xai_grok_login::AuthManager>,
         cut: Box<Backfill>,
     },
-    Retired(Vec<acp::SessionNotification>),
 }
 
 #[async_trait::async_trait]
@@ -1109,16 +1108,9 @@ impl SessionStoreActor {
             }
         };
         rx.close();
-        let mut tail = Vec::new();
         while let Some(msg) = rx.recv().await {
-            match msg {
-                PersistenceMsg::AppendUpdateDurablyAndAck { respond_to, .. } => {
-                    let _ = respond_to.send(Err(AppendUpdateError::NotCommitted(closed())));
-                }
-                PersistenceMsg::Update(SessionUpdate::Acp(note)) if retired && had_remote => {
-                    tail.push(*note);
-                }
-                _ => {}
+            if let PersistenceMsg::AppendUpdateDurablyAndAck { respond_to, .. } = msg {
+                let _ = respond_to.send(Err(AppendUpdateError::NotCommitted(closed())));
             }
         }
         drop(owner);
@@ -1126,9 +1118,10 @@ impl SessionStoreActor {
         if let Err(error) = worker.await {
             tracing::error!(%error, "local session writer stopped");
         }
-        // A displaced writeback generation may still have a remote-only ACP tail.
+        // Flush only updates that were persisted before Retire; never forward
+        // unpersisted post-Retire ACP updates to remote after WriterLease drops.
         if retired && had_remote {
-            let _ = effects.send(ExternalEffect::Retired(tail));
+            let _ = effects.send(ExternalEffect::Flush);
         }
     }
 }
@@ -1138,10 +1131,18 @@ type Slots = std::collections::HashMap<PathBuf, std::sync::Weak<Slot>>;
 static SLOTS: std::sync::LazyLock<std::sync::Mutex<Slots>> =
     std::sync::LazyLock::new(Default::default);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WriterOwner {
+    Root,
+    Child,
+}
+
 struct Resident {
     tx: mpsc::WeakUnboundedSender<PersistenceMsg>,
     disk_full_rx: watch::Receiver<bool>,
     finished: watch::Receiver<()>,
+    owner: WriterOwner,
+    draining: Option<watch::Receiver<()>>,
 }
 
 pub(super) struct WriterLease {
@@ -1199,8 +1200,20 @@ impl Opening {
         })
     }
 
+    pub(super) fn is_child_owned(&self) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|entry| entry.owner == WriterOwner::Child && self.live().is_some())
+    }
+
     pub(super) async fn retire(&mut self) {
         if let Some(entry) = self.0.as_mut() {
+            // A3: If a timed-out close transferred retirement to an exit watcher,
+            // wait for the exiting session thread to finish cancellation repair
+            // before retiring the store actor.
+            if let Some(mut draining) = entry.draining.take() {
+                let _ = draining.changed().await;
+            }
             if let Some(tx) = entry.tx.upgrade() {
                 let _ = tx.send(PersistenceMsg::Retire(Retire(())));
             }
@@ -1209,17 +1222,45 @@ impl Opening {
         }
     }
 
-    pub(super) fn publish(mut self, handle: &PersistenceHandle) -> WriterLease {
+    pub(super) fn publish(self, handle: &PersistenceHandle) -> WriterLease {
+        self.publish_with_owner(handle, WriterOwner::Root)
+    }
+
+    pub(super) fn publish_with_owner(
+        mut self,
+        handle: &PersistenceHandle,
+        owner: WriterOwner,
+    ) -> WriterLease {
         let (finish, finished) = watch::channel(());
         *self.0 = Some(Resident {
             tx: handle.tx.downgrade(),
             disk_full_rx: handle.disk_full_rx.clone(),
             finished,
+            owner,
+            draining: None,
         });
         WriterLease {
             _slot: tokio::sync::OwnedMutexGuard::mutex(&self.0).clone(),
             _finish: finish,
         }
+    }
+}
+
+/// Mark the live directory resident as draining until `done_rx` closes so a
+/// concurrent re-open waits for cancellation repair instead of retiring early (A3).
+pub(super) async fn defer_retire_until(
+    path: &Path,
+    tx: &mpsc::UnboundedSender<PersistenceMsg>,
+    done_rx: watch::Receiver<()>,
+) {
+    if let Ok(mut opening) = Opening::reserve(path).await
+        && let Some(entry) = opening.0.as_mut()
+        && entry
+            .tx
+            .upgrade()
+            .is_some_and(|current| current.same_channel(tx))
+    {
+        entry.draining = Some(done_rx);
     }
 }
 
@@ -1353,14 +1394,6 @@ impl EffectManager {
                     }
                     if let Some(relay) = &self.relay_sync {
                         relay.flush();
-                    }
-                }
-                ExternalEffect::Retired(tail) => {
-                    if let Some(sync) = &self.remote_sync {
-                        for note in tail {
-                            sync.queue(note);
-                        }
-                        sync.flush();
                     }
                 }
                 ExternalEffect::SetRemoteAgentId(agent_id) => {
@@ -4182,7 +4215,15 @@ pub(crate) mod tests {
             child_chat.push_user_message(user("child"));
             sync(&child).await.unwrap();
             assert_eq!(chat_bytes(&chat.get_conversation().await), expected);
-            let (successor, _) = new(&info, default_model_id(), deps()).await.unwrap();
+            // A2: Duplicate `new` on an active session directory conflicts without retiring owner.
+            let dup = match new(&info, default_model_id(), deps()).await {
+                Ok(_) => panic!("duplicate new must conflict"),
+                Err(e) => e,
+            };
+            assert_eq!(dup.kind(), io::ErrorKind::AlreadyExists);
+            sync(&owner).await.unwrap();
+            // Cold takeover (starts_attempt = true) retires the prior resident cleanly.
+            let (_, successor) = load_light(&info, None, true, deps()).await.unwrap();
             owner.tx.closed().await;
             assert!(
                 chat.push_user_message_and_ack(user("stale"))
@@ -4329,6 +4370,219 @@ pub(crate) mod tests {
             assert!(messages.first().unwrap().to_string().contains("before"));
             assert!(session_dir(&info).join(CLOSED_MEMORY_EXPORT).is_file());
             retire(&handle).await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn retire_drops_post_retire_acp_updates_without_remote_forwarding() {
+        use crate::remote;
+        use crate::remote::pull::tests::{MockBackendServer, MockRoute};
+        use std::time::Duration;
+        io_timeout(async {
+            let home = tempfile::tempdir().unwrap();
+            let _home = TestGrokHomeGuard::set(home.path());
+            let info = session_info(home.path(), "f2-post-retire");
+            let sid = info.id.to_string();
+            let mock = MockBackendServer::start().await;
+            let _backend = crate::remote::client::TestBackendBaseUrlGuard::set(mock.url());
+            let auth_dir = tempfile::tempdir().unwrap();
+            let auth_manager = remote::writeback_test_auth_manager(auth_dir.path());
+
+            let (handle, _) = new(&info, default_model_id(), deps()).await.unwrap();
+            let before = acp::SessionNotification::new(
+                info.id.clone(),
+                acp::SessionUpdate::UserMessageChunk(io_text("before-retire")),
+            );
+            handle
+                .tx
+                .send(PersistenceMsg::Update(SessionUpdate::Acp(Box::new(before))))
+                .unwrap();
+            handle
+                .tx
+                .send(PersistenceMsg::UpgradeToWriteback { auth_manager })
+                .unwrap();
+            sync(&handle).await.unwrap();
+            assert!(
+                mock.wait_until(Duration::from_secs(4), |server| !server
+                    .raw_save_bodies(&sid)
+                    .is_empty())
+                    .await
+            );
+
+            // Hold remote saves while we enqueue Retire followed immediately by a post-Retire update.
+            mock.hold(MockRoute::Save, &sid);
+            retire_writer(&handle.tx);
+            let after = acp::SessionNotification::new(
+                info.id.clone(),
+                acp::SessionUpdate::UserMessageChunk(io_text("after-retire-must-drop")),
+            );
+            let _ = handle
+                .tx
+                .send(PersistenceMsg::Update(SessionUpdate::Acp(Box::new(after))));
+            mock.release(MockRoute::Save, &sid);
+            handle.tx.closed().await;
+            // Give any background remote flush task a brief window to finish.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+
+            // F2: Post-Retire ACP update must never be forwarded to remote after WriterLease drops.
+            let posts = mock.raw_save_bodies(&sid);
+            let all_payloads: String = posts.iter().map(|v| v.to_string()).collect();
+            assert!(all_payloads.contains("before-retire"));
+            assert!(
+                !all_payloads.contains("after-retire-must-drop"),
+                "post-Retire unpersisted update leaked to remote: {all_payloads}"
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn cold_attach_refuses_child_owned_directory_without_retiring_child() {
+        io_timeout(async {
+            let home = tempfile::tempdir().unwrap();
+            let _home = TestGrokHomeGuard::set(home.path());
+            let info = session_info(home.path(), "a1-child-owner");
+            let dir = session_dir(&info);
+            let child = new_with_explicit_dir(
+                &info,
+                dir.clone(),
+                default_model_id(),
+                deps().sampling_client,
+                String::new(),
+                ExplicitSessionOpen::New {
+                    identity: None,
+                    next_trace_turn: None,
+                },
+            )
+            .await
+            .unwrap();
+            let child_chat = attach_for_test(&child).await;
+            child_chat.push_user_message(user("child-work"));
+            sync(&child).await.unwrap();
+
+            // A1: Cold attach (no matching warm resident) must fail with WouldBlock and NOT retire child.
+            let err = match load_for_attach(&info, None, || Ok(None), deps()).await {
+                Ok(_) => panic!("cold attach on child-owned dir must fail"),
+                Err(e) => e,
+            };
+            assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+            // Child actor must still be alive and able to sync new writes.
+            child_chat.push_user_message(user("still-alive"));
+            sync(&child).await.unwrap();
+            retire(&child).await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn defer_retire_until_blocks_concurrent_retire_until_exit_completes() {
+        use std::time::Duration;
+        io_timeout(async {
+            let home = tempfile::tempdir().unwrap();
+            let _home = TestGrokHomeGuard::set(home.path());
+            let info = session_info(home.path(), "a3-defer-retire");
+            let (owner, _) = new(&info, default_model_id(), deps()).await.unwrap();
+            let dir = session_dir(&info);
+
+            let (done_tx, done_rx) = tokio::sync::watch::channel(());
+            defer_retire_until(&dir, &owner.tx, done_rx).await;
+
+            // A concurrent Opening::reserve + retire() must wait until done_tx drops.
+            let dir_clone = dir.clone();
+            let waiter = tokio::spawn(async move {
+                let mut opening = Opening::reserve(&dir_clone).await.unwrap();
+                opening.retire().await;
+            });
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(!waiter.is_finished(), "retire must wait for deferred exit");
+            assert!(!owner.tx.is_closed(), "owner must stay live while thread drains");
+
+            // Dropping done_tx simulates thread exit; retirement now completes promptly.
+            drop(done_tx);
+            owner.tx.closed().await;
+            waiter.await.unwrap();
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn remote_pull_hydrates_under_target_opening_and_joins_warm_owner() {
+        use crate::remote;
+        use crate::remote::pull::tests::MockBackendServer;
+        io_timeout(async {
+            let home = tempfile::tempdir().unwrap();
+            let _home = TestGrokHomeGuard::set(home.path());
+            let mock = MockBackendServer::start().await;
+            let _backend = crate::remote::client::TestBackendBaseUrlGuard::set(mock.url());
+            let auth_dir = tempfile::tempdir().unwrap();
+            let auth_manager = remote::writeback_test_auth_manager(auth_dir.path());
+            let client =
+                remote::BackendClient::with_base_url(mock.url()).with_auth_manager(auth_manager);
+
+            let remote_cwd = home.path().join("remote-ws").display().to_string();
+            let local_cwd = home.path().join("local-ws").display().to_string();
+            let sid = "f5-remote-pull-session";
+            mock.seed(
+                sid,
+                serde_json::json!({ "cwd": remote_cwd, "title": "from-remote" }),
+            );
+
+            // Case 1 (F5/F6): Cold miss at local_cwd fetches remote, acquires Opening for remote_cwd,
+            // hydrates cleanly, and reports reconnected == false.
+            let miss_info = Info {
+                id: acp::SessionId::new(sid),
+                cwd: local_cwd.clone(),
+            };
+            let (persisted, owner, reconnected) =
+                load_for_attach_detailed(&miss_info, Some(&client), || Ok(None), deps())
+                    .await
+                    .unwrap();
+            assert!(!reconnected);
+            assert_eq!(persisted.summary.info.cwd, remote_cwd);
+            let owner_tx = owner.tx.clone();
+
+            // Case 2 (F5/F6): Second miss at local_cwd while remote_cwd has a live warm resident
+            // fetches remote, switches Opening to remote_cwd, and joins the live warm owner without clobbering.
+            let (_, joined, joined_reconnected) = load_for_attach_detailed(
+                &miss_info,
+                Some(&client),
+                move || Ok(Some(owner_tx.clone())),
+                deps(),
+            )
+            .await
+            .unwrap();
+            assert!(joined_reconnected);
+            assert!(joined.tx.same_channel(&owner.tx));
+
+            retire(&owner).await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn delete_session_history_retires_live_actor_before_removing_files() {
+        io_timeout(async {
+            let home = tempfile::tempdir().unwrap();
+            let _home = TestGrokHomeGuard::set(home.path());
+            let info = session_info(home.path(), "f7-delete-live");
+            let (owner, _) = new(&info, default_model_id(), deps()).await.unwrap();
+            let dir = session_dir(&info);
+            assert!(dir.exists());
+
+            // F7: delete_session_history must hold Opening, retire the live store actor, and delete cleanly.
+            let auth_dir = tempfile::tempdir().unwrap();
+            let auth_manager = crate::remote::writeback_test_auth_manager(auth_dir.path());
+            delete_session_history(&info.id.0, Some(&info.cwd), false, auth_manager, None)
+                .await
+                .unwrap();
+            owner.tx.closed().await;
+            assert!(!dir.exists());
         })
         .await;
     }

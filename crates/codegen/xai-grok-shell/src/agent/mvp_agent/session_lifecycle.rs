@@ -97,9 +97,29 @@ impl MvpAgent {
         }
         drop(intake_guard);
         self.remove_session_terminal(id, SessionLiveState::Completed);
-        self.drain_old_session_thread_within(id, stage_budget(deadline, DRAIN_OLD_THREAD_WAIT))
+        let drained = self
+            .drain_old_session_thread_within(id, stage_budget(deadline, DRAIN_OLD_THREAD_WAIT))
             .await;
-        crate::session::persistence::retire_writer(&target.persistence_tx);
+        if drained {
+            crate::session::persistence::retire_writer(&target.persistence_tx);
+        } else {
+            // A3: Transfer retirement to an exit watcher and keep the directory slot
+            // reserved until the exiting session thread finishes cancellation repair.
+            let (done_tx, done_rx) = tokio::sync::watch::channel(());
+            crate::session::persistence::defer_retire_until(
+                &target.info,
+                &target.persistence_tx,
+                done_rx,
+            )
+            .await;
+            let tx = target.persistence_tx.clone();
+            if !self.session_registry.attach_exit_watcher(id, move || {
+                crate::session::persistence::retire_writer(&tx);
+                drop(done_tx);
+            }) {
+                crate::session::persistence::retire_writer(&target.persistence_tx);
+            }
+        }
         self.finalize_session_replica(id);
         CloseOutcome::Closed
     }
@@ -135,11 +155,18 @@ impl MvpAgent {
         if !self.drain_child_tree(id, deadline).await {
             return false;
         }
+        let target = self.resident_handle(id);
         if self.hard_stop_resident(id, CancelTrigger::SessionDelete) {
             self.remove_session_terminal(id, SessionLiveState::Completed);
         }
-        self.drain_old_session_thread_within(id, stage_budget(deadline, DRAIN_OLD_THREAD_WAIT))
+        let drained = self
+            .drain_old_session_thread_within(id, stage_budget(deadline, DRAIN_OLD_THREAD_WAIT))
             .await;
+        // F7: Retire the live SessionStoreActor once the session thread has exited so
+        // run_io cannot race remove_dir_all during session deletion.
+        if drained && let Some(target) = target {
+            crate::session::persistence::retire_writer(&target.persistence_tx);
+        }
         !self.is_resident(id) && self.session_registry.thread_is_finished(id) != Some(false)
     }
     /// Move the replica from `active` to `completed`.
@@ -518,7 +545,13 @@ impl MvpAgent {
     }
     /// Reap a resident actor that exited unexpectedly; the conversation stays resumable on disk.
     pub(super) fn reap_dead_session(&self, id: &acp::SessionId) {
+        // F16: Retire the dead session's store actor so background ChatStateHandle clones
+        // do not keep SessionStoreActor/run_io alive indefinitely.
+        let target = self.resident_handle(id);
         self.remove_session_terminal(id, SessionLiveState::DeadFailed);
+        if let Some(target) = target {
+            crate::session::persistence::retire_writer(&target.persistence_tx);
+        }
     }
     /// Reap finished actor threads.
     /// Resident and finished is a crash (`DeadFailed`); non-resident and finished is the expected clean exit, dropped without demotion.

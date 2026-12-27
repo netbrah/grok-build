@@ -22,6 +22,7 @@ def check_overlays(overlays, accepted):
 def replay(events):
     accepted = set()
     attempts = set()
+    last_projected = {}
     phase = "ready"
     checked_gemini = False
     for event in events:
@@ -36,6 +37,10 @@ def replay(events):
             attempts.add(attempt)
             binding = affinity(target)
             pending = (block, binding)
+            if pending in accepted:
+                raise Violation("AcceptedSuppressionsRetained")
+            if binding in last_projected and block not in last_projected[binding]:
+                raise Violation("AcceptedSuppressionsRetained")
             expected = (attempt, head, binding)
             phase = "retry"
         elif phase == "retry" and op == "retry":
@@ -63,6 +68,7 @@ def replay(events):
             binding = affinity(target)
             if sent != [h for h in original if (h, binding) not in accepted]:
                 raise Violation("SurgicalSigSuppressKeepsOtherTurns")
+            last_projected[binding] = set(sent)
         elif phase == "ready" and op == "gemini":
             _, block, source, target, sent = fields(
                 event, "op", "block_hash", "source_affinity", "target_affinity", "sent")

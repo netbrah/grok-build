@@ -623,7 +623,7 @@ fn switch(history: &[CompletedPair], target: Wire, profile: FileEditToolProfile)
         .map(|pair| {
             let original = projected.original(&pair.call_id).unwrap();
             assert_eq!(original.call_instance, pair.call_instance);
-            json!({"name":pair.name, "call":pair.call_id, "result":pair.result_id})
+            json!({"entry":pair.call_instance, "ordinal":0, "name":pair.name, "call":pair.call_id, "result":pair.result_id})
         })
         .collect();
     json!({"op":"switch", "profile":profile_name(profile), "target":target,
@@ -877,12 +877,15 @@ fn replay_step_trace_in_rust(events: &[Value]) -> Result<(), String> {
                 let Some(step) = state.steps.get(&StepId::from(step_id)) else {
                     return Err("IntentAndAttemptBeforeEffect: missing step".into());
                 };
-                let executed = side_effects.entry(step_id.to_owned()).or_insert(0);
-                if step.phase != StepPhase::Running || step.attempts < 1 || *executed >= step.attempts
-                {
-                    return Err("IntentAndAttemptBeforeEffect: missing attempt".into());
+                let last_attempt = side_effects.entry(step_id.to_owned()).or_insert(0);
+                if !xai_grok_session_kernel::step_fold::can_execute_effect(
+                    step.phase,
+                    step.attempts,
+                    *last_attempt,
+                ) {
+                    return Err("IntentAndAttemptBeforeEffect: missing active attempt".into());
                 }
-                *executed += 1;
+                *last_attempt = step.attempts;
             }
             "checkpoint" => {
                 let generation = event["gen"].as_u64().unwrap();
@@ -1032,12 +1035,23 @@ fn replay_step_trace_in_rust(events: &[Value]) -> Result<(), String> {
             "drain" => {
                 let generation = event["gen"].as_u64().unwrap();
                 let step_id = event["step_id"].as_str().unwrap();
+                let pending_outcome = if let Some(out) = event.get("pending_outcome").and_then(Value::as_str) {
+                    parse_outcome(out)
+                } else if state
+                    .steps
+                    .get(&StepId::from(step_id))
+                    .is_some_and(|s| s.cancel_requested)
+                {
+                    StepOutcome::Cancelled
+                } else {
+                    StepOutcome::Succeeded { result: None }
+                };
                 let frame = Frame::new(
                     generation,
                     next_seq(),
                     Entry::StepDraining {
                         step_id: StepId::from(step_id),
-                        pending_outcome: StepOutcome::Cancelled,
+                        pending_outcome,
                     },
                 )
                 .unwrap();

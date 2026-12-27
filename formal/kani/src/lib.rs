@@ -186,9 +186,9 @@ mod session_kernel {
             SignalKey, StepEffect, StepId, StepOutcome, WakeReason,
         },
         step_fold::{
-            advance_signal_slot, can_settle_parent, can_spawn_child, can_start_attempt,
-            check_workflow_seq, has_valid_human_payload, recover_lease_status, recover_step_phase,
-            CrashSettlement, LeaseStatus, SignalOp, SignalSlot, StepPhase,
+            advance_signal_slot, can_execute_effect, can_settle_parent, can_spawn_child,
+            can_start_attempt, check_workflow_seq, has_valid_human_payload, recover_lease_status,
+            recover_step_phase, CrashSettlement, LeaseStatus, SignalOp, SignalSlot, StepPhase,
         },
     };
 
@@ -328,6 +328,8 @@ mod session_kernel {
         // Compact 2-step symbolic machine: parent (0) and child (1).
         let mut parent_phase = StepPhase::Intended;
         let mut parent_attempts: u32 = 0;
+        let mut parent_effects: u32 = 0;
+        let mut parent_last_effect_attempt: u32 = 0;
         let mut parent_restarts: u8 = 0;
         let mut parent_cancel = false;
         let mut parent_lease = if has_lease {
@@ -343,13 +345,22 @@ mod session_kernel {
 
         for _ in 0..7 {
             let op: u8 = kani::any();
-            kani::assume(op < 10);
+            kani::assume(op < 11);
             match op {
                 0 => {
                     // Start attempt on parent.
-                    if can_start_attempt(replay, parent_attempts, parent_phase) {
+                    if can_start_attempt(replay, parent_attempts, parent_phase, parent_cancel) {
+                        assert!(!parent_cancel);
                         parent_attempts += 1;
                         parent_phase = StepPhase::Running;
+                    }
+                }
+                10 => {
+                    // Execute side effect bound to the current active attempt (R04).
+                    if can_execute_effect(parent_phase, parent_attempts, parent_last_effect_attempt)
+                    {
+                        parent_effects += 1;
+                        parent_last_effect_attempt = parent_attempts;
                     }
                 }
                 1 => {
@@ -390,8 +401,15 @@ mod session_kernel {
                     }
                 }
                 5 => {
-                    // Out-of-band cancel request on parent.
-                    parent_cancel = true;
+                    // Out-of-band cancel request on parent; drains if live non-detached child exists.
+                    if parent_phase != StepPhase::Settled {
+                        parent_cancel = true;
+                        let live_child =
+                            child_exists && !detached && child_phase != StepPhase::Settled;
+                        if live_child {
+                            parent_phase = StepPhase::Completing;
+                        }
+                    }
                 }
                 6 => {
                     // Spawn child under parent (first-writer-wins + parent state guard).
@@ -438,11 +456,16 @@ mod session_kernel {
                         parent_restarts,
                         max_crash_restarts,
                         child_live,
+                        parent_cancel,
                     );
                     if was_parked {
                         assert_eq!(decision.next_phase, StepPhase::Parked);
                         assert_eq!(decision.next_crash_restarts, parent_restarts);
                         assert_eq!(decision.settlement, CrashSettlement::None);
+                    }
+                    if was_running && parent_cancel {
+                        assert_ne!(decision.next_phase, StepPhase::Intended);
+                        assert_eq!(decision.settlement, CrashSettlement::Cancelled);
                     }
                     parent_lease =
                         recover_lease_status(parent_lease, was_running && decision.charge_lease);
@@ -458,6 +481,8 @@ mod session_kernel {
             if replay == ReplayPolicy::Never {
                 assert!(parent_attempts <= 1);
             }
+            assert!(parent_effects <= parent_attempts);
+            assert!(parent_last_effect_attempt <= parent_attempts);
             assert!(parent_restarts <= max_crash_restarts);
             assert!(signal_consumes <= 1);
             if parent_phase == StepPhase::Settled {
@@ -550,8 +575,16 @@ mod session_kernel {
         assert!(!can_start_attempt(
             ReplayPolicy::Never,
             any_attempts,
-            StepPhase::Intended
+            StepPhase::Intended,
+            false
         ));
+        assert!(!can_start_attempt(
+            ReplayPolicy::Safe,
+            0,
+            StepPhase::Intended,
+            true
+        ));
+        assert!(!can_execute_effect(StepPhase::Running, 2, 2));
         assert_eq!(
             advance_signal_slot(SignalSlot::Consumed, SignalOp::Deliver),
             Ok(SignalSlot::Consumed)

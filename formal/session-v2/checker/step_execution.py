@@ -130,10 +130,12 @@ def step_execution(events):
                 "attempts": 0,
                 "crash_restarts": 0,
                 "side_effects": 0,
+                "last_effect_attempt": 0,
                 "lease": "Active" if lease_id is not None else "None",
                 "cancel_requested": False,
                 "park_reason": None,
                 "park_payload": None,
+                "pending_outcome": None,
                 "outcome": None,
             }
 
@@ -144,6 +146,8 @@ def step_execution(events):
             if gen != active_gen or step_id not in steps or attempt_no == 0:
                 raise ValueError("invalid attempt")
             step = steps[step_id]
+            if step["cancel_requested"]:
+                raise Violation("NeverStepAtMostOnce")
             if step["replay"] == "Never" and step["attempts"] >= 1:
                 raise Violation("NeverStepAtMostOnce")
             if step["crash_restarts"] > max_crash_restarts:
@@ -168,10 +172,11 @@ def step_execution(events):
                 step is None
                 or step["state"] != "Running"
                 or step["attempts"] < 1
-                or step["side_effects"] >= step["attempts"]
+                or step["last_effect_attempt"] >= step["attempts"]
             ):
                 raise Violation("IntentAndAttemptBeforeEffect")
             step["side_effects"] += 1
+            step["last_effect_attempt"] = step["attempts"]
 
         elif op == "checkpoint":
             _, gen, step_id = fields(event, "op", "gen", "step_id")
@@ -237,6 +242,8 @@ def step_execution(events):
             if step["state"] != "Parked":
                 raise ValueError("resume requires Parked step")
             if wake == "Signal":
+                if step["park_reason"] not in ("Signal", "HumanInteraction"):
+                    raise Violation("SignalSingleUsePerStepKey")
                 strings(signal_key)
                 slot_key = (step_id, signal_key)
                 slot = signals.get(slot_key, "None")
@@ -247,6 +254,15 @@ def step_execution(events):
                 signals[slot_key] = "Consumed"
             elif signal_key is not None:
                 raise ValueError("unexpected signal_key on non-signal wake")
+            elif wake == "HumanResponse":
+                if step["park_reason"] != "HumanInteraction":
+                    raise Violation("ParkedHumanInteractionHasPayload")
+            elif wake == "ChildSettled":
+                if step["park_reason"] != "ChildSteps" or _has_live_child(steps, step_id):
+                    raise Violation("ChildCancellationBottomUp")
+            elif wake == "Timer":
+                if step["park_reason"] != "Timer":
+                    raise ValueError("Timer wake requires Timer park_reason")
             step["state"] = "Running"
             step["park_reason"] = None
             step["park_payload"] = None
@@ -260,12 +276,28 @@ def step_execution(events):
             _check_bool(out_of_band, "out_of_band")
             if gen != active_gen or step_id not in steps:
                 raise ValueError("invalid cancel")
-            if steps[step_id]["state"] == "Settled":
+            step = steps[step_id]
+            if step["state"] == "Settled":
                 raise ValueError("cannot cancel settled step")
-            steps[step_id]["cancel_requested"] = True
+            step["cancel_requested"] = True
+            if _has_live_child(steps, step_id) and step["state"] != "Completing":
+                step["state"] = "Completing"
+                step["park_reason"] = None
+                step["park_payload"] = None
+                if step["pending_outcome"] is None:
+                    step["pending_outcome"] = "Cancelled"
 
         elif op == "drain":
-            _, gen, step_id = fields(event, "op", "gen", "step_id")
+            if "pending_outcome" in event:
+                _, gen, step_id, pending_outcome = fields(
+                    event, "op", "gen", "step_id", "pending_outcome"
+                )
+                strings(pending_outcome)
+                if pending_outcome not in VALID_OUTCOMES:
+                    raise ValueError("invalid pending_outcome on drain")
+            else:
+                _, gen, step_id = fields(event, "op", "gen", "step_id")
+                pending_outcome = None
             numbers(gen)
             strings(step_id)
             if gen != active_gen or step_id not in steps:
@@ -276,6 +308,11 @@ def step_execution(events):
             step["state"] = "Completing"
             step["park_reason"] = None
             step["park_payload"] = None
+            step["pending_outcome"] = (
+                pending_outcome
+                if pending_outcome is not None
+                else ("Cancelled" if step["cancel_requested"] else "Succeeded")
+            )
 
         elif op == "settle":
             _, gen, step_id, outcome = fields(event, "op", "gen", "step_id", "outcome")
@@ -286,11 +323,14 @@ def step_execution(events):
             step = steps[step_id]
             if gen < active_gen or step["state"] == "Settled":
                 raise Violation("MemoizedResultStable")
+            if step["pending_outcome"] is not None and outcome != step["pending_outcome"]:
+                raise Violation("MemoizedResultStable")
             if gen != active_gen:
                 raise ValueError("future settle generation")
             if _has_live_child(steps, step_id):
                 raise Violation("ChildCancellationBottomUp")
             step["state"] = "Settled"
+            step["pending_outcome"] = None
             step["outcome"] = outcome
             step["park_reason"] = None
             step["park_payload"] = None
@@ -336,7 +376,23 @@ def step_execution(events):
                         raise Violation("UnresolvedLeaseChargedOnRecover")
                     if prev["lease"] != "Active" and obs_lease != prev["lease"]:
                         raise ValueError("Running step lease mutated unexpectedly on recover")
-                    if prev["replay"] == "Never":
+                    if prev["cancel_requested"]:
+                        if obs_state in ("Intended", "Running"):
+                            raise Violation("MemoizedResultStable")
+                        if obs_state == "Settled" and has_surviving_child:
+                            raise Violation("ChildCancellationBottomUp")
+                        expected_state = "Completing" if has_surviving_child else "Settled"
+                        if obs_state != expected_state:
+                            raise ValueError("invalid cancelled recovery state")
+                        if obs_state == "Settled" and obs_outcome != "Cancelled":
+                            raise ValueError("cancelled crash settlement must be Cancelled")
+                        if obs_state == "Completing":
+                            if obs_outcome is not None:
+                                raise ValueError("Completing step must not have final outcome")
+                            steps[sid]["pending_outcome"] = "Cancelled"
+                        if obs_restarts != prev["crash_restarts"]:
+                            raise ValueError("cancelled crash_restarts mutated on recover")
+                    elif prev["replay"] == "Never":
                         if obs_state in ("Intended", "Running"):
                             raise Violation("NeverStepAtMostOnce")
                         if obs_state == "Settled" and has_surviving_child:
@@ -346,8 +402,10 @@ def step_execution(events):
                             raise ValueError("invalid Never recovery state")
                         if obs_state == "Settled" and obs_outcome != "Interrupted":
                             raise ValueError("Never crash settlement must be Interrupted")
-                        if obs_state == "Completing" and obs_outcome is not None:
-                            raise ValueError("Completing step must not have final outcome")
+                        if obs_state == "Completing":
+                            if obs_outcome is not None:
+                                raise ValueError("Completing step must not have final outcome")
+                            steps[sid]["pending_outcome"] = "Interrupted"
                         if obs_restarts != prev["crash_restarts"]:
                             raise ValueError("Never crash_restarts mutated on recover")
                     else:
@@ -370,8 +428,10 @@ def step_execution(events):
                                 raise ValueError(
                                     "Safe overflow settlement must be RestartLimitExceeded"
                                 )
-                            if obs_state == "Completing" and obs_outcome is not None:
-                                raise ValueError("Completing step must not have final outcome")
+                            if obs_state == "Completing":
+                                if obs_outcome is not None:
+                                    raise ValueError("Completing step must not have final outcome")
+                                steps[sid]["pending_outcome"] = "RestartLimitExceeded"
                             if obs_restarts != prev["crash_restarts"]:
                                 raise ValueError("Safe overflow crash_restarts mutated on recover")
                         else:
@@ -387,6 +447,8 @@ def step_execution(events):
                     if obs_lease != prev["lease"] or obs_restarts != prev["crash_restarts"]:
                         raise ValueError("Settled step mutated on recover")
                 else:
+                    if prev["state"] == "Completing" and obs_state in ("Intended", "Running"):
+                        raise Violation("MemoizedResultStable")
                     if obs_state == "Settled" and has_surviving_child:
                         raise Violation("ChildCancellationBottomUp")
                     if (
