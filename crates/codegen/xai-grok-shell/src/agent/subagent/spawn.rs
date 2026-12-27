@@ -84,14 +84,13 @@ struct ShellChildRunner {
     owners: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, AttemptOwner>>>,
     /// Owned: panics are logged, coordinator teardown aborts stragglers.
     presentations: std::cell::RefCell<Vec<tokio_util::task::AbortOnDropHandle<()>>>,
-    /// Per-team single-worker FIFO queues serializing synchronous `save_native_agents`
-    /// calls onto Layer 4A `StateDocUpdated("team-registry:<team_id>")` without revision races.
-    team_state_doc_queues:
-        std::cell::RefCell<std::collections::HashMap<String, crate::agent::teams::TeamStateDocQueue>>,
     /// Per-team bounded LRU residency trackers (`V2Residency`, default cap 4) enforcing
     /// `[agent_teams] max_resident_workers` and `ZeroTokenIdlePark` eviction on live spawns.
     team_residencies:
         std::cell::RefCell<std::collections::HashMap<String, crate::agent::teams::V2Residency>>,
+    /// Resolved `[features] agent_teams` opt-in gate (R45). When `false`, team-only topology
+    /// and residency policies remain dark so legacy `multi_agent_v2` behavior is unchanged.
+    agent_teams_enabled: bool,
 }
 /// A `Span` clone holds a registry ref across the `.await`s in `run`; a bare `Id` does not and panics in `Registry::clone_span` once the span closes.
 pub(crate) fn spawn_pipeline_parent(root_span: Option<&tracing::Span>) -> tracing::Span {
@@ -430,28 +429,31 @@ impl coordinator::ChildRunner for ShellChildRunner {
         let store = completion.completion_data.parent_store.clone();
         let receipt = completion.completion_data.attempt_id.as_ref()
             .map(|id| super::admission::key(&subagent_id, id.as_ref(), "presented"));
-        let present = move || {
-            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let delivered = completion.completion_data.parent_cmd_tx.as_ref().is_some_and(|tx| !tx.is_closed());
-                present_child_completion(completion, &gateway, will_wake);
-                if delivered && let (Some(store), Some(id)) = (store, receipt) {
-                    let _ = crate::session::persistence::store_actor::enqueue_receipt(&store.tx, &id, b"1".to_vec());
-                }
-            }))
-            .is_err()
-            {
-                tracing::error!(subagent_id, "subagent completion presentation panicked");
-            }
-            drop(publication);
-        };
         match worker_runtime() {
             Ok(handle) => {
-                let task = handle.spawn(async move { present() });
+                let task = handle.spawn(async move {
+                    let presented_ok = present_child_completion_durable(completion, &gateway, will_wake).await;
+                    if presented_ok && let (Some(store), Some(id)) = (store, receipt) {
+                        if let Err(error) = store.write(&id, b"1".to_vec()).await {
+                            tracing::warn!(%error, subagent_id, "failed to persist presented receipt");
+                        }
+                    }
+                    drop(publication);
+                });
                 let mut tasks = self.presentations.borrow_mut();
                 tasks.retain(|t| !t.is_finished());
                 tasks.push(tokio_util::task::AbortOnDropHandle::new(task));
             }
-            Err(_) => present(),
+            Err(_) => {
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    present_child_completion(completion, &gateway, will_wake);
+                }))
+                .is_err()
+                {
+                    tracing::error!(subagent_id, "subagent completion presentation panicked");
+                }
+                drop(publication);
+            }
         }
     }
     fn running_count_changed(&self, running: usize) {
@@ -479,14 +481,24 @@ impl coordinator::ChildRunner for ShellChildRunner {
         Vec<xai_grok_tools::implementations::grok_build::task::types::NativeAgentRecord>,
         String,
     > {
-        let handle = self
-            .agent_ref
-            .get()
+        let agent = self.agent_ref.get();
+        let handle = agent
             .resident_handle(&acp::SessionId::new(team))
             .ok_or_else(|| "Root session is unavailable".to_owned())?;
+        let doc_key = crate::agent::teams::team_registry_doc_key(team);
+        // F-35/R36: Read-after-write consistency against any in-flight FIFO queue snapshot.
+        if let Some(cached) = agent
+            .team_state_doc_queues
+            .borrow()
+            .get(team)
+            .filter(|q| q.matches_target(&doc_key, &handle.persistence_tx))
+            .and_then(|q| q.latest_bytes())
+        {
+            return serde_json::from_slice(&cached)
+                .map_err(|error| format!("Invalid cached Layer 4A team registry: {error}"));
+        }
         let directory = crate::session::persistence::ensure_owner_only_session_dir(&handle.info)
             .map_err(|error| error.to_string())?;
-        let doc_key = crate::agent::teams::team_registry_doc_key(team);
         let read_doc_bytes = |head: &xai_grok_session_kernel::step_fold::StateDocHead| -> Result<Vec<u8>, String> {
             match &head.payload {
                 xai_grok_session_kernel::frame::Payload::Inline(raw) => Ok(raw.clone()),
@@ -498,23 +510,34 @@ impl coordinator::ChildRunner for ShellChildRunner {
                 }
             }
         };
-        if let Ok(folded) = crate::session::storage::journal_v2::read_step_state(
+        // R40: Propagate read_step_state errors instead of falling back to stale legacy JSON.
+        match crate::session::storage::journal_v2::read_step_state(
             &directory,
             crate::session::storage::journal_v2::DEFAULT_MAX_CRASH_RESTARTS,
         ) {
-            if let Some(head) = folded.state_docs.get(&doc_key) {
-                let bytes = read_doc_bytes(head)?;
-                return serde_json::from_slice(&bytes)
-                    .map_err(|error| format!("Invalid Layer 4A team registry: {error}"));
+            Ok(folded) => {
+                if let Some(head) = folded.state_docs.get(&doc_key) {
+                    let bytes = read_doc_bytes(head)?;
+                    return serde_json::from_slice(&bytes)
+                        .map_err(|error| format!("Invalid Layer 4A team registry: {error}"));
+                }
+                // Read-only migration fallback for pre-disambiguation `"team:<team>"` registry docs.
+                let legacy_key = format!("team:{team}");
+                if let Some(head) = folded.state_docs.get(&legacy_key) {
+                    let bytes = read_doc_bytes(head)?;
+                    if let Ok(records) = serde_json::from_slice(&bytes) {
+                        return Ok(records);
+                    }
+                    // Ignore valid `TeamStateDoc` objects; fail closed on corrupt legacy bytes.
+                    if serde_json::from_slice::<crate::agent::teams::TeamStateDoc>(&bytes).is_err()
+                    {
+                        return Err("Invalid legacy Layer 4A team registry document".to_owned());
+                    }
+                }
             }
-            // Read-only migration fallback for pre-disambiguation `"team:<team>"` registry docs
-            // (ignores incompatible `TeamStateDoc` JSON objects without failing).
-            let legacy_key = format!("team:{team}");
-            if let Some(head) = folded.state_docs.get(&legacy_key)
-                && let Ok(bytes) = read_doc_bytes(head)
-                && let Ok(records) = serde_json::from_slice(&bytes)
-            {
-                return Ok(records);
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!("Failed to read Layer 4A team registry: {error}"));
             }
         }
         // Read-only fallback for pre-Wave-4B sessions that have not yet migrated into StateDocUpdated.
@@ -532,14 +555,13 @@ impl coordinator::ChildRunner for ShellChildRunner {
         team: &str,
         records: &[xai_grok_tools::implementations::grok_build::task::types::NativeAgentRecord],
     ) -> Result<(), String> {
-        let handle = self
-            .agent_ref
-            .get()
+        let agent = self.agent_ref.get();
+        let handle = agent
             .resident_handle(&acp::SessionId::new(team))
             .ok_or_else(|| "Root session is unavailable".to_owned())?;
         let mut bytes = serde_json::to_vec(records).map_err(|error| error.to_string())?;
         let doc_key = crate::agent::teams::team_registry_doc_key(team);
-        let mut queues = self.team_state_doc_queues.borrow_mut();
+        let mut queues = agent.team_state_doc_queues.borrow_mut();
         if let Some(queue) = queues.get(team)
             && queue.matches_target(&doc_key, &handle.persistence_tx)
         {
@@ -568,6 +590,10 @@ impl coordinator::ChildRunner for ShellChildRunner {
         &self,
         _team: &str,
     ) -> Option<xai_grok_tools::implementations::grok_build::task::types::TeamTopologyMode> {
+        // R45: Gate team-only topology enforcement strictly on `[features] agent_teams`.
+        if !self.agent_teams_enabled {
+            return None;
+        }
         use xai_grok_tools::implementations::grok_build::task::types::TeamTopologyMode;
         let configured = self
             .agent_ref
@@ -590,6 +616,9 @@ impl coordinator::ChildRunner for ShellChildRunner {
     }
 
     fn team_max_resident_workers(&self, _team: &str) -> Option<usize> {
+        if !self.agent_teams_enabled {
+            return None;
+        }
         let cfg = self.agent_ref.get().cfg.borrow();
         Some(
             cfg.agent_teams
@@ -605,25 +634,48 @@ impl coordinator::ChildRunner for ShellChildRunner {
         replacing_worker_id: Option<&str>,
         active_worker_ids: &std::collections::HashSet<String>,
     ) -> Result<Option<String>, String> {
+        // R45: Gate team residency enforcement strictly on `[features] agent_teams`.
+        if !self.agent_teams_enabled {
+            return Ok(None);
+        }
         let cap = self
             .team_max_resident_workers(team)
             .unwrap_or(crate::agent::teams::DEFAULT_MAX_RESIDENT_WORKERS);
         let agent = self.agent_ref.get();
+        let parent_handle = agent.resident_handle(&acp::SessionId::new(team));
         let mut residencies = self.team_residencies.borrow_mut();
         let residency = residencies
             .entry(team.to_owned())
             .or_insert_with(|| crate::agent::teams::V2Residency::new(cap));
         residency.set_max_resident(cap);
+        // F-32: Use the clamped effective cap (`>= 1`) and protect `worker_id` from
+        // self-eviction during a cap shrink.
+        let effective_cap = residency.max_resident();
         let previous = residency.clone();
         if let Some(old_id) = replacing_worker_id {
             residency.remove(old_id);
         }
+        residency.touch(worker_id);
         let mut eligibility = |candidate: &str| {
             let mut e = crate::agent::teams::WorkerEvictionEligibility {
-                active_turns: u32::from(active_worker_ids.contains(candidate)),
+                active_turns: u32::from(
+                    candidate == worker_id || active_worker_ids.contains(candidate),
+                ),
                 has_pending_approval: false,
                 has_running_hook: false,
             };
+            // F-18: Check parent-routed `subagent:<candidate>:` pending interactions.
+            if let Some(parent) = parent_handle.as_ref() {
+                let prefix = format!("subagent:{candidate}:");
+                let parent_has_pending = parent
+                    .pending_interactions
+                    .lock()
+                    .map(|g| g.keys().any(|key| key.starts_with(&prefix)))
+                    .unwrap_or(true);
+                if parent_has_pending {
+                    e.has_pending_approval = true;
+                }
+            }
             if let Some(handle) = agent.resident_handle(&acp::SessionId::new(candidate)) {
                 if handle
                     .current_prompt_id
@@ -641,10 +693,18 @@ impl coordinator::ChildRunner for ShellChildRunner {
                 {
                     e.has_pending_approval = true;
                 }
+                // R46: Protect workers with running background hooks / active work.
+                if handle
+                    .active_work
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    > 0
+                {
+                    e.has_running_hook = true;
+                }
             }
             e
         };
-        let mut evicted_ids = match residency.evict_to_cap(cap, &mut eligibility) {
+        let mut evicted_ids = match residency.evict_to_cap(effective_cap, &mut eligibility) {
             Ok(ids) => ids,
             Err(err) => {
                 *residency = previous;
@@ -661,6 +721,7 @@ impl coordinator::ChildRunner for ShellChildRunner {
         if let Some(evicted_id) = primary_evicted {
             evicted_ids.push(evicted_id);
         }
+        evicted_ids.retain(|id| id != worker_id);
         drop(residencies);
         for evicted_id in &evicted_ids {
             agent.request_session_shutdown(&acp::SessionId::new(evicted_id.as_str()));
@@ -684,6 +745,22 @@ impl coordinator::ChildRunner for ShellChildRunner {
             }
             None => {
                 residencies.remove(team);
+                // F-17: Drop the team's TeamStateDocQueue so its background worker drains
+                // any final empty-registry update and exits instead of leaking persistence_tx.
+                if let Some(queue) = self
+                    .agent_ref
+                    .get()
+                    .team_state_doc_queues
+                    .borrow_mut()
+                    .remove(team)
+                    && let Ok(rt) = tokio::runtime::Handle::try_current()
+                {
+                    rt.spawn(async move {
+                        let _ = queue
+                            .flush_bounded(std::time::Duration::from_secs(2))
+                            .await;
+                    });
+                }
             }
         }
     }
@@ -789,8 +866,8 @@ pub(crate) fn spawn_subagent_coordinator(
         agent_ref,
         presentations: Default::default(),
         owners: Default::default(),
-        team_state_doc_queues: Default::default(),
         team_residencies: Default::default(),
+        agent_teams_enabled: crate::util::config::resolve_agent_teams_feature(),
     };
     let limit_sink: coordinator::SubagentLimitSink = std::sync::Arc::new(log_limit_notice);
     let config = coordinator::CoordinatorConfig {
@@ -815,6 +892,58 @@ pub(crate) fn will_wake_for(completion: &ChildCompletion<ShellCompletionData>) -
     should_auto_wake_subagent(AutoWakeInputs::from_completion(completion))
         && completion.disposition.should_surface
 }
+pub(crate) async fn present_child_completion_durable(
+    completion: ChildCompletion<ShellCompletionData>,
+    gateway: &GatewaySender,
+    will_wake: bool,
+) -> bool {
+    let ChildCompletion {
+        request,
+        result,
+        snapshot,
+        completion_data,
+        disposition: _,
+    } = completion;
+    let presented_ok = if completion_data.has_emitted_spawned_notification() || request.run_in_background {
+        emit_subagent_notification_durable(
+            gateway,
+            &request.parent_session_id,
+            SessionUpdate::SubagentFinished {
+                subagent_id: request.id.clone(),
+                attempt_id: completion_data.attempt_id.as_ref().map(ToString::to_string),
+                child_session_id: result.child_session_id.clone(),
+                status: result.status().to_owned(),
+                error: result.error.clone(),
+                tool_calls: result.tool_calls,
+                turns: result.turns,
+                duration_ms: result.duration_ms,
+                tokens_used: completion_data.telemetry_tokens(),
+                output: result.success.then(|| result.output.to_string()),
+                will_wake,
+            },
+            completion_data.parent_cmd_tx.as_ref(),
+        )
+        .await
+    } else {
+        true
+    };
+    if will_wake {
+        inject_subagent_completed_prompt(InjectParams {
+            subagent_id: &request.id,
+            result: &result,
+            request: &request,
+            snapshot: &snapshot,
+            parent_cmd_tx: completion_data.parent_cmd_tx.as_ref(),
+            task_output_tool_name: &completion_data.task_output_tool_name,
+            scheduler_delete_tool_name: completion_data.scheduler_delete_tool_name.as_deref(),
+            scheduler_create_tool_name: completion_data.scheduler_create_tool_name.as_deref(),
+            synthetic_trace_tx: &completion_data.synthetic_trace_tx,
+            goal_loop_active: &completion_data.goal_loop_active,
+        });
+    }
+    presented_ok
+}
+
 pub(crate) fn present_child_completion(
     completion: ChildCompletion<ShellCompletionData>,
     gateway: &GatewaySender,
@@ -1004,6 +1133,59 @@ fn inject_parent_prompt(
         });
     }
 }
+pub(crate) async fn emit_subagent_notification_durable(
+    gateway: &GatewaySender,
+    parent_session_id: &str,
+    update: SessionUpdate,
+    parent_cmd_tx: Option<&mpsc::UnboundedSender<SessionCommand>>,
+) -> bool {
+    let mut meta = None;
+    crate::util::event_id::ensure_event_id_meta(parent_session_id, &mut meta);
+    if let SessionUpdate::SubagentFinished { subagent_id, attempt_id: Some(attempt), .. } = &update
+        && let Some(fields) = meta.as_mut()
+    {
+        fields.insert("deliveryId".into(), super::admission::key(subagent_id, attempt, "terminal").into());
+    }
+    let notification = SessionNotification {
+        session_id: acp::SessionId::new(parent_session_id),
+        update,
+        meta: meta.map(serde_json::Value::Object),
+    };
+    let ack_rx = match parent_cmd_tx {
+        Some(cmd_tx) => {
+            let (respond_to, rx) = tokio::sync::oneshot::channel();
+            if cmd_tx
+                .send(SessionCommand::XaiSessionNotificationDurable {
+                    notification: notification.clone(),
+                    respond_to,
+                })
+                .is_err()
+            {
+                return false;
+            }
+            Some(rx)
+        }
+        None => None,
+    };
+    let params = serde_json::to_value(&notification)
+        .and_then(|v| serde_json::value::to_raw_value(&v))
+        .ok();
+    if let Some(params) = params {
+        let ext_notification =
+            acp::ExtNotification::new("x.ai/session_notification", params.into());
+        gateway.forward_fire_and_forget(ext_notification);
+    } else {
+        return false;
+    }
+    match ack_rx {
+        Some(rx) => matches!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), rx).await,
+            Ok(Ok(true))
+        ),
+        None => false,
+    }
+}
+
 pub(crate) fn emit_subagent_notification(
     gateway: &GatewaySender,
     parent_session_id: &str,
@@ -1152,8 +1334,8 @@ mod address_tests {
             agent_ref: LocalRef::new(&agent),
             owners: Default::default(),
             presentations: Default::default(),
-            team_state_doc_queues: Default::default(),
             team_residencies: Default::default(),
+            agent_teams_enabled: true,
         };
 
         // All four [agent_teams] config knobs propagate live through ShellChildRunner.
@@ -1255,6 +1437,81 @@ mod address_tests {
             NativeMessageTriageDecision::ExplicitlyRejected {
                 reason: "recipient_draining"
             }
+        );
+    }
+
+    #[tokio::test]
+    async fn r45_f18_f32_opt_in_gate_parent_subagent_pending_and_cap_shrink_safety() {
+        use super::{GatewaySender, LocalRef, MvpAgent, ShellChildRunner};
+        use std::collections::HashSet;
+        use xai_grok_tools::implementations::grok_build::task::coordinator::ChildRunner;
+
+        let auth_dir = tempfile::tempdir().unwrap();
+        let auth_manager = std::sync::Arc::new(xai_grok_login::AuthManager::new(
+            auth_dir.path(),
+            xai_grok_login::GrokComConfig::default(),
+        ));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut cfg = crate::agent::config::Config::default();
+        cfg.agent_teams.topology_mode = Some("hub_and_spoke".into());
+        cfg.agent_teams.max_resident_workers = Some(0);
+        let agent = std::rc::Rc::new(
+            MvpAgent::new(GatewaySender::new(tx), &cfg, auth_manager, None, None)
+                .expect("valid test config"),
+        );
+
+        // R45: When agent_teams_enabled == false, topology & residency remain dark (no-op).
+        let dark_runner = ShellChildRunner {
+            agent_ref: LocalRef::new(&agent),
+            owners: Default::default(),
+            presentations: Default::default(),
+            team_residencies: Default::default(),
+            agent_teams_enabled: false,
+        };
+        assert_eq!(dark_runner.team_topology("team-1"), None);
+        assert_eq!(dark_runner.team_max_resident_workers("team-1"), None);
+        let empty = HashSet::new();
+        assert_eq!(
+            dark_runner
+                .admit_team_worker_residency("team-1", "w1", None, &empty)
+                .unwrap(),
+            None
+        );
+
+        // F-32: cap=0 clamps to 1 and cap shrink never self-evicts the admitted worker.
+        let opt_in_runner = ShellChildRunner {
+            agent_ref: LocalRef::new(&agent),
+            owners: Default::default(),
+            presentations: Default::default(),
+            team_residencies: Default::default(),
+            agent_teams_enabled: true,
+        };
+        assert_eq!(
+            opt_in_runner
+                .admit_team_worker_residency("team-1", "w1", None, &empty)
+                .unwrap(),
+            None
+        );
+        agent.cfg.borrow_mut().agent_teams.max_resident_workers = Some(4);
+        let _ = opt_in_runner
+            .admit_team_worker_residency("team-1", "w2", None, &empty)
+            .unwrap();
+        let _ = opt_in_runner
+            .admit_team_worker_residency("team-1", "w3", None, &empty)
+            .unwrap();
+        // Shrink cap from 4 -> 1 while re-admitting w1: w1 must NOT be evicted!
+        agent.cfg.borrow_mut().agent_teams.max_resident_workers = Some(1);
+        let evicted = opt_in_runner
+            .admit_team_worker_residency("team-1", "w1", None, &empty)
+            .unwrap();
+        assert_ne!(evicted.as_deref(), Some("w1"));
+        assert!(
+            opt_in_runner
+                .team_residencies
+                .borrow()
+                .get("team-1")
+                .unwrap()
+                .is_resident("w1")
         );
     }
 }

@@ -570,7 +570,11 @@ fn register_host_fns(engine: &mut rhai::Engine, ctx: &Rc<RefCell<Ctx>>) {
                 for (_, payload, hash) in &requests {
                     match replay_spawn_agent(&ctx.journal, seq, payload, hash) {
                         Ok(Some(_)) => {}
-                        Ok(None) => live += 1,
+                        Ok(None) => {
+                            if ctx.journal.lookup_parallel_lane_outcome(seq, hash).is_none() {
+                                live += 1;
+                            }
+                        }
                         Err(error) => return Err(journal_fatal(error)),
                     }
                     seq = seq.checked_add(1).ok_or_else(|| {
@@ -590,6 +594,27 @@ fn register_host_fns(engine: &mut rhai::Engine, ctx: &Rc<RefCell<Ctx>>) {
                 match replay_spawn_agent(&c.borrow().journal, seq, &payload, &hash) {
                     Ok(Some(value)) => pending.push(PendingAgent::Replayed(value)),
                     Ok(None) => {
+                        if let Some(value) =
+                            c.borrow().journal.lookup_parallel_lane_outcome(seq, &hash)
+                        {
+                            let (reply_tx, reply_rx) = oneshot::channel();
+                            let _ = reply_tx.send(Ok(serde_json::from_value(value).unwrap_or_else(
+                                |_| crate::AgentResult {
+                                    agent_id: String::new(),
+                                    success: false,
+                                    output: serde_json::Value::Null,
+                                    cancelled: false,
+                                    tokens_used: 0,
+                                    duration_ms: 0,
+                                },
+                            )));
+                            pending.push(PendingAgent::Live {
+                                seq,
+                                hash,
+                                reply_rx,
+                            });
+                            continue;
+                        }
                         let (reply_tx, reply_rx) = oneshot::channel();
                         if c.borrow()
                             .host_tx
@@ -687,18 +712,35 @@ fn register_host_fns(engine: &mut rhai::Engine, ctx: &Rc<RefCell<Ctx>>) {
                 }
             }
 
-            // A resumable batch may only commit a dense prefix. A dropped
-            // reply is a terminal sentinel, unlike a completed null result.
+            // A resumable batch may only commit a dense prefix into the workflow sequence,
+            // but any completed sibling lanes beyond a gap are persisted separately so resume
+            // replays them without re-running side effects (R10).
             let mut committed = 0;
+            let mut prefix_broken = false;
             for (live, resolution) in &resolved {
                 let Some((seq, hash)) = live else {
                     continue;
                 };
+                if prefix_broken {
+                    if let LiveLaneResolution::Completed(value) = resolution {
+                        if let Err(error) = c
+                            .borrow_mut()
+                            .journal
+                            .record_parallel_lane_outcome(*seq, hash, value)
+                        {
+                            terminal_error.get_or_insert_with(|| journal_fatal(error));
+                        } else {
+                            committed += 1;
+                        }
+                    }
+                    continue;
+                }
                 let value = match resolution {
                     LiveLaneResolution::Completed(value) => value,
                     LiveLaneResolution::DroppedReply(value) if !resumable_terminal => value,
                     LiveLaneResolution::ResumableTerminal | LiveLaneResolution::DroppedReply(_) => {
-                        break;
+                        prefix_broken = true;
+                        continue;
                     }
                 };
                 if let Err(error) =
@@ -706,11 +748,12 @@ fn register_host_fns(engine: &mut rhai::Engine, ctx: &Rc<RefCell<Ctx>>) {
                         .record(*seq, "spawn_agent", hash.clone(), value.clone())
                 {
                     terminal_error = Some(error);
-                    break;
+                    prefix_broken = true;
+                    continue;
                 }
                 committed += 1;
             }
-            release_agent_calls(&c, live_count - committed);
+            release_agent_calls(&c, live_count.saturating_sub(committed));
 
             if let Some(error) = terminal_error {
                 return Err(error);

@@ -87,8 +87,11 @@ impl MvpAgent {
         if let Some(handle) = self.resident_handle(id) {
             handle.persist_resume_status().await;
         }
-        // Keep the parent writer alive while the retiring cohort drains.
-        self.drain_child_tree(id, deadline).await;
+        // Keep the parent writer alive while the retiring cohort drains (D2).
+        let children_drained = self.drain_child_tree(id, deadline).await;
+        // R36/F-35: Flush any queued Layer 4A team registry updates before retiring the writer.
+        self.flush_team_state_doc(&id.0, stage_budget(deadline, std::time::Duration::from_secs(2)))
+            .await;
         if self.resident_handle(id).is_some_and(|current| !current.cmd_tx.same_channel(&target.cmd_tx)) {
             return CloseOutcome::Superseded;
         }
@@ -100,11 +103,12 @@ impl MvpAgent {
         let drained = self
             .drain_old_session_thread_within(id, stage_budget(deadline, DRAIN_OLD_THREAD_WAIT))
             .await;
-        if drained {
+        if drained && children_drained {
             crate::session::persistence::retire_writer(&target.persistence_tx);
         } else {
-            // A3: Transfer retirement to an exit watcher and keep the directory slot
-            // reserved until the exiting session thread finishes cancellation repair.
+            // A3 + D2: Transfer writer retirement to a background drain and keep the
+            // directory slot reserved until BOTH the exiting session thread finishes
+            // cancellation repair AND the child tree settles or durably abandons.
             let (done_tx, done_rx) = tokio::sync::watch::channel(());
             crate::session::persistence::defer_retire_until(
                 &target.info,
@@ -112,13 +116,37 @@ impl MvpAgent {
                 done_rx,
             )
             .await;
+            let thread_done_rx = if !drained {
+                let (thread_tx, thread_rx) = tokio::sync::oneshot::channel();
+                if self.session_registry.attach_exit_watcher(id, move || {
+                    let _ = thread_tx.send(());
+                }) {
+                    Some(thread_rx)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let child_drain_tx = (!children_drained)
+                .then(|| self.subagent_event_tx.event_sender().0);
+            let sid = id.0.to_string();
             let tx = target.persistence_tx.clone();
-            if !self.session_registry.attach_exit_watcher(id, move || {
+            tokio::spawn(async move {
+                if let Some(rx) = thread_done_rx {
+                    let _ = rx.await;
+                }
+                if let Some(event_tx) = child_drain_tx {
+                    use xai_grok_tools::implementations::grok_build::task::backend::ChannelBackend;
+                    // Coordinator TEARDOWN_DRAIN_MAX is 30s; wait slightly longer so
+                    // settlement or durable abandonment finishes before retiring the writer.
+                    let _ = ChannelBackend::new(event_tx)
+                        .teardown_session_and_drain(&sid, std::time::Duration::from_secs(35))
+                        .await;
+                }
                 crate::session::persistence::retire_writer(&tx);
                 drop(done_tx);
-            }) {
-                crate::session::persistence::retire_writer(&target.persistence_tx);
-            }
+            });
         }
         self.finalize_session_replica(id);
         CloseOutcome::Closed
@@ -152,22 +180,60 @@ impl MvpAgent {
     /// Do not delete a store or an isolated workspace while its owner might still run.
     pub(crate) async fn teardown_live_session_before_delete(&self, id: &acp::SessionId) -> bool {
         let deadline = tokio::time::Instant::now() + DELETE_TOTAL_BUDGET;
+        let target = self.resident_handle(id);
         if !self.drain_child_tree(id, deadline).await {
             return false;
         }
-        let target = self.resident_handle(id);
         if self.hard_stop_resident(id, CancelTrigger::SessionDelete) {
             self.remove_session_terminal(id, SessionLiveState::Completed);
         }
         let drained = self
             .drain_old_session_thread_within(id, stage_budget(deadline, DRAIN_OLD_THREAD_WAIT))
             .await;
-        // F7: Retire the live SessionStoreActor once the session thread has exited so
-        // run_io cannot race remove_dir_all during session deletion.
+        // F22: Re-drain children after the parent actor has stopped so any child
+        // spawned in the window between the initial drain and hard_stop_resident
+        // cannot outlive teardown and race disk deletion.
+        let redrained_children = self.drain_child_tree(id, deadline).await;
+        if !redrained_children {
+            if let Some(target) = target {
+                let (done_tx, done_rx) = tokio::sync::watch::channel(());
+                crate::session::persistence::defer_retire_until(
+                    &target.info,
+                    &target.persistence_tx,
+                    done_rx,
+                )
+                .await;
+                let event_tx = self.subagent_event_tx.event_sender().0;
+                let sid = id.0.to_string();
+                let tx = target.persistence_tx.clone();
+                tokio::spawn(async move {
+                    use xai_grok_tools::implementations::grok_build::task::backend::ChannelBackend;
+                    let _ = ChannelBackend::new(event_tx)
+                        .teardown_session_and_drain(&sid, std::time::Duration::from_secs(35))
+                        .await;
+                    crate::session::persistence::retire_writer(&tx);
+                    drop(done_tx);
+                });
+            }
+            return false;
+        }
+        // F7: Retire the live SessionStoreActor once the session thread and child tree have
+        // exited so run_io cannot race remove_dir_all during session deletion.
+        self.flush_team_state_doc(&id.0, stage_budget(deadline, std::time::Duration::from_secs(2)))
+            .await;
         if drained && let Some(target) = target {
             crate::session::persistence::retire_writer(&target.persistence_tx);
         }
         !self.is_resident(id) && self.session_registry.thread_is_finished(id) != Some(false)
+    }
+    /// Bounded flush of any queued Layer 4A team registry writes for `team` before writer retirement (R36/F-35).
+    pub(crate) async fn flush_team_state_doc(&self, team: &str, budget: std::time::Duration) {
+        let queue = self.team_state_doc_queues.borrow().get(team).cloned();
+        if let Some(queue) = queue
+            && let Err(error) = queue.flush_bounded(budget).await
+        {
+            tracing::warn!(team, %error, "bounded team state doc flush failed before close");
+        }
     }
     /// Move the replica from `active` to `completed`.
     /// A hosting signal, not a conversation ending: only an explicit close sends it.

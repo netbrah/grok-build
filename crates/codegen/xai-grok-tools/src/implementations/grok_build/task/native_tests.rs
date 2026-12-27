@@ -1600,7 +1600,8 @@ async fn native_followup_to_full_idle_mailbox_rejects_without_spawning_resumed_w
 async fn native_residency_protects_queued_workers_and_does_not_evict_on_admission_reject() {
     use crate::implementations::grok_build::task::admission::{LimitBehavior, SubagentLimits};
 
-    // Part A: Queued native workers (waiting at max_concurrent=1) must NOT be evicted as idle.
+    // Part A (F-32): Queued spawns must NOT eagerly evict idle resident workers while queued;
+    // they reserve residency only when dequeued to start.
     let mut queued_harness = harness_with_options(
         RunnerBehavior {
             team_max_resident_workers: Some(2),
@@ -1614,7 +1615,7 @@ async fn native_residency_protects_queued_workers_and_does_not_evict_on_admissio
             ..CoordinatorConfig::default()
         },
     );
-    // w1 starts active; w2 enters self.queued.
+    // w1 runs and finishes -> w1 is idle & resident.
     queued_harness
         .backend
         .spawn(named_request("w1", "alpha"), None)
@@ -1622,42 +1623,23 @@ async fn native_residency_protects_queued_workers_and_does_not_evict_on_admissio
         .unwrap();
     queued_harness.requests.recv().await.unwrap();
     queued_harness.started.recv().await.unwrap();
+    queued_harness.finish_one.send("w1".into()).unwrap();
+    queued_harness.completions.recv().await.unwrap();
 
-    let w2_backend = queued_harness.backend.clone();
-    let w2_task = tokio::spawn(async move { w2_backend.spawn(named_request("w2", "beta"), None).await });
-    // Wait until w2 is registered in the residency tracker (queued in self.queued).
-    tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        loop {
-            let len = queued_harness
-                .residencies
-                .lock()
-                .unwrap()
-                .get("parent")
-                .map_or(0, |order| order.len());
-            if len == 2 {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("w2 should be admitted into residency while queued");
-
-    // w3 must be rejected at residency cap 2 because w1 is active and w2 is queued (not idle!).
-    let w3_res = queued_harness
+    // w2 starts active -> residency is [w1 (idle), w2 (active)], full at cap 2.
+    queued_harness
         .backend
-        .spawn(named_request("w3", "gamma"), None)
+        .spawn(named_request("w2", "beta"), None)
         .await
         .unwrap();
-    assert!(!w3_res.success);
-    assert!(
-        w3_res
-            .error
-            .as_deref()
-            .is_some_and(|msg| msg.contains("resident worker cap (2)")),
-        "expected residency cap rejection while w2 is queued, got: {:?}",
-        w3_res.error
-    );
+    queued_harness.requests.recv().await.unwrap();
+    queued_harness.started.recv().await.unwrap();
+
+    // w3 enters self.queued (max_concurrent=1) and must NOT eagerly evict idle w1.
+    let w3_backend = queued_harness.backend.clone();
+    let w3_task =
+        tokio::spawn(async move { w3_backend.spawn(named_request("w3", "gamma"), None).await });
+    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
     assert_eq!(
         queued_harness
             .residencies
@@ -1668,9 +1650,30 @@ async fn native_residency_protects_queued_workers_and_does_not_evict_on_admissio
             .iter()
             .cloned()
             .collect::<Vec<_>>(),
-        vec!["w1", "w2"]
+        vec!["w1", "w2"],
+        "queued w3 must not eagerly evict idle w1 before dequeue"
     );
-    w2_task.abort();
+
+    // Once w2 finishes, w3 dequeues to start and admits into residency (evicting idle w1).
+    queued_harness.finish_one.send("w2".into()).unwrap();
+    queued_harness.completions.recv().await.unwrap();
+    let w3_res = w3_task.await.unwrap().unwrap();
+    assert!(w3_res.success, "queued w3 should start after w2 completes");
+    queued_harness.requests.recv().await.unwrap();
+    queued_harness.started.recv().await.unwrap();
+    assert_eq!(
+        queued_harness
+            .residencies
+            .lock()
+            .unwrap()
+            .get("parent")
+            .unwrap()
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>(),
+        vec!["w2", "w3"],
+        "dequeued w3 should reserve residency upon start"
+    );
     queued_harness.actor.abort();
 
     // Part B: AdmissionDecision::Reject (LimitBehavior::Fail) must NOT evict an idle resident worker.
@@ -1729,4 +1732,135 @@ async fn native_residency_protects_queued_workers_and_does_not_evict_on_admissio
         "AdmissionDecision::Reject must not evict idle resident worker w1"
     );
     reject_harness.actor.abort();
+}
+
+#[tokio::test]
+async fn f17_teardown_session_rejects_unread_mailbox_and_persists_empty_registry() {
+    let mut harness = harness(false, std::time::Duration::from_secs(60));
+    harness
+        .backend
+        .spawn(named_request("w1", "alpha"), None)
+        .await
+        .unwrap();
+    harness.requests.recv().await.unwrap();
+    harness.started.recv().await.unwrap();
+
+    // Queue an unread message into w1's mailbox while w1 is busy.
+    let root = mailbox_identity("parent", "parent");
+    let mut msg = native_message(&root, "/root/alpha", "queued before teardown", false);
+    msg.message_id = "msg-unread-teardown".to_owned();
+    let sent = harness
+        .backend
+        .native_agent(
+            root,
+            NativeAgentOperation::Message {
+                target: "/root/alpha".to_owned(),
+                message: msg,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(sent["status"], "queued");
+
+    let (tx, rx) = oneshot::channel();
+    harness
+        .backend
+        .sender()
+        .send(SubagentEvent::TeardownSession {
+            parent_session_id: "parent".to_owned(),
+            respond_to: Some(tx),
+        })
+        .unwrap();
+    harness.finish_one.send("w1".into()).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), rx)
+        .await
+        .expect("teardown drain ack")
+        .unwrap();
+
+    // Registry must have been persisted empty (no stale persisted worker/mail left behind).
+    let saved = harness
+        .registry
+        .lock()
+        .unwrap()
+        .get("parent")
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        saved.is_empty(),
+        "TeardownSession must persist an empty native agent registry, got: {saved:?}"
+    );
+    harness.actor.abort();
+}
+
+#[tokio::test]
+async fn r37_legacy_mailbox_depth_over_64_is_grandfathered_on_load() {
+    let root = mailbox_identity("parent", "parent");
+    let source_id = uuid::Uuid::now_v7().to_string();
+    let oversized_mailbox: Vec<AgentMailboxMessage> = (0..70)
+        .map(|idx| {
+            let mut msg = native_message(&root, &source_id, &format!("legacy message {idx}"), false);
+            msg.message_id = format!("legacy-{idx}");
+            msg
+        })
+        .collect();
+    let harness = harness(false, std::time::Duration::from_secs(60));
+    harness.registry.lock().unwrap().insert(
+        "parent".into(),
+        vec![NativeAgentRecord {
+            task_name: "/root/legacy".into(),
+            agent_id: source_id.clone(),
+            agent_type: "general-purpose".into(),
+            model: None,
+            cwd: None,
+            mailbox: oversized_mailbox,
+            queued_followup_ceiling: None,
+        }],
+    );
+    // Listing triggers hydration from the persisted store; spawning a sibling persists the
+    // hydrated state back so we can assert all 70 grandfathered entries survived intact, while
+    // a new 71st send is still rejected at cap 64.
+    let listed = harness
+        .backend
+        .native_agent(
+            root.clone(),
+            NativeAgentOperation::List { path_prefix: None },
+        )
+        .await
+        .unwrap();
+    assert!(
+        listed["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["task_name"] == "/root/legacy")
+    );
+    let err = harness
+        .backend
+        .native_agent(
+            root.clone(),
+            NativeAgentOperation::Message {
+                target: "/root/legacy".into(),
+                message: native_message(&root, "/root/legacy", "overflow-71", false),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(err.contains("64"), "expected mailbox-full error above 64, got: {err}");
+    let saved = harness
+        .registry
+        .lock()
+        .unwrap()
+        .get("parent")
+        .cloned()
+        .expect("saved registry");
+    let legacy = saved
+        .iter()
+        .find(|rec| rec.task_name == "/root/legacy")
+        .expect("legacy record retained");
+    assert_eq!(
+        legacy.mailbox.len(),
+        70,
+        "all >64 legacy mailbox messages must be grandfathered"
+    );
+    harness.actor.abort();
 }

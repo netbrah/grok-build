@@ -133,6 +133,13 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
             // A session at capacity must not block other sessions' spawns.
             let running = self.session_running_count(&queued.request.parent_session_id);
             if self.admission.has_capacity(running) {
+                // F-32/R38: Reserve team worker residency at dequeue before launching.
+                if queued.request.runtime_overrides.native_agent.is_some()
+                    && self.admit_native_residency(&queued.request).is_err()
+                {
+                    kept.push_back(queued);
+                    continue;
+                }
                 let QueuedSpawn {
                     request,
                     queued_at,

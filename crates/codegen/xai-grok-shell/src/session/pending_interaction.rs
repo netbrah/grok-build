@@ -246,13 +246,18 @@ impl PendingInteractionReservation {
     ) -> PendingInteractionGuard {
         let kernel_kind = self.kind.to_kernel();
         let unique_suffix = uuid::Uuid::now_v7().simple();
-        let mut own = CancelParkedOnDrop(if let Some(host) = self.replay_host {
+        // R18: Arm cleanup drop guards BEFORE awaiting intend_and_start / park so
+        // cancelling this future while the store actor has queued the park still
+        // cancels and settles the step on drop.
+        let mut own = CancelParkedOnDrop(None);
+        if let Some(host) = self.replay_host {
             let step_id = StepId::new(format!(
                 "interaction:{}:{}:{}",
                 self.kind.as_key_segment(),
                 self.key,
                 unique_suffix
             ));
+            own.0 = Some((host.clone(), step_id.clone()));
             let intended = host
                 .intend_and_start(StepIntentRequest {
                     step_id: step_id.clone(),
@@ -269,7 +274,7 @@ impl PendingInteractionReservation {
                     args_bytes: b"{}".to_vec(),
                 })
                 .await;
-            if intended.is_ok()
+            let parked = intended.is_ok()
                 && host
                     .park_human_interaction(
                         step_id.clone(),
@@ -280,23 +285,25 @@ impl PendingInteractionReservation {
                         prompt_payload_json,
                     )
                     .await
-                    .is_ok()
-            {
-                Some((host, step_id))
-            } else {
-                None
+                    .is_ok();
+            if !parked {
+                if intended.is_ok() {
+                    let _ = host
+                        .request_cancel(step_id.clone(), "park_human_interaction failed")
+                        .await;
+                    let _ = host.settle_or_drain(step_id, StepOutcome::Cancelled).await;
+                }
+                own.0 = None;
             }
-        } else {
-            None
-        });
+        }
 
-        let parent = if let (Some(parent_host), Some(child_id)) =
-            (self.parent_mirror, self.child_session_id)
-        {
+        let mut parent_guard = CancelParkedOnDrop(None);
+        if let (Some(parent_host), Some(child_id)) = (self.parent_mirror, self.child_session_id) {
             let parent_step_id = StepId::new(format!(
                 "subagent-interaction:{}:{}",
                 self.key, unique_suffix
             ));
+            parent_guard.0 = Some((parent_host.clone(), parent_step_id.clone()));
             let intended = parent_host
                 .intend_and_start(StepIntentRequest {
                     step_id: parent_step_id.clone(),
@@ -313,7 +320,7 @@ impl PendingInteractionReservation {
                     args_bytes: b"{}".to_vec(),
                 })
                 .await;
-            if intended.is_ok()
+            let parked = intended.is_ok()
                 && parent_host
                     .park_human_interaction(
                         parent_step_id.clone(),
@@ -324,17 +331,25 @@ impl PendingInteractionReservation {
                         prompt_payload_json,
                     )
                     .await
-                    .is_ok()
-            {
-                Some((parent_host, parent_step_id))
-            } else {
-                None
+                    .is_ok();
+            if !parked {
+                if intended.is_ok() {
+                    let _ = parent_host
+                        .request_cancel(
+                            parent_step_id.clone(),
+                            "parent mirror park_human_interaction failed",
+                        )
+                        .await;
+                    let _ = parent_host
+                        .settle_or_drain(parent_step_id, StepOutcome::Cancelled)
+                        .await;
+                }
+                parent_guard.0 = None;
             }
-        } else {
-            None
-        };
+        }
 
         let own = own.0.take();
+        let parent = parent_guard.0.take();
         let park_handle = (own.is_some() || parent.is_some()).then(|| DurableParkHandle {
             interaction_id: self.key.clone(),
             own,
@@ -403,6 +418,19 @@ pub(crate) async fn reemit_parked_interactions_filtered(
         out.push((item, inserted));
     }
     Ok(out)
+}
+
+/// Settle-cancel an orphaned parked human interaction whose original live handler was lost
+/// across crash/restart, without inserting it into `pending_interactions` (F-07 / R07).
+pub(crate) async fn cancel_orphaned_parked_interaction(
+    host: &SessionScriptReplayHost,
+    item: &ParkedHumanInteraction,
+    reason: impl Into<String>,
+) -> Result<(), crate::session::script_replay_host::ScriptHostError> {
+    host.request_cancel(item.step_id.clone(), reason.into())
+        .await?;
+    host.settle_or_drain(item.step_id.clone(), StepOutcome::Cancelled)
+        .await
 }
 
 /// Single-flight RAII guard serializing `SessionActor::resume_plan_approval` per live
@@ -615,20 +643,31 @@ impl PendingInteractionGuard {
 
     /// Commit `SignalDelivered` (OutOfBand) + `StepResumed(HumanResponse)` + `StepSettled`
     /// on both the own journal and any parent-correlated subagent mirror when a response arrives.
+    /// F-24/R18: Disarms `own` and `parent` individually ONLY after each target's settlement
+    /// succeeds so aborting mid-await still cleans up remaining targets on drop.
     pub(crate) async fn resolve(
         mut self,
         delivery_id: impl Into<String>,
         payload_bytes: Option<&[u8]>,
     ) {
         let delivery_id = delivery_id.into();
-        if let Some(handle) = self.durable_park.take() {
-            let signal_key = SignalKey::new(handle.interaction_id.clone());
-            let wake = WakeReason::HumanResponse {
-                interaction_id: handle.interaction_id,
-            };
-            for target in [handle.own, handle.parent].into_iter().flatten() {
-                let (host, step_id) = target;
-                let _ = host
+        let own_target = self
+            .durable_park
+            .as_ref()
+            .and_then(|h| h.own.clone());
+        let parent_target = self
+            .durable_park
+            .as_ref()
+            .and_then(|h| h.parent.clone());
+        let interaction_id = self
+            .durable_park
+            .as_ref()
+            .map(|h| h.interaction_id.clone());
+        if let Some(interaction_id) = interaction_id {
+            let signal_key = SignalKey::new(interaction_id.clone());
+            let wake = WakeReason::HumanResponse { interaction_id };
+            if let Some((host, step_id)) = own_target {
+                let delivered = host
                     .deliver_signal(
                         step_id.clone(),
                         signal_key.clone(),
@@ -636,15 +675,55 @@ impl PendingInteractionGuard {
                         payload_bytes,
                     )
                     .await;
-                let _ = host.resume_step(step_id.clone(), wake.clone()).await;
-                let outcome = match payload_bytes {
-                    Some(bytes) => host
-                        .succeeded_outcome(bytes)
-                        .await
-                        .unwrap_or(StepOutcome::Succeeded { result: None }),
-                    None => StepOutcome::Succeeded { result: None },
-                };
-                let _ = host.settle_or_drain(step_id, outcome).await;
+                let resumed = delivered.is_ok()
+                    && host.resume_step(step_id.clone(), wake.clone()).await.is_ok();
+                if resumed {
+                    let outcome = match payload_bytes {
+                        Some(bytes) => host
+                            .succeeded_outcome(bytes)
+                            .await
+                            .unwrap_or(StepOutcome::Succeeded { result: None }),
+                        None => StepOutcome::Succeeded { result: None },
+                    };
+                    if host.settle_or_drain(step_id, outcome).await.is_ok()
+                        && let Some(h) = self.durable_park.as_mut()
+                    {
+                        h.own = None;
+                    }
+                }
+            }
+            if let Some((host, step_id)) = parent_target {
+                let delivered = host
+                    .deliver_signal(
+                        step_id.clone(),
+                        signal_key,
+                        delivery_id,
+                        payload_bytes,
+                    )
+                    .await;
+                let resumed = delivered.is_ok()
+                    && host.resume_step(step_id.clone(), wake).await.is_ok();
+                if resumed {
+                    let outcome = match payload_bytes {
+                        Some(bytes) => host
+                            .succeeded_outcome(bytes)
+                            .await
+                            .unwrap_or(StepOutcome::Succeeded { result: None }),
+                        None => StepOutcome::Succeeded { result: None },
+                    };
+                    if host.settle_or_drain(step_id, outcome).await.is_ok()
+                        && let Some(h) = self.durable_park.as_mut()
+                    {
+                        h.parent = None;
+                    }
+                }
+            }
+            if self
+                .durable_park
+                .as_ref()
+                .is_some_and(|h| h.own.is_none() && h.parent.is_none())
+            {
+                self.durable_park = None;
             }
         }
         drop(self);
@@ -653,14 +732,45 @@ impl PendingInteractionGuard {
     /// Commit `StepCancelRequested` (OutOfBand) + `StepSettled(Cancelled)` on intentional
     /// cancellation (for example server-cancelled MCP elicitation or timed-out
     /// `ask_user_question`) so future reconnects do not re-emit orphaned parked dialogs.
+    /// F-24/R18: Disarms each target individually ONLY after its settlement succeeds.
     pub(crate) async fn cancel(mut self, reason: impl Into<String>) {
         let reason = reason.into();
-        if let Some(handle) = self.durable_park.take() {
-            for target in [handle.own, handle.parent].into_iter().flatten() {
-                let (host, step_id) = target;
-                let _ = host.request_cancel(step_id.clone(), reason.clone()).await;
-                let _ = host.settle_or_drain(step_id, StepOutcome::Cancelled).await;
+        let own_target = self
+            .durable_park
+            .as_ref()
+            .and_then(|h| h.own.clone());
+        let parent_target = self
+            .durable_park
+            .as_ref()
+            .and_then(|h| h.parent.clone());
+        if let Some((host, step_id)) = own_target {
+            let _ = host.request_cancel(step_id.clone(), reason.clone()).await;
+            if host
+                .settle_or_drain(step_id, StepOutcome::Cancelled)
+                .await
+                .is_ok()
+                && let Some(h) = self.durable_park.as_mut()
+            {
+                h.own = None;
             }
+        }
+        if let Some((host, step_id)) = parent_target {
+            let _ = host.request_cancel(step_id.clone(), reason).await;
+            if host
+                .settle_or_drain(step_id, StepOutcome::Cancelled)
+                .await
+                .is_ok()
+                && let Some(h) = self.durable_park.as_mut()
+            {
+                h.parent = None;
+            }
+        }
+        if self
+            .durable_park
+            .as_ref()
+            .is_some_and(|h| h.own.is_none() && h.parent.is_none())
+        {
+            self.durable_park = None;
         }
         drop(self);
     }
@@ -1482,6 +1592,36 @@ mod tests {
             child_host.parked_human_interactions().await.unwrap().is_empty(),
             "dropping park_and_arm mid-parent-park must cancel and settle own StepParked"
         );
+        assert!(reg.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn f07_cancel_orphaned_parked_interaction_clears_without_wedging_pending() {
+        use crate::session::persistence::{TestGrokHomeGuard, store_actor::tests::test_store};
+
+        let (home, handle, _chat, _dir) = test_store().await;
+        let _guard = TestGrokHomeGuard::set(home.path());
+        let host = SessionScriptReplayHost::new(handle.tx.clone());
+        let reg = new_registry();
+        let sid = acp::SessionId::new("orphan-perm-root");
+        let (gw_tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let gw = GatewaySender::new(gw_tx);
+
+        // Simulate a process crash after parking a Permission interaction.
+        let target = PendingInteractionTarget::root(reg.clone(), sid.clone())
+            .with_optional_replay_host(Some(host.clone()));
+        let guard = target
+            .prepare("perm-crash-1", PendingKind::Permission)
+            .park_and_arm(gw, "perm-crash-1", None, br#"{"tool":"bash"}"#)
+            .await;
+        guard.disarm_durable_park();
+
+        let parked = host.parked_human_interactions().await.unwrap();
+        assert_eq!(parked.len(), 1);
+        cancel_orphaned_parked_interaction(&host, &parked[0], "orphaned on reconnect")
+            .await
+            .unwrap();
+        assert!(host.parked_human_interactions().await.unwrap().is_empty());
         assert!(reg.lock().unwrap().is_empty());
     }
 }

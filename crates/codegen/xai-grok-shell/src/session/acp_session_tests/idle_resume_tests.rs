@@ -123,6 +123,7 @@ async fn test_e2e_idle_resume_refreshes_model_metadata() {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             let actor = SessionActor {
                 pending_native_agent_messages: Default::default(),
+                pending_worker_time_reminders: Default::default(),
                 vcs_root: None,
                 transient_retry_enabled: true,
                 transient_retries_prompt_total: std::cell::Cell::new(0),

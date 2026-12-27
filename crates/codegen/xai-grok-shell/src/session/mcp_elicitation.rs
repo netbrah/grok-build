@@ -118,18 +118,18 @@ async fn handle_one_job(
         response = gateway.ext_method(ext_request) => match response {
             Ok(raw) => {
                 let bytes = raw.0.get().as_bytes().to_vec();
-                let parsed = match serde_json::from_str::<McpElicitExtResponse>(raw.0.get()) {
-                    Ok(typed) => elicit_result_from_wire(&typed),
+                match serde_json::from_str::<McpElicitExtResponse>(raw.0.get()) {
+                    Ok(typed) => (elicit_result_from_wire(&typed), Some(bytes)),
                     Err(e) => {
                         tracing::error!(
                             server = %server_name,
                             error = %e,
                             "malformed mcp elicit response; cancelling"
                         );
-                        cancel_result()
+                        // R20: Do not settle Succeeded on malformed replies.
+                        (cancel_result(), None)
                     }
-                };
-                (parsed, Some(bytes))
+                }
             }
             Err(e) => {
                 tracing::warn!(

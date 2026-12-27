@@ -1910,11 +1910,15 @@ impl MvpAgent {
                     return;
                 }
             };
-            let remaining: Vec<_> = unfinished_subagents.iter()
-                .filter(|row| !settled.contains(&row.subagent_id))
-                .cloned().collect();
-            crate::agent::subagent::reconcile_orphaned_subagents_with_backend(
+            let settled_set: std::collections::HashSet<String> = settled.into_iter().collect();
+            let remaining: Vec<_> = unfinished_subagents
+                .iter()
+                .filter(|row| !settled_set.contains(&row.subagent_id))
+                .cloned()
+                .collect();
+            crate::agent::subagent::reconcile_orphaned_subagents_with_backend_excluding(
                 &remaining,
+                &settled_set,
                 &backend,
                 &session_dir,
                 session_id.0.as_ref(),

@@ -2840,3 +2840,110 @@ async fn read_only_load_preserves_legacy_v1_workflow_runs() {
     assert_eq!(loaded_full.workflow_runs[0].manifest.state.run_id, "wf_legacy");
     assert!(!adapter.session_dir(&info).exists());
 }
+
+#[tokio::test]
+async fn f09_r13_load_workflow_runs_honors_cleared_tombstone_and_higher_revision() {
+    use crate::session::persistence::store_actor;
+    use crate::session::script_replay_host::SessionScriptReplayHost;
+    use crate::session::workflow::store::{
+        WORKFLOW_RUN_MANIFEST_VERSION, WorkflowRunManifest, WorkflowStateDoc, script_revision_path,
+    };
+    use crate::session::workflow::tracker::WorkflowTracker;
+
+    let home = TempDir::new().unwrap();
+    let info = create_test_info();
+    let adapter = JsonlStorageAdapter::with_root(home.path().to_owned());
+    let dir = adapter.session_dir(&info);
+
+    let mut tracker = WorkflowTracker::default();
+    let mut cleared_state = tracker.start_run(
+        "wf_cleared".into(),
+        "demo".into(),
+        "cleared-run".into(),
+        Vec::new(),
+        None,
+        None,
+    );
+    cleared_state.revision = 1;
+    let cleared_manifest = WorkflowRunManifest {
+        version: WORKFLOW_RUN_MANIFEST_VERSION,
+        state: cleared_state,
+        script_revision: 0,
+    };
+
+    let mut rev_state = tracker.start_run(
+        "wf_rev".into(),
+        "demo".into(),
+        "rev-run".into(),
+        Vec::new(),
+        None,
+        None,
+    );
+    rev_state.revision = 1;
+    let stale_manifest = WorkflowRunManifest {
+        version: WORKFLOW_RUN_MANIFEST_VERSION,
+        state: rev_state.clone(),
+        script_revision: 0,
+    };
+    rev_state.revision = 5;
+    let newer_manifest = WorkflowRunManifest {
+        version: WORKFLOW_RUN_MANIFEST_VERSION,
+        state: rev_state,
+        script_revision: 0,
+    };
+
+    // Write StateDocUpdated for both runs (rev 1) into journal_v2.
+    let handle = store_actor::tests::reopen_test_store(&dir).await;
+    let host = SessionScriptReplayHost::new(handle.tx.clone());
+    let script_blob = host.put_blob(b"complete(\"ok\");").await.unwrap();
+    let args_blob = host.put_blob(br#"{"objective":"ship"}"#).await.unwrap();
+    let cleared_doc = WorkflowStateDoc {
+        version: WORKFLOW_RUN_MANIFEST_VERSION,
+        manifest: cleared_manifest.clone(),
+        script_blob,
+        args_blob,
+        effort: None,
+        cleared: false,
+    };
+    let stale_doc = WorkflowStateDoc {
+        version: WORKFLOW_RUN_MANIFEST_VERSION,
+        manifest: stale_manifest.clone(),
+        script_blob,
+        args_blob,
+        effort: None,
+        cleared: false,
+    };
+    host.update_state_doc(
+        "workflow:wf_cleared",
+        &serde_json::to_vec(&cleared_doc).unwrap(),
+    )
+    .await
+    .unwrap();
+    host.update_state_doc("workflow:wf_rev", &serde_json::to_vec(&stale_doc).unwrap())
+        .await
+        .unwrap();
+    store_actor::retire_writer(&handle.tx);
+    drop(handle);
+
+    // Place a filesystem cleared tombstone for wf_cleared and a higher-revision manifest (rev 5) for wf_rev.
+    for (run_id, manifest) in [("wf_cleared", &cleared_manifest), ("wf_rev", &newer_manifest)] {
+        let run_dir = dir.join("workflows").join(run_id);
+        std::fs::create_dir_all(run_dir.join("scripts")).unwrap();
+        std::fs::write(script_revision_path(&run_dir, 0), "complete(\"ok\");").unwrap();
+        std::fs::write(run_dir.join("args.json"), r#"{"objective":"ship"}"#).unwrap();
+        std::fs::write(
+            run_dir.join("state.json"),
+            serde_json::to_vec_pretty(manifest).unwrap(),
+        )
+        .unwrap();
+    }
+    std::fs::write(dir.join("workflows/wf_cleared/cleared"), b"cleared").unwrap();
+
+    let loaded = adapter.load_workflow_runs_sync(&info, None).unwrap();
+    assert_eq!(loaded.len(), 1, "cleared run must be suppressed");
+    assert_eq!(loaded[0].manifest.state.run_id, "wf_rev");
+    assert_eq!(
+        loaded[0].manifest.state.revision, 5,
+        "higher manifest revision must win over stale journal StateDocUpdated"
+    );
+}

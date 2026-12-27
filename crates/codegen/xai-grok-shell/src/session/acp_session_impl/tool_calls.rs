@@ -2490,40 +2490,58 @@ impl SessionActor {
                     )
                     .await;
                 let resp = self.notifications.gateway.ext_method(ext_request).await;
-                match &resp {
-                    Ok(raw) => {
-                        pending_guard
-                            .resolve(
-                                format!("plan-{}", uuid::Uuid::now_v7().simple()),
-                                Some(raw.0.get().as_bytes()),
-                            )
-                            .await;
-                    }
-                    Err(_) => {
+                match resp {
+                    Ok(raw) => match serde_json::from_str::<ExitPlanModeExtResponse>(raw.0.get()) {
+                        Ok(typed) => {
+                            pending_guard
+                                .resolve(
+                                    format!("plan-{}", uuid::Uuid::now_v7().simple()),
+                                    Some(raw.0.get().as_bytes()),
+                                )
+                                .await;
+                            Ok(typed)
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                %err,
+                                "malformed exit_plan_mode response; cancelling durable park"
+                            );
+                            pending_guard
+                                .cancel("malformed exit_plan_mode response")
+                                .await;
+                            Ok(ExitPlanModeExtResponse {
+                                outcome: "cancelled".into(),
+                                feedback: None,
+                            })
+                        }
+                    },
+                    Err(err) => {
                         pending_guard.disarm_durable_park();
+                        Err(err)
                     }
                 }
-                resp
             } else {
-                self.notifications.gateway.ext_method(ext_request).await
+                match self.notifications.gateway.ext_method(ext_request).await {
+                    Ok(raw) => Ok(
+                        serde_json::from_str::<ExitPlanModeExtResponse>(raw.0.get()).unwrap_or_else(
+                            |_| ExitPlanModeExtResponse {
+                                outcome: "cancelled".into(),
+                                feedback: None,
+                            },
+                        ),
+                    ),
+                    Err(err) => Err(err),
+                }
             }
         })
         .await;
-        let raw = match resp {
-            Ok(raw) => raw,
+        match resp {
+            Ok(parsed) => Ok(parsed),
             Err(err) => {
                 clear_awaiting.disarm();
-                return Err(err);
+                Err(err)
             }
-        };
-        Ok(
-            serde_json::from_str::<ExitPlanModeExtResponse>(raw.0.get()).unwrap_or_else(|_| {
-                ExitPlanModeExtResponse {
-                    outcome: "cancelled".into(),
-                    feedback: None,
-                }
-            }),
-        )
+        }
     }
     /// Leave plan mode (approved/abandoned) and tell the client to show the Default mode.
     /// Mirrors the mid-turn exit so the resume re-park drives the mode change through the same path.
@@ -2554,36 +2572,83 @@ impl SessionActor {
             || crate::session::pending_interaction::has_parked_plan_approval(
                 &self.pending_interactions,
             );
-        let mut cas_plan_content: Option<String> = None;
-        let mut parked_plan_items = Vec::new();
+        let mut selected_plan: Option<(
+            crate::session::script_replay_host::ParkedHumanInteraction,
+            String,
+        )> = None;
         let mut inserted_plan_ids = Vec::new();
         let replay_host = self.step_replay_host();
         if let Some(host) = &replay_host
-            && let Ok(parked) =
-                crate::session::pending_interaction::reemit_parked_interactions_filtered(
-                    host,
-                    &self.pending_interactions,
-                    &self.session_info.id,
-                    &self.notifications.gateway,
-                    !plan_approval_busy,
-                )
-                .await
+            && let Ok(parked) = host.parked_human_interactions().await
         {
-            for (item, inserted) in parked {
-                if item.kind == xai_grok_session_kernel::frame::PendingKind::PlanApproval {
+            for item in parked {
+                let is_subagent_mirror = item.interaction_id.starts_with("subagent:")
+                    || item.step_id.0.starts_with("subagent-interaction:");
+                let has_live_owner = self
+                    .pending_interactions
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains_key(&item.interaction_id);
+                // F-07/R07: Settle-cancel crashed orphaned non-PlanApproval interactions
+                // (whose tool call was already interrupted on reopen) and orphaned subagent
+                // mirrors instead of wedging pending_interactions or acting on the parent.
+                if item.kind != xai_grok_session_kernel::frame::PendingKind::PlanApproval
+                    || is_subagent_mirror
+                {
+                    if !has_live_owner {
+                        let reason = if is_subagent_mirror {
+                            "orphaned subagent mirror cancelled on parent reconnect"
+                        } else {
+                            "orphaned non-plan interaction cancelled on reconnect"
+                        };
+                        let _ = crate::session::pending_interaction::cancel_orphaned_parked_interaction(
+                            host, &item, reason,
+                        )
+                        .await;
+                    }
+                    continue;
+                }
+                if plan_approval_busy || selected_plan.is_some() {
+                    continue;
+                }
+                // R06: Bind display content, interaction_id, and settlement 1-to-1 to a single
+                // parent-owned durable PlanApproval step.
+                let content = serde_json::from_slice::<
+                    xai_grok_tools::implementations::grok_build::exit_plan_mode::ExitPlanModeExtRequest,
+                >(&item.prompt_payload_bytes)
+                .ok()
+                .and_then(|req| req.plan_content)
+                .filter(|c| !c.trim().is_empty());
+                if let Some(content) = content {
+                    let inserted = {
+                        let mut map = self
+                            .pending_interactions
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        map.insert(
+                            item.interaction_id.clone(),
+                            crate::session::pending_interaction::PendingKind::PlanApproval,
+                        )
+                        .is_none()
+                    };
                     if inserted {
                         inserted_plan_ids.push(item.interaction_id.clone());
+                        let _ = self.notifications.gateway.forward_fire_and_forget({
+                            let notification =
+                                crate::extensions::notification::SessionNotification {
+                                    session_id: self.session_info.id.clone(),
+                                    update: crate::extensions::notification::SessionUpdate::PendingInteraction {
+                                        tool_call_id: item.interaction_id.clone(),
+                                        kind: crate::session::pending_interaction::PendingKind::PlanApproval,
+                                    },
+                                    meta: None,
+                                };
+                            let raw = serde_json::value::to_raw_value(&notification)
+                                .expect("PendingInteraction serialization should not fail");
+                            acp::ExtNotification::new("x.ai/session_notification", raw.into())
+                        });
                     }
-                    if cas_plan_content.is_none()
-                        && let Ok(req) = serde_json::from_slice::<
-                            xai_grok_tools::implementations::grok_build::exit_plan_mode::ExitPlanModeExtRequest,
-                        >(&item.prompt_payload_bytes)
-                        && let Some(content) = req.plan_content
-                        && !content.trim().is_empty()
-                    {
-                        cas_plan_content = Some(content);
-                    }
-                    parked_plan_items.push(item);
+                    selected_plan = Some((item, content));
                 }
             }
         }
@@ -2597,22 +2662,20 @@ impl SessionActor {
                 inserted_plan_ids.clone(),
             )
         });
-        if plan_approval_busy
-            || (!parked_plan_items.is_empty() && inserted_plan_ids.is_empty())
-        {
+        if plan_approval_busy || (selected_plan.is_some() && inserted_plan_ids.is_empty()) {
             tracing::debug!("[exit_plan_mode] resume: approval already pending; skip re-park");
             return;
         }
         let awaiting_legacy = self.plan_mode.lock().is_awaiting_plan_approval();
-        if cas_plan_content.is_none() && !awaiting_legacy {
+        if selected_plan.is_none() && !awaiting_legacy {
             return;
         }
-        let plan_content = match cas_plan_content {
-            Some(content) => content,
+        let (selected_plan_item, plan_content) = match selected_plan {
+            Some((item, content)) => (Some(item), content),
             None => {
                 let plan_path = self.plan_mode.lock().plan_file_path().to_path_buf();
                 match tokio::fs::read_to_string(&plan_path).await {
-                    Ok(s) if !s.trim().is_empty() => s,
+                    Ok(s) if !s.trim().is_empty() => (None, s),
                     _ => {
                         tracing::info!(
                             "[exit_plan_mode] resume: no plan.md; clearing awaiting flag"
@@ -2624,7 +2687,7 @@ impl SessionActor {
                 }
             }
         };
-        if parked_plan_items.is_empty()
+        if selected_plan_item.is_none()
             && crate::session::pending_interaction::has_parked_plan_approval(
                 &self.pending_interactions,
             )
@@ -2632,7 +2695,7 @@ impl SessionActor {
             tracing::debug!("[exit_plan_mode] resume: approval already pending; skip re-park");
             return;
         }
-        let (tool_call_id, park_new_step) = match parked_plan_items.first() {
+        let (tool_call_id, park_new_step) = match selected_plan_item.as_ref() {
             Some(existing) => (
                 acp::ToolCallId::new(Arc::from(existing.interaction_id.as_str())),
                 false,
@@ -2659,26 +2722,22 @@ impl SessionActor {
                 return;
             }
         };
-        if let Some(host) = &replay_host
-            && !parked_plan_items.is_empty()
-        {
+        if let (Some(host), Some(item)) = (&replay_host, selected_plan_item.as_ref()) {
             let response_bytes = serde_json::to_vec(&serde_json::json!({
                 "outcome": parsed.outcome,
                 "feedback": parsed.feedback,
             }))
             .ok();
-            for item in &parked_plan_items {
-                crate::session::pending_interaction::settle_parked_interaction(
-                    host,
-                    &self.pending_interactions,
-                    &self.notifications.gateway,
-                    &self.session_info.id,
-                    item,
-                    format!("plan-resume-{}", uuid::Uuid::now_v7().simple()),
-                    response_bytes.as_deref(),
-                )
-                .await;
-            }
+            crate::session::pending_interaction::settle_parked_interaction(
+                host,
+                &self.pending_interactions,
+                &self.notifications.gateway,
+                &self.session_info.id,
+                item,
+                format!("plan-resume-{}", uuid::Uuid::now_v7().simple()),
+                response_bytes.as_deref(),
+            )
+            .await;
         }
         drop(plan_keys_cleanup);
         drop(resume_flight);

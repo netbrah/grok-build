@@ -2090,6 +2090,7 @@ pub(crate) async fn spawn_session_actor(
         unattributed_background_usage: std::sync::atomic::AtomicBool::new(false),
         current_prompt_id: current_prompt_id.clone(),
         pending_native_agent_messages: std::sync::Mutex::new(Vec::new()),
+        pending_worker_time_reminders: Default::default(),
         active_work: active_work.clone(),
         pending_interactions: pending_interactions.clone(),
         telemetry_enabled,
@@ -3792,15 +3793,16 @@ async fn dispatch_user_question_request(
                 match acp_result {
                     Ok(raw) => {
                         let raw_bytes = raw.0.get().as_bytes().to_vec();
-                        let parsed = match serde_json::from_str::<AskUserQuestionExtResponse>(
-                            raw.0.get(),
-                        ) {
-                            Ok(typed) => Ok(typed.into_response(questions_for_response)),
-                            Err(e) => Err(UserQuestionError::MalformedResponse(
-                                e.to_string(),
-                            )),
-                        };
-                        (parsed, Some(raw_bytes))
+                        match serde_json::from_str::<AskUserQuestionExtResponse>(raw.0.get()) {
+                            Ok(typed) => (
+                                Ok(typed.into_response(questions_for_response)),
+                                Some(raw_bytes),
+                            ),
+                            Err(e) => {
+                                // R20: Do not settle Succeeded on malformed replies.
+                                (Err(UserQuestionError::MalformedResponse(e.to_string())), None)
+                            }
+                        }
                     }
                     Err(e) => (Err(UserQuestionError::TransportError(e.to_string())), None),
                 }

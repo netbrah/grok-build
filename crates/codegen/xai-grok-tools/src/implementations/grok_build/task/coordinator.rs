@@ -567,13 +567,29 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
             } => {
                 self.pending_completions
                     .retain(|completion| completion.parent_session_id != parent_session_id);
-                self.mailboxes
-                    .retain(|key, _| key.team_scope_id != parent_session_id);
+                // F-17: Emit explicit Rejected disposition for every unread mailbox message
+                // so live teardown satisfies NoSilentMailboxLoss.
+                let mut rejected_mail = Vec::new();
+                self.mailboxes.retain(|key, mailbox| {
+                    if key.team_scope_id == parent_session_id {
+                        rejected_mail.extend(mailbox.drain(..));
+                        false
+                    } else {
+                        true
+                    }
+                });
+                for message in &rejected_mail {
+                    self.runner
+                        .on_agent_message(message, AgentMessageDeliveryStatus::Rejected);
+                }
                 self.native_names
                     .retain(|key, _| key.team_scope_id != parent_session_id);
                 self.native_records
                     .retain(|key, _| key.team_scope_id != parent_session_id);
-                self.native_loaded.remove(&parent_session_id);
+                let had_native_team = self.native_loaded.remove(&parent_session_id);
+                if had_native_team || !rejected_mail.is_empty() {
+                    let _ = self.runner.save_native_agents(&parent_session_id, &[]);
+                }
                 self.native_activity
                     .retain(|key, _| key.team_scope_id != parent_session_id);
                 self.runner
@@ -846,6 +862,7 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
     /// Resolve a target name to an agent id the caller may address: `root`
     /// and the team scope resolve to the root; a self-address is refused;
     /// anything else must be a live or completed child of the caller's team.
+    #[allow(dead_code)]
     fn resolve_message_target(
         &self,
         identity: &AgentMailboxIdentity,
@@ -1570,7 +1587,9 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
                 child.disposition,
             ),
         };
-        if let Some(mut displaced) = record.take_failed_pre_start_wake(output.result.success) {
+        if !output.result.is_indeterminate()
+            && let Some(mut displaced) = record.take_failed_pre_start_wake(output.result.success)
+        {
             tracing::warn!(
                 subagent_id = %id,
                 error = ?output.result.error,

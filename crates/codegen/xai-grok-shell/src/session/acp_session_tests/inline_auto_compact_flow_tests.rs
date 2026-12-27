@@ -76,6 +76,7 @@ async fn create_test_actor(
     chat_state_handle.record_token_usage(total_tokens);
     SessionActor {
         pending_native_agent_messages: Default::default(),
+        pending_worker_time_reminders: Default::default(),
         vcs_root: None,
         transient_retry_enabled: true,
         transient_retries_prompt_total: std::cell::Cell::new(0),
@@ -550,6 +551,7 @@ async fn create_test_actor_with_memory(
         .map_or_else(Default::default, |mc| mc.initial_injection.clone());
     SessionActor {
         pending_native_agent_messages: Default::default(),
+        pending_worker_time_reminders: Default::default(),
         vcs_root: None,
         transient_retry_enabled: true,
         transient_retries_prompt_total: std::cell::Cell::new(0),

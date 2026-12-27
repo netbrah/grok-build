@@ -62,18 +62,21 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
                 team_scope_id: team.to_owned(),
                 agent_id: record.agent_id.clone(),
             };
-            let messages = record
-                .mailbox
-                .iter()
-                .filter(|message| {
-                    message.team_scope_id == team
-                        && message.to_agent_id == record.agent_id
-                        && message.native.is_some()
-                        && message.body.len() <= MAX_TEAM_MESSAGE_BYTES
-                })
-                .take(MAX_TEAM_MAILBOX_DEPTH)
-                .cloned()
-                .collect();
+            // R37: Grandfather existing >64 persisted mailbox entries instead of silently
+            // truncating; emit explicit Rejected disposition for invalid/oversized entries.
+            let mut messages = VecDeque::new();
+            for message in &record.mailbox {
+                if message.team_scope_id == team
+                    && message.to_agent_id == record.agent_id
+                    && message.native.is_some()
+                    && message.body.len() <= MAX_TEAM_MESSAGE_BYTES
+                {
+                    messages.push_back(message.clone());
+                } else {
+                    self.runner
+                        .on_agent_message(message, AgentMessageDeliveryStatus::Rejected);
+                }
+            }
             self.mailboxes.insert(mailbox_key, messages);
             self.native_names
                 .insert(key.clone(), record.agent_id.clone());
@@ -174,39 +177,7 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
             return Err("Named agent limit reached for this team".to_owned());
         }
         if admit_residency {
-            let active_native_ids: HashSet<String> = self
-                .active
-                .iter()
-                .filter(|(_, child)| {
-                    child.request.parent_session_id == request.parent_session_id
-                        && child.request.runtime_overrides.native_agent.is_some()
-                })
-                .map(|(id, _)| id.clone())
-                .chain(
-                    self.pending
-                        .iter()
-                        .filter(|(_, child)| {
-                            child.request.parent_session_id == request.parent_session_id
-                                && child.request.runtime_overrides.native_agent.is_some()
-                        })
-                        .map(|(id, _)| id.clone()),
-                )
-                .chain(
-                    self.queued
-                        .iter()
-                        .filter(|queued| {
-                            queued.request.parent_session_id == request.parent_session_id
-                                && queued.request.runtime_overrides.native_agent.is_some()
-                        })
-                        .map(|queued| queued.request.id.clone()),
-                )
-                .collect();
-            self.runner.admit_team_worker_residency(
-                &request.parent_session_id,
-                &request.id,
-                request.resume_from.as_deref(),
-                &active_native_ids,
-            )?;
+            self.admit_native_residency(request)?;
         }
         let Some(options) = request.runtime_overrides.native_agent.as_mut() else {
             return Ok(());
@@ -252,15 +223,49 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
             .unwrap_or_else(|| id.to_owned())
     }
 
+    /// Reserve residency for any native team worker launch (direct start, queued promotion,
+    /// or completed-child wake) against currently active/pending native workers (F-20/R38/F-32).
+    pub(super) fn admit_native_residency(&self, request: &SubagentRequest) -> Result<(), String> {
+        if request.runtime_overrides.native_agent.is_none() {
+            return Ok(());
+        }
+        let active_native_ids: HashSet<String> = self
+            .active
+            .iter()
+            .filter(|(_, child)| {
+                child.request.parent_session_id == request.parent_session_id
+                    && child.request.runtime_overrides.native_agent.is_some()
+            })
+            .map(|(id, _)| id.clone())
+            .chain(
+                self.pending
+                    .iter()
+                    .filter(|(_, child)| {
+                        child.request.parent_session_id == request.parent_session_id
+                            && child.request.runtime_overrides.native_agent.is_some()
+                    })
+                    .map(|(id, _)| id.clone()),
+            )
+            .collect();
+        self.runner
+            .admit_team_worker_residency(
+                &request.parent_session_id,
+                &request.id,
+                request.resume_from.as_deref(),
+                &active_native_ids,
+            )
+            .map(|_| ())
+    }
+
     /// Resolve a model-supplied target (canonical path, relative name, or raw
-    /// id) to an agent id the caller may address.
+    /// id) to an admitted native team member (or `/root`) the caller may address (R39).
     fn native_target(
         &self,
         identity: &AgentMailboxIdentity,
         target: &str,
     ) -> Result<String, String> {
-        if target == "/root" {
-            return self.resolve_message_target(identity, "root");
+        if target == "/root" || target == "root" || target == identity.team_scope_id {
+            return Ok(identity.team_scope_id.clone());
         }
         let path = if target.starts_with('/') {
             target.to_owned()
@@ -280,14 +285,32 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
             .get(&key)
             .map(String::as_str)
             .unwrap_or(target);
-        if resolved != identity.agent_id
-            && self.native_records.iter().any(|(key, record)| {
-                key.team_scope_id == identity.team_scope_id && record.agent_id == resolved
-            })
-        {
+        if resolved == identity.agent_id {
             return Ok(resolved.to_owned());
         }
-        self.resolve_message_target(identity, resolved)
+        let is_team_member = self.native_records.iter().any(|(key, record)| {
+            key.team_scope_id == identity.team_scope_id && record.agent_id == resolved
+        }) || self.active.get(resolved).is_some_and(|child| {
+            child.request.parent_session_id == identity.team_scope_id
+                && child.request.runtime_overrides.native_agent.is_some()
+        }) || self.pending.get(resolved).is_some_and(|child| {
+            child.request.parent_session_id == identity.team_scope_id
+                && child.request.runtime_overrides.native_agent.is_some()
+        }) || self.completed.get(resolved).is_some_and(|child| {
+            child.request.parent_session_id == identity.team_scope_id
+                && child.request.runtime_overrides.native_agent.is_some()
+        }) || self.queued.iter().any(|queued| {
+            queued.request.id == resolved
+                && queued.request.parent_session_id == identity.team_scope_id
+                && queued.request.runtime_overrides.native_agent.is_some()
+        });
+        if is_team_member {
+            Ok(resolved.to_owned())
+        } else {
+            Err(format!(
+                "Target '{target}' is not an admitted native team member in this session"
+            ))
+        }
     }
 
     fn native_caller(&self, identity: &AgentMailboxIdentity) -> Option<&ActiveChild<R::Control>> {
@@ -395,33 +418,44 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
                 }
             }
             NativeAgentOperation::Interrupt { target } => {
-                self.native_target(&identity, &target).and_then(|target| {
-                    if target == identity.team_scope_id {
-                        return Err("The root agent cannot be interrupted by an agent".to_owned());
-                    }
-                    let previous_status = if let Some(child) = self.active.get(&target) {
-                        if !child.control.interrupt() {
-                            return Err(
-                                "This host cannot interrupt an agent without terminating it"
-                                    .to_owned(),
-                            );
+                // F-20: Enforce HubAndSpoke topology on interrupt_agent as well as send_message.
+                if self.runner.team_topology(&identity.team_scope_id)
+                    == Some(TeamTopologyMode::HubAndSpoke)
+                    && identity.agent_id != identity.team_scope_id
+                {
+                    Err("HubAndSpoke topology only permits /root to interrupt workers".to_owned())
+                } else {
+                    self.native_target(&identity, &target).and_then(|target| {
+                        if target == identity.agent_id {
+                            return Err("Agents cannot interrupt themselves".to_owned());
                         }
-                        "running".to_owned()
-                    } else if let Some(child) = self.pending.get_mut(&target) {
-                        child.disposition.cancel();
-                        child.cancellation.cancel();
-                        self.reject_spawn_ready_ids(std::slice::from_ref(&target));
-                        "pending".to_owned()
-                    } else if self.remove_queued(|request| request.id == target) > 0 {
-                        "queued".to_owned()
-                    } else {
-                        self.completed
-                            .get(&target)
-                            .map(|child| child.result.status().to_owned())
-                            .unwrap_or_else(|| "unloaded".to_owned())
-                    };
-                    Ok(json!({"previous_status": previous_status}))
-                })
+                        if target == identity.team_scope_id {
+                            return Err("The root agent cannot be interrupted by an agent".to_owned());
+                        }
+                        let previous_status = if let Some(child) = self.active.get(&target) {
+                            if !child.control.interrupt() {
+                                return Err(
+                                    "This host cannot interrupt an agent without terminating it"
+                                        .to_owned(),
+                                );
+                            }
+                            "running".to_owned()
+                        } else if let Some(child) = self.pending.get_mut(&target) {
+                            child.disposition.cancel();
+                            child.cancellation.cancel();
+                            self.reject_spawn_ready_ids(std::slice::from_ref(&target));
+                            "pending".to_owned()
+                        } else if self.remove_queued(|request| request.id == target) > 0 {
+                            "queued".to_owned()
+                        } else {
+                            self.completed
+                                .get(&target)
+                                .map(|child| child.result.status().to_owned())
+                                .unwrap_or_else(|| "unloaded".to_owned())
+                        };
+                        Ok(json!({"previous_status": previous_status}))
+                    })
+                }
             }
             NativeAgentOperation::Wait { timeout_ms } => {
                 let key = MailboxKey::from(&identity);
@@ -552,7 +586,7 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
                 pending_non_urgent_from_sender,
                 supersedes_pending_notify,
             });
-        match triage {
+        let defer_queued = match triage {
             NativeMessageTriageDecision::ExplicitlyRejected { reason } => {
                 self.runner
                     .on_agent_message(&message, AgentMessageDeliveryStatus::Rejected);
@@ -568,8 +602,9 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
                     None,
                 ));
             }
-            NativeMessageTriageDecision::WakeNow | NativeMessageTriageDecision::DeferQueued => {}
-        }
+            NativeMessageTriageDecision::WakeNow => false,
+            NativeMessageTriageDecision::DeferQueued => true,
+        };
         let author = self.native_path(identity, &identity.agent_id);
         let recipient = self.native_path(identity, &target);
         let name_key = MailboxKey {
@@ -727,8 +762,37 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
             team_scope_id: identity.team_scope_id.clone(),
             agent_id: target.clone(),
         };
+        // R35: Enforce recipient FIFO and 64-item bound across both workers and /root.
+        // - For workers: `DeferQueued` strictly stays in the recipient FIFO (`Queued`) without
+        //   bypassing onto live command channels. Even on `WakeNow`, if older mail is already
+        //   queued, preserve FIFO order by appending to the mailbox.
+        // - For /root: enqueue into root's bounded FIFO first, then drain front-to-back via
+        //   `deliver_root_followup`; if root cannot accept right now, the message stays queued
+        //   in root's FIFO instead of disappearing.
         let delivered = if target == identity.team_scope_id {
-            self.runner.deliver_root_followup(&target, &message)
+            let msg_id = message.message_id.clone();
+            self.enqueue_agent_message_at(key.clone(), message.clone(), insert_at)?;
+            let mut delivered_this = false;
+            if let Some(mailbox) = self.mailboxes.get_mut(&key) {
+                while let Some(front) = mailbox.front() {
+                    if self.runner.deliver_root_followup(&target, front) {
+                        if let Some(sent) = mailbox.pop_front()
+                            && sent.message_id == msg_id
+                        {
+                            delivered_this = true;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                if mailbox.is_empty() {
+                    self.mailboxes.remove(&key);
+                }
+            }
+            delivered_this
+        } else if defer_queued {
+            self.enqueue_agent_message_at(key.clone(), message.clone(), insert_at)?;
+            false
         } else if let Some(child) = self.active.get(&target) {
             if !child.control.accepts_native_message(&message) {
                 return Err(
@@ -736,18 +800,18 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
                         .to_owned(),
                 );
             }
-            child.control.deliver_followup(&message)
+            let has_backlog = self.mailboxes.get(&key).is_some_and(|m| !m.is_empty());
+            if !has_backlog && child.control.deliver_followup(&message) {
+                true
+            } else {
+                self.enqueue_agent_message_at(key.clone(), message.clone(), insert_at)?;
+                false
+            }
         } else {
+            self.enqueue_agent_message_at(key.clone(), message.clone(), insert_at)?;
             false
         };
-        if !delivered {
-            if target == identity.team_scope_id {
-                return Err(
-                    "The root agent is unavailable or cannot receive this provider-private message"
-                        .to_owned(),
-                );
-            }
-            self.enqueue_agent_message_at(key.clone(), message.clone(), insert_at)?;
+        if !delivered && target != identity.team_scope_id {
             // Queued follow-ups drain in strict FIFO order on the next turn.
             if message.kind.triggers_turn()
                 && self.active.contains_key(&target)
@@ -907,35 +971,72 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
             });
             if let Some((index, message)) = followup {
                 let identity = AgentMailboxIdentity {
-                    team_scope_id,
+                    team_scope_id: team_scope_id.clone(),
                     agent_id: message.from_agent_id.clone(),
                 };
-                let message_backup = message.clone();
+                let mut message_backup = message.clone();
                 if let Err(error) =
                     self.send_native_message_at(&identity, &request.id, message, Some(index))
                 {
                     tracing::warn!("Could not resume agent for queued follow-up: {error}");
-                    // Preserve NoSilentMailboxLoss: unless triage already reported an explicit
-                    // rejection, restore the popped follow-up to its exact FIFO index (or emit
-                    // an explicit Rejected disposition if re-enqueue fails).
-                    if !error.starts_with("Message explicitly rejected:")
-                        && self
+                    // Preserve NoSilentMailboxLoss & F-33: resolve the worker's current agent_id
+                    // (in case send_native_message_at migrated the mailbox from old_id -> new_id
+                    // before failing), restore to the current mailbox, or emit Rejected.
+                    if !error.starts_with("Message explicitly rejected:") {
+                        let current_agent_id = self
+                            .native_names
+                            .get(&MailboxKey {
+                                team_scope_id: team_scope_id.clone(),
+                                agent_id: native.task_name.clone(),
+                            })
+                            .cloned()
+                            .unwrap_or_else(|| request.id.clone());
+                        message_backup.to_agent_id = current_agent_id.clone();
+                        let current_key = MailboxKey {
+                            team_scope_id: team_scope_id.clone(),
+                            agent_id: current_agent_id,
+                        };
+                        if self
                             .enqueue_agent_message_at(
-                                key.clone(),
+                                current_key,
                                 message_backup.clone(),
                                 Some(index),
                             )
                             .is_err()
-                    {
-                        self.runner.on_agent_message(
-                            &message_backup,
-                            AgentMessageDeliveryStatus::Rejected,
-                        );
+                        {
+                            self.runner.on_agent_message(
+                                &message_backup,
+                                AgentMessageDeliveryStatus::Rejected,
+                            );
+                        }
                     }
                 }
             } else if has_any_followup {
+                // F-33: Drain orphaned peer follow-ups whose sender has already exited with
+                // explicit Rejected disposition so they do not sit dead in the mailbox forever.
+                let mut orphaned = Vec::new();
+                if let Some(mailbox) = self.mailboxes.get_mut(&key) {
+                    let mut i = 0;
+                    while i < mailbox.len() {
+                        if mailbox[i].kind.triggers_turn() {
+                            if let Some(msg) = mailbox.remove(i) {
+                                orphaned.push(msg);
+                            }
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    if mailbox.is_empty() {
+                        self.mailboxes.remove(&key);
+                    }
+                }
+                for msg in &orphaned {
+                    self.runner
+                        .on_agent_message(msg, AgentMessageDeliveryStatus::Rejected);
+                }
                 tracing::warn!(
-                    "Could not resume agent for queued follow-up: Calling agent is not active in this team"
+                    orphaned = orphaned.len(),
+                    "Drained orphaned peer follow-up(s) whose sending agent is no longer active"
                 );
             }
             self.persist_native_registry(&request.parent_session_id);

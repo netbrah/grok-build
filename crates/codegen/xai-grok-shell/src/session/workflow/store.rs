@@ -12,7 +12,7 @@ use crate::session::script_replay_host::SessionScriptReplayHost;
 
 use super::tracker::WorkflowRunState;
 
-pub(crate) const WORKFLOW_RUN_MANIFEST_VERSION: u8 = 4;
+pub(crate) const WORKFLOW_RUN_MANIFEST_VERSION: u8 = 5;
 pub(crate) const WORKFLOW_STATE_DOC_VERSION: u8 = 1;
 pub(crate) const MAX_RESTORED_WORKFLOW_RUNS: usize = 128;
 pub(crate) const MAX_WORKFLOW_MANIFEST_BYTES: u64 = 512 * 1024;
@@ -442,9 +442,7 @@ impl WorkflowRunStore {
                 "workflow state has no registered resume source",
             )
         })?;
-        if let Err(error) = self.persist_state_doc_durable(state).await {
-            tracing::debug!(run_id = %state.run_id, %error, "workflow state doc update deferred");
-        }
+        self.persist_state_doc_durable(state).await?;
         let (respond_to, response) = oneshot::channel();
         self.persistence_tx
             .send(PersistenceMsg::WorkflowRunStateAndAck {

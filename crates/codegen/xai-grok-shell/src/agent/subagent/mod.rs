@@ -2374,7 +2374,7 @@ impl UnpromotedChildDisposition {
 #[tracing::instrument(level = "debug", skip_all)]
 async fn cancel_pending_shell_child(
     child_cmd_tx: &mpsc::UnboundedSender<SessionCommand>,
-    child_thread: crate::session::SessionThread,
+    child_thread: impl std::borrow::Borrow<crate::session::SessionThread>,
     workspace_ops: &xai_grok_workspace::WorkspaceOps,
     subagent_id: &str,
     child_session_id: &acp::SessionId,
@@ -2392,7 +2392,8 @@ async fn cancel_pending_shell_child(
     let _ = child_cmd_tx.send(SessionCommand::Shutdown(
         crate::session::ShutdownKind::Graceful,
     ));
-    let thread_exited = await_session_thread_exit(&child_thread, thread_exit_timeout).await;
+    let thread_exited =
+        await_session_thread_exit(child_thread.borrow(), thread_exit_timeout).await;
     let fate = UnpromotedResourceFate::from_thread_exit(thread_exited);
     let result = disposition.result(subagent_id, child_session_id.0.as_ref(), duration_ms);
     if !fate.should_release() {
@@ -3004,6 +3005,35 @@ pub(crate) async fn reconcile_orphaned_subagents_with_backend(
     orphan_reason: &str,
     heal_lock: Arc<tokio::sync::Mutex<()>>,
 ) {
+    reconcile_orphaned_subagents_with_backend_excluding(
+        unfinished,
+        &std::collections::HashSet::new(),
+        backend,
+        session_dir,
+        parent_session_id,
+        gateway,
+        parent_cmd_tx,
+        orphan_reason,
+        heal_lock,
+    )
+    .await;
+}
+
+/// Same as [`reconcile_orphaned_subagents_with_backend`], but skips journal-owned child IDs
+/// in `excluded_ids` across both replayed spawns and on-disk `subagents/*/meta.json` scans (D3).
+#[allow(clippy::too_many_arguments)]
+#[tracing::instrument(skip_all)]
+pub(crate) async fn reconcile_orphaned_subagents_with_backend_excluding(
+    unfinished: &[crate::session::storage::UnfinishedSubagent],
+    excluded_ids: &std::collections::HashSet<String>,
+    backend: &xai_grok_tools::implementations::grok_build::task::backend::ChannelBackend,
+    session_dir: &Path,
+    parent_session_id: &str,
+    gateway: &GatewaySender,
+    parent_cmd_tx: Option<&mpsc::UnboundedSender<SessionCommand>>,
+    orphan_reason: &str,
+    heal_lock: Arc<tokio::sync::Mutex<()>>,
+) {
     let _heal_guard = heal_lock.lock().await;
     let backend = backend.scoped_to_session(parent_session_id);
     let subagents_dir = session_dir.join("subagents");
@@ -3012,13 +3042,16 @@ pub(crate) async fn reconcile_orphaned_subagents_with_backend(
         Option<crate::session::storage::UnfinishedSubagent>,
     > = std::collections::BTreeMap::new();
     for unfinished in unfinished {
-        candidates.insert(unfinished.subagent_id.clone(), Some(unfinished.clone()));
+        if !excluded_ids.contains(&unfinished.subagent_id) {
+            candidates.insert(unfinished.subagent_id.clone(), Some(unfinished.clone()));
+        }
     }
     if let Ok(entries) = std::fs::read_dir(&subagents_dir) {
         for entry in entries.flatten() {
             let name = entry.file_name();
-            if running_orphan_meta(&entry.path().join("meta.json"), parent_session_id).is_some()
-                && let Some(id) = name.to_str()
+            if let Some(id) = name.to_str()
+                && !excluded_ids.contains(id)
+                && running_orphan_meta(&entry.path().join("meta.json"), parent_session_id).is_some()
             {
                 candidates.entry(id.to_string()).or_insert(None);
             }

@@ -2405,6 +2405,19 @@ pub(crate) mod tests {
         (store.dir, store.handle, store.chat, dir)
     }
 
+    pub(crate) async fn reopen_test_store(dir: &Path) -> PersistenceHandle {
+        let info = Info {
+            id: acp::SessionId::new("parity".to_owned()),
+            cwd: dir.to_string_lossy().into_owned(),
+        };
+        let storage = JsonlStorageAdapter::with_probes(
+            dir.to_owned(),
+            |_| Ok(()),
+            |_| Ok(()),
+        );
+        start_store(info, Arc::new(storage), None)
+    }
+
     async fn sync(handle: &PersistenceHandle) -> io::Result<()> {
         let (respond_to, reply) = oneshot::channel();
         handle

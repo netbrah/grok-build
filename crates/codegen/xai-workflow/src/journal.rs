@@ -48,6 +48,29 @@ pub trait WorkflowReplaySink: Send {
     ) -> Result<(), JournalError> {
         Ok(())
     }
+
+    /// Persist a completed parallel sibling lane whose preceding lane hit a resumable
+    /// terminal before the dense sequence prefix could advance (R10).
+    fn record_parallel_lane_outcome(
+        &mut self,
+        _workflow_run_id: &str,
+        _seq: u64,
+        _req_hash: &str,
+        _result: &serde_json::Value,
+    ) -> Result<(), JournalError> {
+        Ok(())
+    }
+
+    /// Look up a previously persisted out-of-order parallel sibling lane outcome so
+    /// resume replays it without dispatching a duplicate side effect (R10).
+    fn lookup_parallel_lane_outcome(
+        &self,
+        _workflow_run_id: &str,
+        _seq: u64,
+        _req_hash: &str,
+    ) -> Option<serde_json::Value> {
+        None
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -213,10 +236,36 @@ impl Journal {
     /// Returns the chained BLAKE3 lane key immediately preceding `seq`, which is invariant
     /// across partial `parallel()` dense-prefix resumes.
     pub fn lane_key_before(&self, seq: u64) -> Blake3Hash {
-        seq.checked_sub(1)
-            .and_then(|prev| usize::try_from(prev).ok())
+        let Some(prev) = seq.checked_sub(1) else {
+            return self.root_lane_key;
+        };
+        if let Some(pending) = &self.pending_host_error
+            && pending.entry.seq == prev
+        {
+            return pending.next_lane_key;
+        }
+        usize::try_from(prev)
+            .ok()
             .and_then(|idx| self.entries.get(idx))
             .map_or(self.root_lane_key, |prev| prev.lane_key)
+    }
+
+    pub fn lookup_parallel_lane_outcome(&self, seq: u64, req_hash: &str) -> Option<serde_json::Value> {
+        self.sink
+            .as_ref()
+            .and_then(|sink| sink.lookup_parallel_lane_outcome(&self.run_id, seq, req_hash))
+    }
+
+    pub fn record_parallel_lane_outcome(
+        &mut self,
+        seq: u64,
+        req_hash: &str,
+        result: &serde_json::Value,
+    ) -> Result<(), JournalError> {
+        if let Some(sink) = self.sink.as_mut() {
+            sink.record_parallel_lane_outcome(&self.run_id, seq, req_hash, result)?;
+        }
+        Ok(())
     }
 
     pub fn entries(&self) -> &[JournalEntry] {
@@ -722,5 +771,41 @@ mod tests {
         let root = workflow_root_lane_key("wf-1");
         assert_ne!(parallel_lane_key(root, 0), parallel_lane_key(root, 1));
         assert_eq!(parallel_lane_key(root, 0), parallel_lane_key(root, 0));
+    }
+
+    #[test]
+    fn lane_key_before_includes_pending_host_error_for_parallel_resume() {
+        // F-08 / R17: Caught host error at seq 0 must feed seq 1's lane_key_before
+        // identically before and after flushing into entries[0].
+        let log = SharedReplayLog::new();
+        let mut journal = log.journal("run-caught-parallel").unwrap();
+        let h0 = request_hash("git_diff_since", &serde_json::json!({"base": "bad"}));
+        journal
+            .record(
+                0,
+                "git_diff_since",
+                h0,
+                serde_json::json!({ HOST_ERROR_KEY: "bad rev" }),
+            )
+            .unwrap();
+        let lane_while_pending = journal.lane_key_before(1);
+        let root = workflow_root_lane_key("run-caught-parallel");
+        assert_ne!(
+            lane_while_pending, root,
+            "lane_key_before(1) must use pending host error's lane key, not root"
+        );
+        let h1 = request_hash_with_lane(
+            "spawn_agent",
+            &serde_json::json!({"prompt": "a"}),
+            parallel_lane_key(lane_while_pending, 0),
+        );
+        journal
+            .record(1, "spawn_agent", h1, serde_json::json!({"ok": true}))
+            .unwrap();
+        let lane_after_flush = journal.lane_key_before(1);
+        assert_eq!(
+            lane_while_pending, lane_after_flush,
+            "lane_key_before(1) must be identical before and after flushing pending_host_error"
+        );
     }
 }

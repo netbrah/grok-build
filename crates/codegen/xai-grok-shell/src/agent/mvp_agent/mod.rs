@@ -776,6 +776,10 @@ pub struct MvpAgent {
     >,
     /// Shell-only presentation state; lifecycle lives in the channel actor.
     subagent_presentation: RefCell<crate::agent::subagent::SubagentPresentation>,
+    /// Shared per-team Layer 4A registry FIFO queues so `close_active_session` can perform a
+    /// bounded flush before retiring the parent `SessionStoreActor` (R36/F-35).
+    pub(crate) team_state_doc_queues:
+        RefCell<std::collections::HashMap<String, crate::agent::teams::TeamStateDocQueue>>,
     /// Shared subagent turn-sampling semaphore, cloned into every `SubagentSpawnContext`. LEADER-SAFE(shared).
     /// See [`crate::config::SubagentsConfig::resolve_sampling_limit`].
     subagent_sampling_semaphore: Arc<tokio::sync::Semaphore>,

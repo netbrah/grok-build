@@ -376,8 +376,11 @@ impl JsonlStorageAdapter {
             MAX_RESTORED_WORKFLOW_RUNS, MAX_WORKFLOW_ARGS_BYTES, MAX_WORKFLOW_MANIFEST_BYTES,
             WorkflowStateDoc, read_bounded_nofollow,
         };
-        let mut restored = Vec::new();
-        let mut seen_run_ids = std::collections::HashSet::new();
+        let mut restored_by_id: std::collections::BTreeMap<
+            String,
+            crate::session::workflow::store::RestoredWorkflowRun,
+        > = std::collections::BTreeMap::new();
+        let mut cleared_run_ids = std::collections::HashSet::new();
         let session_dir = self.session_dir(info);
         if let Ok(fold) = crate::session::storage::journal_v2::read_step_state(
             &session_dir,
@@ -387,7 +390,7 @@ impl JsonlStorageAdapter {
                 let Some(run_id) = doc_key.strip_prefix("workflow:") else {
                     continue;
                 };
-                if restored.len() >= MAX_RESTORED_WORKFLOW_RUNS {
+                if restored_by_id.len() >= MAX_RESTORED_WORKFLOW_RUNS {
                     break;
                 }
                 let doc_bytes = match &head.payload {
@@ -412,7 +415,8 @@ impl JsonlStorageAdapter {
                     continue;
                 }
                 if doc.cleared {
-                    seen_run_ids.insert(run_id.to_owned());
+                    cleared_run_ids.insert(run_id.to_owned());
+                    restored_by_id.remove(run_id);
                     continue;
                 }
                 let Ok(script_bytes) = crate::session::storage::journal_v2::read_cas_blob(
@@ -433,13 +437,15 @@ impl JsonlStorageAdapter {
                 let Ok(args) = serde_json::from_slice::<serde_json::Value>(&args_bytes) else {
                     continue;
                 };
-                seen_run_ids.insert(run_id.to_owned());
-                restored.push(crate::session::workflow::store::RestoredWorkflowRun {
-                    manifest: doc.manifest,
-                    script,
-                    args,
-                    effort: doc.effort,
-                });
+                restored_by_id.insert(
+                    run_id.to_owned(),
+                    crate::session::workflow::store::RestoredWorkflowRun {
+                        manifest: doc.manifest,
+                        script,
+                        args,
+                        effort: doc.effort,
+                    },
+                );
             }
         }
         let primary_workflows_dir = self.workflows_dir(info);
@@ -452,11 +458,11 @@ impl JsonlStorageAdapter {
         };
         match std::fs::symlink_metadata(&workflows_dir) {
             Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
-                return Ok(restored);
+                return Ok(restored_by_id.into_values().collect());
             }
             Ok(_) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Ok(restored);
+                return Ok(restored_by_id.into_values().collect());
             }
             Err(error) => return Err(error),
         };
@@ -476,20 +482,25 @@ impl JsonlStorageAdapter {
         }
         for entry in entries {
             let run_dir = entry.path();
-            if let Some(name) = run_dir.file_name().and_then(|n| n.to_str())
-                && seen_run_ids.contains(name)
-            {
+            let Some(name) = run_dir.file_name().and_then(|n| n.to_str()) else {
                 continue;
-            }
+            };
             let Ok(run_meta) = std::fs::symlink_metadata(&run_dir) else {
                 continue;
             };
             if run_meta.file_type().is_symlink() || !run_meta.is_dir() {
                 continue;
             }
+            // F-09/R13: Always honor the filesystem cleared tombstone even when an older
+            // StateDocUpdated entry is present in the journal fold.
             if std::fs::symlink_metadata(run_dir.join("cleared"))
                 .is_ok_and(|meta| meta.is_file() && !meta.file_type().is_symlink())
             {
+                cleared_run_ids.insert(name.to_owned());
+                restored_by_id.remove(name);
+                continue;
+            }
+            if cleared_run_ids.contains(name) {
                 continue;
             }
             let manifest_path = run_dir.join("state.json");
@@ -512,10 +523,16 @@ impl JsonlStorageAdapter {
                 1..=crate::session::workflow::store::WORKFLOW_RUN_MANIFEST_VERSION
             ) || crate::session::workflow::store::validate_run_id(&manifest.state.run_id)
                 .is_err()
-                || run_dir.file_name().and_then(|name| name.to_str())
-                    != Some(manifest.state.run_id.as_str())
+                || name != manifest.state.run_id.as_str()
             {
                 tracing::warn!(path = %manifest_path.display(), "skipping unsupported or mismatched workflow manifest");
+                continue;
+            }
+            // F-09/R13: When both StateDocUpdated and state.json exist, keep the manifest
+            // with the higher revision instead of letting stale StateDocUpdated win.
+            if let Some(existing) = restored_by_id.get(name)
+                && manifest.state.revision <= existing.manifest.state.revision
+            {
                 continue;
             }
             let script_path = crate::session::workflow::store::script_revision_path(
@@ -584,14 +601,17 @@ impl JsonlStorageAdapter {
                     continue;
                 }
             };
-            restored.push(crate::session::workflow::store::RestoredWorkflowRun {
-                manifest,
-                script,
-                args,
-                effort,
-            });
+            restored_by_id.insert(
+                name.to_owned(),
+                crate::session::workflow::store::RestoredWorkflowRun {
+                    manifest,
+                    script,
+                    args,
+                    effort,
+                },
+            );
         }
-        Ok(restored)
+        Ok(restored_by_id.into_values().collect())
     }
     pub(crate) async fn apply_summary_patch(
         &self,

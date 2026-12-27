@@ -168,7 +168,7 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
             source: wake_message_source,
             message_id: message_id.clone(),
         };
-        let parked = ParkedSpawnReadyMessage {
+        let mut parked = ParkedSpawnReadyMessage {
             subagent_id: subagent_id.clone(),
             sender_context,
             route,
@@ -183,6 +183,20 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
         let running = self.session_running_count(&wake_request.parent_session_id);
         match self.admission.admit(&wake_request, running, waits_in_slot) {
             AdmissionDecision::Start => {
+                // F-20/R38: Reserve team residency on completed-child wake before starting.
+                if wake_request.runtime_overrides.native_agent.is_some()
+                    && let Err(error) = self.admit_native_residency(&wake_request)
+                {
+                    tracing::warn!(
+                        subagent_id = %subagent_id,
+                        %error,
+                        "team residency admission refused completed-child wake"
+                    );
+                    if let Some(tx) = parked.respond_to.take() {
+                        let _ = tx.send(ActiveAgentMessageOutcome::NotActiveOrFinalizing);
+                    }
+                    return;
+                }
                 let completed =
                     self.completed
                         .remove(&subagent_id)

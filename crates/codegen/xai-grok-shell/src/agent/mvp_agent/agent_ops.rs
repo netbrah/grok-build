@@ -2529,6 +2529,7 @@ impl MvpAgent {
             subagent_presentation: RefCell::new(
                 crate::agent::subagent::SubagentPresentation::new(),
             ),
+            team_state_doc_queues: RefCell::new(std::collections::HashMap::new()),
             subagent_sampling_semaphore: Arc::new(
                 tokio::sync::Semaphore::new(cfg.subagents_sampling_limit),
             ),

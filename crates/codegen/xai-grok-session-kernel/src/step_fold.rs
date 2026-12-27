@@ -247,6 +247,7 @@ pub struct StepRecord {
     pub cancel_requested: bool,
     pub budget_lease: Option<BudgetLease>,
     pub lease_status: LeaseStatus,
+    pub args_digest: Blake3Hash,
     pub park_reason: Option<ParkReason>,
     pub wake_at_ms: Option<u64>,
     pub signal_keys: Vec<SignalKey>,
@@ -499,7 +500,7 @@ pub fn apply_step_frame(
             effect,
             replay,
             budget_lease,
-            args: _,
+            args,
         } => {
             if state.steps.contains_key(step_id) {
                 return Err(StepFoldError::DuplicateStepId);
@@ -584,6 +585,12 @@ pub fn apply_step_frame(
             } else {
                 LeaseStatus::None
             };
+            let args_digest = match args {
+                Payload::Inline(bytes) => *blake3::hash(bytes).as_bytes(),
+                Payload::Cas(reference) => blake3::Hash::from_hex(&reference.blake3)
+                    .map(|hash| *hash.as_bytes())
+                    .unwrap_or([0u8; 32]),
+            };
             state.steps.insert(
                 step_id.clone(),
                 StepRecord {
@@ -601,6 +608,7 @@ pub fn apply_step_frame(
                     cancel_requested: false,
                     budget_lease: budget_lease.clone(),
                     lease_status,
+                    args_digest,
                     park_reason: None,
                     wake_at_ms: None,
                     signal_keys: Vec::new(),

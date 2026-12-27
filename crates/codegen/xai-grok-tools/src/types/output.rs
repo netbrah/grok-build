@@ -906,7 +906,13 @@ impl ToolOutput {
                     }
                     lines.join("\n")
                 }
-                TaskOutputOutput::TaskNotFound(msg) => msg.to_owned(),
+                TaskOutputOutput::TaskNotFound(msg) => {
+                    if msg.contains(' ') {
+                        msg.to_owned()
+                    } else {
+                        format!("Worker {msg} not found.")
+                    }
+                }
                 TaskOutputOutput::MultiResult(mr) => {
                     let mut lines = vec![format!("=== Multi-wait ({}) ===", mr.mode)];
                     for r in &mr.results {

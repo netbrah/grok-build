@@ -119,6 +119,25 @@ fn is_terminal_wait_status(status: &str) -> bool {
     )
 }
 
+fn extract_not_found_task_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if !trimmed.contains(char::is_whitespace) {
+        return Some(trimmed.to_owned());
+    }
+    for prefix in ["Worker ", "Task "] {
+        if let Some(rest) = trimmed.strip_prefix(prefix)
+            && let Some(id) = rest.split_whitespace().next()
+            && !id.is_empty()
+        {
+            return Some(id.trim_end_matches('.').to_owned());
+        }
+    }
+    None
+}
+
 /// Ids that actually finished.
 /// A `timeout_ms` wait leaves running tasks non-terminal, so those ids must stay in the remembered set.
 /// `not_found` and `TaskNotFound` ids are gone; if they stayed remembered, later supersets would keep stripping new work against dead ids.
@@ -130,7 +149,7 @@ pub(super) fn finished_wait_ids(result: &ToolRunResult) -> Vec<String> {
             vec![res.task_id.clone()]
         }
         ToolsToolOutput::TaskOutput(TaskOutputOutput::TaskNotFound(id)) if !id.is_empty() => {
-            vec![id.clone()]
+            extract_not_found_task_id(id).into_iter().collect()
         }
         ToolsToolOutput::TaskOutput(TaskOutputOutput::MultiResult(multi)) => multi
             .results

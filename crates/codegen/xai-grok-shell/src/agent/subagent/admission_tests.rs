@@ -392,4 +392,9 @@ fn cold_revive_subset_rejects_mutated_team_contract_scope_role_or_topology() {
     let mut wrong_topology = original.clone();
     wrong_topology.topology_mode = Some("peer_mesh".into());
     assert!(!subset(&wrong_topology, &original));
+
+    // F-34: Team members must preserve exact depth on cold-revive (no depth bump).
+    let mut bumped_depth = original.clone();
+    bumped_depth.depth = original.depth + 1;
+    assert!(!subset(&bumped_depth, &original));
 }

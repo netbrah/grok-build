@@ -116,7 +116,9 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
         // on failure so rejected spawns leave no orphan lineage entry. Skip residency
         // admission/eviction when admission already rejected the spawn so an innocent
         // idle resident worker is never shut down for a rejected child.
-        let admit_residency = !matches!(admission, AdmissionDecision::Reject(_));
+        // F-32: Reserve residency ONLY when the spawn is actually starting immediately
+        // (queued spawns reserve residency on dequeue in `start_queued_within_capacity`).
+        let admit_residency = matches!(admission, AdmissionDecision::Start);
         if let Err(error) =
             self.register_native_spawn(&mut request, spawner_child_id.as_deref(), admit_residency)
         {

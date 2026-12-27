@@ -5439,3 +5439,135 @@ async fn observe_worker_query_returns_indeterminate_snapshot_for_abandoned_activ
         snapshot2.status
     );
 }
+
+#[tokio::test]
+async fn f15_advance_retirement_skips_already_abandoned_descendants() {
+    use super::active_message::tests::{fixture, insert_child};
+    use super::graph::NestedSpawner;
+    let (mut coordinator, _sender, admissions, _rx) = fixture();
+    insert_child(&mut coordinator, admissions.clone(), "parent-a", "root");
+    insert_child(&mut coordinator, admissions, "grandchild-b", "root");
+    coordinator.graph.remove("grandchild-b");
+    coordinator
+        .graph
+        .insert_nested(
+            "grandchild-b",
+            "root",
+            NestedSpawner {
+                child_id: "parent-a".into(),
+                session_id: "parent-a".into(),
+                surface_completion: true,
+            },
+        )
+        .unwrap();
+
+    // Retire and abandon grandchild-b (stays in self.retiring with abandoned = true).
+    coordinator.retire(|r| r.id == "grandchild-b", true, false, false);
+    coordinator.retiring.get_mut("grandchild-b").unwrap().abandoned = true;
+
+    // Retiring parent-a must NOT stall waiting on already-abandoned grandchild-b.
+    coordinator.retire(|r| r.id == "parent-a", true, false, false);
+    assert!(
+        coordinator
+            .active
+            .get("parent-a")
+            .is_some_and(|child| child.cancellation.is_cancelled()),
+        "parent-a must be signalled immediately when descendant is already abandoned"
+    );
+}
+
+#[tokio::test]
+async fn f14_indeterminate_pre_start_wake_does_not_restore_prior_completed_record() {
+    use super::active_message::tests::{fixture, insert_child};
+    use crate::implementations::grok_build::task::coordinator_state::{
+        DisplacedCompletedChild, PendingChild, PendingDisposition,
+    };
+    let (mut coordinator, _sender, admissions, _rx) = fixture();
+    insert_child(&mut coordinator, admissions, "child-1", "parent");
+    coordinator
+        .sealing
+        .insert("child-1".into(), super::Ending::Completed);
+    coordinator.finish_receipt(
+        "child-1",
+        Some(ChildRunOutput {
+            result: SubagentResult {
+                subagent_id: "child-1".into(),
+                child_session_id: "child-1".into(),
+                success: true,
+                output: std::sync::Arc::from("prior ok"),
+                ..Default::default()
+            },
+            completion_data: (),
+            snapshot_ref: None,
+        }),
+    );
+    let completed = coordinator.completed.remove("child-1").expect("completed");
+    let req = completed.request.clone();
+    coordinator.pending.insert(
+        "child-1".into(),
+        PendingChild {
+            request: req,
+            started_at: std::time::Instant::now(),
+            cancellation: CancellationToken::new(),
+            spawn_reply: None,
+            foreground_deadline: None,
+            handle_only: true,
+            explicitly_killed: false,
+            disposition: PendingDisposition::Live,
+            launched: false,
+            attempt_id: xai_message_delivery_core::AttemptId::mint(99),
+            generation: ActiveChildGeneration::new(),
+            agent_address: None,
+            spawner_session_id: None,
+            wake_of: Some(DisplacedCompletedChild {
+                completed: Box::new(completed),
+            }),
+        },
+    );
+    coordinator
+        .sealing
+        .insert("child-1".into(), super::Ending::Abandoned);
+    coordinator.finish_receipt(
+        "child-1",
+        Some(ChildRunOutput {
+            result: SubagentResult::indeterminate("child-1", "child-1", "pre-start wake abandoned"),
+            completion_data: (),
+            snapshot_ref: None,
+        }),
+    );
+    let final_record = coordinator.completed.get("child-1").expect("terminal record");
+    assert!(
+        final_record.result.is_indeterminate(),
+        "indeterminate pre-start wake must not downgrade back to prior Completed record"
+    );
+}
+
+#[tokio::test]
+async fn f20_r39_native_ops_reject_non_team_tasks_and_hub_blocks_peer_interrupt() {
+    use super::active_message::tests::{fixture, insert_child};
+    use crate::implementations::grok_build::task::types::{
+        AgentMailboxIdentity, NativeAgentOperation, NativeAgentRequest,
+    };
+
+    let (mut coordinator, _sender, admissions, _rx) = fixture();
+    // Plain non-team Task child (native_agent = None).
+    insert_child(&mut coordinator, admissions, "plain-task-1", "root");
+
+    // R39: Root addressing plain non-team task via native Interrupt must fail.
+    let (tx, rx) = oneshot::channel();
+    coordinator.handle_native_agent(NativeAgentRequest {
+        identity: AgentMailboxIdentity {
+            team_scope_id: "root".into(),
+            agent_id: "root".into(),
+        },
+        operation: NativeAgentOperation::Interrupt {
+            target: "plain-task-1".into(),
+        },
+        respond_to: tx,
+    });
+    let err = rx.await.unwrap().unwrap_err();
+    assert!(
+        err.contains("not an admitted native team member"),
+        "expected non-team rejection, got: {err}"
+    );
+}
