@@ -312,6 +312,15 @@ class WiretapTest(unittest.TestCase):
                      headers={"x-grok-session-id": "root"})
         self.assertEqual(self.origin.requests, [("POST", "/responses", body)])
 
+    def test_accept_encoding_is_forced_to_identity_upstream(self):
+        conn = self.start()
+        self.request(conn, "/responses", 200,
+                     headers={"Accept-Encoding": "gzip, br, deflate"})
+        sent = self.origin.headers_seen[-1]
+        self.assertEqual(sent.get_all("Accept-Encoding"), ["identity"])
+        captured = json.loads((self.capture / "req-001.json").read_text())
+        self.assertEqual(captured["headers"]["Accept-Encoding"], "gzip, br, deflate")
+
 
 if __name__ == "__main__":
     unittest.main()

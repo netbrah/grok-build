@@ -93,8 +93,8 @@ UPSTREAM_TIMEOUT = 960  # seconds; must outlast every case step deadline.
 # Mask both directions even when a child's key is unknown to the tap.
 ALWAYS_MASK = {"authorization", "x-api-key", "x-goog-api-key"}
 
-# Headers that must not be forwarded to the upstream (connection-scoped).
-NO_FORWARD = {"host", "content-length"}
+# Headers that must not be forwarded to the upstream (connection-scoped or encoding-negotiation).
+NO_FORWARD = {"host", "content-length", "accept-encoding"}
 
 # r3 §4.3.1 / r3a A6: the chain the product resolves for a row that declares
 # no credential (auth_method.rs:13-15, :30-34), first SET rung wins. The tap
@@ -659,6 +659,9 @@ class Handler(BaseHTTPRequestHandler):
         """Replace child credentials on mapped routes. A hand-run tap passes them through."""
         keep = {k: v for k, v in self.headers.items()
                 if k.lower() not in NO_FORWARD}
+        # _forward streams raw upstream bytes into FrameSplitter/redaction and
+        # strips Content-Encoding on relay, so upstream must send uncompressed text.
+        keep["Accept-Encoding"] = "identity"
         if route is None:
             return keep, None
         declared = str(route.get("credential_header") or "authorization").lower()
