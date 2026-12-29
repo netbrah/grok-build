@@ -70,6 +70,7 @@ impl ChatStateActor {
         );
 
         self.state.conversation.truncate(truncate_at);
+        self.state.native.unsettled_primary_commits.clear();
         self.state.prompt_texts.truncate(target_prompt_index);
         self.state.prompt_index = target_prompt_index;
         let base_estimate = super::state::estimate_conversation_tokens(&self.state.conversation);
@@ -78,6 +79,7 @@ impl ChatStateActor {
         self.state.estimate_at_last_response = base_estimate;
 
         self.state.native.loaded_pin = None; // kp-wedge item 1: a whole-file write
+        self.state.native.load_disk_baseline = None;
         self.persistence.replace_history(&self.state.conversation);
 
         self.send_event(ChatStateEvent::ConversationReset {

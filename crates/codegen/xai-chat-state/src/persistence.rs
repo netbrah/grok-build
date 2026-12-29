@@ -226,6 +226,15 @@ pub mod native {
         pub last_bound_requirement: Option<NativeHistoryRequirement>,
         /// Ids `ChatState::new` synthesized at load; the only ids the load-time cancel pass reads.
         pub load_repaired: Vec<String>,
+        /// Subset of `load_repaired` that `ChatState::new` newly synthesized in memory (not present
+        /// on disk at load). Distinguishes load-synthesized results from real tool results persisted
+        /// by an Inactive row that continued past a never-landed commit.
+        pub load_synthesized_tool_call_ids: std::collections::BTreeSet<String>,
+        /// When `ChatState::new` repaired the initial conversation in memory without writing to
+        /// disk, this records what `chat_history.jsonl` actually holds (initial items + any later
+        /// appends, plus the optional `LoadedHistoryPin`) so a compound rewrite's `before` matches
+        /// disk bytes. Cleared on any whole-file write or installed rewrite.
+        pub load_disk_baseline: Option<(Vec<ConversationItem>, Option<LoadedHistoryPin>)>,
         /// n17: the `Pending` primary keys found on disk at bootstrap (owner-less by construction:
         /// `leases` is empty then). Only this snapshot is ever rejected; it is never re-scanned.
         pub orphan_primaries: Vec<(String, u64, u64)>,
@@ -240,6 +249,10 @@ pub mod native {
         pub lineage: Option<String>,
         pub checkpoint: Option<Arc<NativeCheckpoint>>,
         pub unavailable: Option<NativeUnavailable>,
+        /// Monotonic count of transitions into native unavailability (both clearable and
+        /// known-bad). Allows owning-turn hold latches to observe that native continuity degraded
+        /// during the turn even after round 2's FIFO reload clears `unavailable = None`.
+        pub unavailable_epoch: u64,
         /// True only when `unavailable` was set from `None` by a clearable unknown-outcome
         /// failure (`Indeterminate`, see `is_clearable_io_reason`), never by a known-bad reason
         /// (including pre-publish `Persistence`) or post-ack install failure. Decouples disk
@@ -277,6 +290,60 @@ pub mod native {
         /// every whole-file write and every installed rewrite; checked against memory's prefix at
         /// use.
         pub loaded_pin: Option<LoadedHistoryPin>,
+        /// Committed primary resolutions whose persistence outcome failed or timed out after the
+        /// response's ordinary items were pushed into `state.conversation`. Kept until FIFO
+        /// settlement confirms whether the commit landed (`Committed`, discard) or did not
+        /// (`Rejected`, roll back the uncommitted ordinary slice).
+        pub unsettled_primary_commits: Vec<UnsettledPrimaryCommit>,
+        /// Set to `true` when `reconcile_rejected_primary_slices_from_disk` actually settled a
+        /// rollback of an uncommitted rejected primary slice. Used by shell spawn bring-up
+        /// (`GetBootstrapReconciledConversation`) so resumed sessions only sync from the actor
+        /// when bootstrap mutated disk, preserving load-time-only in-memory repairs from
+        /// `ChatState::new` on normal resumed sessions.
+        pub rejected_primary_slice_reconciled: bool,
+    }
+
+    /// Result of settling a `Committed` primary resolution behind the FIFO barrier.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum NativePrimaryCommitSettlement {
+        /// The primary commit landed on disk and is installed in memory (`primary_resolution == "Committed"`).
+        Committed,
+        /// No primary was expected or created for this response (clean non-Discovery response).
+        NoPrimary,
+        /// The primary commit did NOT land (`primary_resolution == "Rejected"` or absent), and any
+        /// pushed uncommitted response items have been reconciled out of conversation history.
+        NotCommitted,
+    }
+
+    /// Metadata for a `Rejected` primary record reconstructed purely from disk checkpoint state,
+    /// used at boot and reload to verify and roll back an uncommitted ordinary response slice.
+    #[derive(Debug, Clone)]
+    pub(crate) struct RejectedPrimarySliceCandidate {
+        pub request: String,
+        pub lease: u64,
+        pub history_start: u64,
+        pub ordinary_items: u64,
+        pub ordinary_digest: String,
+    }
+
+    /// Recomputes `NativePrimaryRecord::ordinary_digest` from per-item `history_boundary` digests.
+    pub(crate) fn ordinary_slice_digest(
+        item_digests: &[String],
+    ) -> Result<String, NativeUnavailable> {
+        Ok(digest(&encode_native(&item_digests, NATIVE_LEDGER_BYTES)?))
+    }
+
+    /// Metadata for a `Committed` primary resolution whose outcome was not confirmed on the initial
+    /// write, used to roll back the uncommitted ordinary response items if settlement confirms the
+    /// commit did not land.
+    #[derive(Debug, Clone)]
+    pub(crate) struct UnsettledPrimaryCommit {
+        pub request: String,
+        pub lease: u64,
+        pub attempt: u64,
+        pub history_start: u64,
+        pub ordinary_digests: Vec<String>,
+        pub tool_call_ids: Vec<String>,
     }
 
     /// Snapshot of an unacknowledged rewrite retained for C3 late-landing adoption (compound or plain).
@@ -741,6 +808,89 @@ pub mod native {
             let after = self.native_postimage(&request.items, &core)?.0;
             Ok((
                 core.decision.groups.iter().map(|group| group.action.clone()).collect(),
+                after,
+            ))
+        }
+
+        /// Like [`Self::owning_primary_plan`], also running `NativeFinalizationEvidence::checked_native_messages`
+        /// so any unlinked `ConversationItem::Discovery` in the post-image surfaces `InvalidHistory`.
+        #[cfg(test)]
+        pub(crate) fn owning_primary_plan_checked(
+            &self,
+            request: &xai_grok_sampling_types::ConversationRequest,
+            route: &xai_grok_sampling_types::conversation::projection::TargetRoute,
+            domain: &NativeReplayDomain,
+        ) -> Result<
+            (
+                Vec<xai_grok_sampling_types::conversation::projection::NativeHistoryAction>,
+                Vec<ConversationItem>,
+            ),
+            String,
+        > {
+            let pending = native_pending_context(&self.source, &self.ledger, &request.items);
+            let core = self
+                .core_for_request(request, route, domain, &pending)
+                .map_err(|reason| format!("core:{reason:?}"))?;
+            let after = self
+                .native_postimage(&request.items, &core)
+                .map_err(|reason| format!("postimage:{reason:?}"))?
+                .0;
+            let admission = xai_grok_sampling_types::SearchAdmission::for_row(
+                true,
+                &[] as &[xai_grok_sampling_types::ToolSpec],
+            );
+            let mut projected = xai_grok_sampling_types::ConversationRequest {
+                items: after.clone(),
+                model: Some(domain.model.clone()),
+                max_output_tokens: Some(4096),
+                search_admission: Some(admission),
+                ..Default::default()
+            };
+            projected.native_history = Some(
+                xai_grok_sampling_types::request_validation::NativeHistoryRequest::new(
+                    NativeHistoryRequestContext::captured(
+                        NativeHistoryRequirement::Selected,
+                        NativeHistoryCapture {
+                            history: self.record.history_boundary.clone(),
+                            history_revision: 0,
+                            lineage: self.record.lineage.clone(),
+                            native_generation: self.record.generation,
+                            high_water: self.record.high_water,
+                            projection_revision: 0,
+                            strict_append_sequence: 0,
+                            binding_generation: 0,
+                            install_generation: 0,
+                            issued_request: "checked-plan".into(),
+                            target: domain.clone(),
+                            execution: NativeHistoryExecution::Server,
+                            original_admission: admission,
+                            versions: NativeHistoryVersions {
+                                schema: self.record.schema_version,
+                                policy: self.record.policy_revision,
+                                projection: 1,
+                                reader: self.record.reader_floor,
+                                limits: self.record.limits_revision,
+                            },
+                        },
+                        NativeHistoryWriteAuthority::SendOnly,
+                    ),
+                    None,
+                ),
+            );
+            let body_bytes = serde_json::to_vec(
+                &xai_grok_sampling_types::build_messages_request(&projected),
+            )
+            .map_err(|_| "encode".to_string())?;
+            let carrier = NativeFinalCarrier::capture(body_bytes.into())
+                .map_err(|reason| format!("carrier:{reason:?}"))?;
+            NativeFinalizationEvidence::checked_native_messages(&projected, &core, carrier)
+                .map_err(|refusal| format!("plan:{refusal:?}"))?;
+            Ok((
+                core.decision
+                    .groups
+                    .iter()
+                    .map(|group| group.action.clone())
+                    .collect(),
                 after,
             ))
         }
@@ -2374,6 +2524,17 @@ pub mod native {
         pub publication: NativePrimaryPublication,
         pub primary_pending: Option<NativePrimaryPending>,
         pub primary_decision: Option<NativePrimaryDecision>,
+        pub capture_failure: Option<NativeUnavailable>,
+        /// Staged metadata for a failed/timed-out `Committed` resolve on this lease. Remains
+        /// passive on `Inactive` rows and is promoted into `NativeActorState.unsettled_primary_commits`
+        /// only when a `Selected` turn invokes `settle_native_primary_commit`.
+        pub unsettled_primary_commit: Option<UnsettledPrimaryCommit>,
+        /// Set when `resolve_native_primary(Committed)` was invoked on this lease and failed
+        /// without a `primary_pending` (e.g. an `Inactive` turn whose capture write timed out
+        /// before `record_response_items` and `PushToolResult`). Protects that in-process
+        /// `Inactive` turn during `!selected` reloads until `PushToolResult` arrives, and is
+        /// cleared when a `Selected` turn settles or rolls back the slice.
+        pub passive_commit_attempted: bool,
         pub origin: Option<serde_json::Value>,
         pub receipt: Option<String>,
     }
@@ -2432,6 +2593,12 @@ pub mod native {
         }
         pub(crate) fn occurrence(&self) -> u64 {
             self.record.occurrence
+        }
+        pub(crate) fn history_start(&self) -> u64 {
+            self.history_start
+        }
+        pub(crate) fn ordinary_digests(&self) -> &[String] {
+            &self.ordinary_digests
         }
     }
 
@@ -3963,6 +4130,76 @@ pub mod native {
                         .collect()
                 })
                 .unwrap_or_default()
+        }
+
+        /// Returns the `primary_resolution` (`"Pending"`, `"Committed"`, or `"Rejected"`) for the
+        /// primary record matching `(request, lease)` (and `attempt` when specified), if any.
+        pub(crate) fn primary_resolution_for(
+            &self,
+            request: &str,
+            lease: u64,
+            attempt: Option<u64>,
+        ) -> Result<Option<String>, NativeUnavailable> {
+            let mut matching = primary_records(&self.ledger)?
+                .into_iter()
+                .map(|(_, record)| record)
+                .filter(|record| {
+                    record.request == request
+                        && record.lease == lease
+                        && attempt.is_none_or(|a| record.attempt == a)
+                });
+            let Some(first) = matching.next() else {
+                return Ok(None);
+            };
+            if matching.next().is_some() {
+                return Err(NativeUnavailable::ConflictingObservation);
+            }
+            Ok(Some(first.primary_resolution))
+        }
+
+        /// Returns every `Rejected` primary record on disk that has no committed `view_item` link
+        /// for its occurrence and carries `ordinary_items > 0`, paired with its capture-time
+        /// `history_start` from `source.ordered_blocks[block_start].coordinates.item` (falling back
+        /// to `record.history_boundary.items` only when the response has zero recorded blocks).
+        pub(crate) fn rejected_primary_slice_candidates(
+            &self,
+        ) -> Result<Vec<RejectedPrimarySliceCandidate>, NativeUnavailable> {
+            let records = primary_records(&self.ledger)?;
+            let mut out = Vec::new();
+            for (_, record) in records {
+                if record.primary_resolution != "Rejected" || record.ordinary_items == 0 {
+                    continue;
+                }
+                let has_committed_link = self.ledger.accounting.iter().any(|link| {
+                    link.source.response == record.occurrence && link.view_item.is_some()
+                });
+                if has_committed_link {
+                    continue;
+                }
+                let history_start = self
+                    .source
+                    .responses
+                    .get(record.occurrence as usize)
+                    .and_then(|response| {
+                        if response.block_end > response.block_start {
+                            self.source
+                                .ordered_blocks
+                                .get(response.block_start as usize)
+                                .map(|block| block.coordinates.item)
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(self.record.history_boundary.items);
+                out.push(RejectedPrimarySliceCandidate {
+                    request: record.request,
+                    lease: record.lease,
+                    history_start,
+                    ordinary_items: record.ordinary_items,
+                    ordinary_digest: record.ordinary_digest,
+                });
+            }
+            Ok(out)
         }
 
         /// n17 boot pass (apex HANDOFF-apex-n17-pending.md@bce1e73): resolve an owner-less

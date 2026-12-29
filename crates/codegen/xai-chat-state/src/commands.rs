@@ -502,6 +502,13 @@ pub enum ChatStateCommand {
         reply: oneshot::Sender<Vec<ConversationItem>>,
     },
 
+    /// Return `Some(conversation)` only when bootstrap reconciled and rolled back an
+    /// uncommitted rejected primary slice, and `None` otherwise so resumed spawn bring-up
+    /// does not persist load-time-only in-memory repairs from `ChatState::new`.
+    GetBootstrapReconciledConversation {
+        reply: oneshot::Sender<Option<Vec<ConversationItem>>>,
+    },
+
     /// Get current prompt index.
     GetPromptIndex { reply: oneshot::Sender<usize> },
 
@@ -630,6 +637,26 @@ pub enum ChatStateCommand {
             >,
         >,
     },
+    NativePrimaryCaptureStatus {
+        lease: xai_grok_sampling_types::conversation::native_search_history::NativeCaptureLease,
+        expects_primary: bool,
+        reply: oneshot::Sender<
+            Result<
+                (),
+                xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+            >,
+        >,
+    },
+    SettleNativePrimaryCommit {
+        lease: xai_grok_sampling_types::conversation::native_search_history::NativeCaptureLease,
+        expects_primary: bool,
+        reply: oneshot::Sender<
+            Result<
+                crate::persistence::native::NativePrimaryCommitSettlement,
+                xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+            >,
+        >,
+    },
     ReadNativeHistory {
         reply: oneshot::Sender<
             Result<
@@ -637,6 +664,15 @@ pub enum ChatStateCommand {
                 xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
             >,
         >,
+    },
+    ReadNativeHistoryWithEpoch {
+        reply: oneshot::Sender<(
+            Result<
+                crate::persistence::native::NativeRead,
+                xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+            >,
+            u64,
+        )>,
     },
     /// Read the checkpoint from disk and install it when one is present.
     /// `Ok(false)` means the read succeeded and disk has no checkpoint.
@@ -845,6 +881,9 @@ mod tests {
         // Queries
         let (tx, _rx) = oneshot::channel();
         let _ = ChatStateCommand::GetConversation { reply: tx };
+
+        let (tx, _rx) = oneshot::channel();
+        let _ = ChatStateCommand::GetBootstrapReconciledConversation { reply: tx };
 
         let (tx, _rx) = oneshot::channel();
         let _ = ChatStateCommand::GetPromptIndex { reply: tx };

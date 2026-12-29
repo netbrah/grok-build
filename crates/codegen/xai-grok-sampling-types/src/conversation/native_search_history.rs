@@ -912,14 +912,90 @@ pub fn native_cancelled_results_tail(
     results > 0
 }
 
+fn response_is_committed(occ: u64, source: &NativeSource, ledger: &NativeLedger) -> bool {
+    if ledger.transitions.iter().any(|value| {
+        value.get("primary_resolution").and_then(Value::as_str) == Some("Committed")
+            && value.get("occurrence").and_then(Value::as_u64) == Some(occ)
+    }) {
+        return true;
+    }
+    if ledger
+        .accounting
+        .iter()
+        .any(|link| link.view_item.is_some() && link.source.response == occ)
+    {
+        return true;
+    }
+    source.responses.iter().any(|boundary| {
+        if !(boundary.occurrence == occ
+            && boundary.status == NativeResponseStatus::Accepted
+            && boundary.stream_complete)
+        {
+            return false;
+        }
+        let non_committed_transition = ledger.transitions.iter().any(|value| {
+            value.get("occurrence").and_then(Value::as_u64) == Some(occ)
+                && value
+                    .get("primary_resolution")
+                    .and_then(Value::as_str)
+                    .is_some_and(|res| res != "Committed")
+        });
+        if non_committed_transition {
+            return false;
+        }
+        !ledger
+            .lifecycle
+            .terminal
+            .contains_key(&format!("{}:{}", boundary.request, boundary.attempt))
+    })
+}
+
+fn has_committed_response_after(
+    earlier: u64,
+    source: &NativeSource,
+    ledger: &NativeLedger,
+) -> bool {
+    if ledger.transitions.iter().any(|value| {
+        value
+            .get("primary_resolution")
+            .and_then(Value::as_str)
+            == Some("Committed")
+            && value
+                .get("occurrence")
+                .and_then(Value::as_u64)
+                .is_some_and(|occ| occ > earlier)
+    }) {
+        return true;
+    }
+    if ledger
+        .accounting
+        .iter()
+        .any(|link| link.view_item.is_some() && link.source.response > earlier)
+    {
+        return true;
+    }
+    source.responses.iter().any(|boundary| {
+        boundary.occurrence > earlier
+            && response_is_committed(boundary.occurrence, source, ledger)
+    })
+}
+
 /// n17 q5 option (ii), widened A (apex HANDOFF-apex-n17-pending.md@bce1e73, formal Q5Wedge
-/// v3@663efc6): a `Results` tail may cross an abandoned, terminal group when no `tool_result`
-/// id has a ledger waiting entry from `response` or an older response, so each id answers a
-/// newer captured response or an uncaptured round, never g's own response. One message, no
-/// client outputs, at least one result, every other part text. An empty id has no entry by
-/// construction and could answer g's own response, so it refuses (formal 663efc6 §2).
+/// v3@663efc6, conservative LaterResultsTail guard): a `Results` tail may cross an abandoned,
+/// terminal group when no `tool_result` id has a ledger waiting entry from `response` itself OR
+/// resolves to a response with any strictly later committed response (whether before `response`,
+/// `response` itself when committed-then-cancelled, or after `response`), and all `tool_result` ids
+/// in the tail resolve uniformly (all to the same captured response occurrence, or all uncaptured).
+/// Thus each id answers either the newest live/committed response after `response`, an uncaptured
+/// round, or the newest committed response below `response` exposed at the tail after rolling back
+/// uncommitted rejected responses — never g's own response and never a stale earlier response
+/// across any later committed response. Any earlier pending group enforces its own check
+/// independently. One message, no client outputs, at least one result, every other part text. An
+/// empty id has no entry by construction and could answer g's own response, so it refuses
+/// (formal 663efc6 §2).
 pub fn native_later_results_tail(
     response: u64,
+    source: &NativeSource,
     ledger: &NativeLedger,
     next: &NativeNextInput,
 ) -> bool {
@@ -933,22 +1009,70 @@ pub fn native_later_results_tail(
     if !client_outputs.is_empty() || messages.len() != 1 {
         return false;
     }
-    let Some(parts) = messages[0].get("content").and_then(Value::as_array) else {
+    let Some(parts) = messages
+        .first()
+        .and_then(|message| message.get("content"))
+        .and_then(Value::as_array)
+    else {
         return false;
     };
     let mut results = 0usize;
+    let mut tail_response: Option<Option<u64>> = None;
     for part in parts {
         match part.get("type").and_then(Value::as_str) {
             Some("tool_result") => {
                 let Some(id) = part.get("tool_use_id").and_then(Value::as_str) else {
                     return false;
                 };
-                if id.is_empty()
-                    || ledger.lifecycle.waiting_clients.iter().any(|client| {
-                        client.client_id == id && client.source.response <= response
-                    })
-                {
+                if id.is_empty() {
                     return false;
+                }
+                let mut newest_live_after: Option<u64> = None;
+                let mut newest_live_before: Option<u64> = None;
+                let mut newest_any_before: Option<u64> = None;
+                for client in &ledger.lifecycle.waiting_clients {
+                    if client.client_id != id {
+                        continue;
+                    }
+                    let occ = client.source.response;
+                    if occ == response {
+                        return false;
+                    }
+                    let live_or_committed =
+                        client.delivery == "Waiting" || response_is_committed(occ, source, ledger);
+                    if occ > response {
+                        if live_or_committed {
+                            newest_live_after =
+                                Some(newest_live_after.map_or(occ, |prev| prev.max(occ)));
+                        }
+                    } else {
+                        newest_any_before =
+                            Some(newest_any_before.map_or(occ, |prev| prev.max(occ)));
+                        if live_or_committed {
+                            newest_live_before =
+                                Some(newest_live_before.map_or(occ, |prev| prev.max(occ)));
+                        }
+                    }
+                }
+                let resolved_response = if let Some(after) = newest_live_after {
+                    if has_committed_response_after(after, source, ledger) {
+                        return false;
+                    }
+                    Some(after)
+                } else if let Some(earlier) = newest_live_before.or(newest_any_before) {
+                    if has_committed_response_after(earlier, source, ledger) {
+                        return false;
+                    }
+                    Some(earlier)
+                } else {
+                    None
+                };
+                if let Some(prev) = tail_response {
+                    if prev != resolved_response {
+                        return false;
+                    }
+                } else {
+                    tail_response = Some(resolved_response);
                 }
                 results += 1;
             }
@@ -986,7 +1110,7 @@ pub(super) fn native_pending_action(
                     ledger,
                     &context.next,
                 )
-                || native_later_results_tail(call.0.response, ledger, &context.next))
+                || native_later_results_tail(call.0.response, source, ledger, &context.next))
         {
             Ok((NativeHistoryAction::OmitSendOnly, Vec::new()))
         } else {
@@ -9939,6 +10063,726 @@ mod tests {
         let mut unterminated = newer.clone();
         unterminated.lifecycle.terminal.clear();
         refused("abandoned without a terminal marker", &unterminated, &results(vec![result("toolu_newer")]));
+    }
+
+    /// Finding 2 review item 4: rolling back an unclosed `LivePending` Request 2 (`response = 1`,
+    /// C4-rejected to `AbandonedPending` + terminal) above an earlier committed Request 1
+    /// (`response = 0`, `Assistant(c1) + ToolResult(c1)`) exposes `[ToolResult(c1), User2]` as a
+    /// `Results` tail referencing `response = 0 < 1`. That id belongs to Request 1, never Request
+    /// 2's own response, so Request 2's abandoned group must omit (`OmitSendOnly`) while still
+    /// refusing any id from Request 2's own response, mixed earlier+own tails, non-abandoned
+    /// `LivePending` groups, and unterminated abandoned groups.
+    #[test]
+    fn abandoned_terminal_admits_earlier_committed_response_results_tail_after_rollback() {
+        use crate::conversation::projection::NativeHistoryAction;
+        let call = json!({"type":"server_tool_use","id":"srvtoolu_req2","name":"tool_search_tool_regex","input":{}});
+        let item = super::super::tool_search::ToolSearchItem::from_wire(call).unwrap();
+        let shape = native_item_shape(&item, NativeIdAuthorship::Provider).unwrap();
+        let coordinate = NativeSourceCoordinate {
+            lineage: "r4".into(),
+            producing_binding: "req-2".into(),
+            turn: 1,
+            item: 4,
+            response: 1,
+            block: 0,
+            submember: None,
+            occurrence: 3,
+        };
+        let make_group = |state_str: &str, state: NativeGroupState| NativeValidatedGroup {
+            record: NativeGroupRecord {
+                key: "req2-group".into(),
+                family: "Messages".into(),
+                execution: "server".into(),
+                origin_ref: NativeBlobRef {
+                    kind: "producing_binding".into(),
+                    byte_len: 2,
+                    digest: "ab".into(),
+                },
+                validated_join: None,
+                keyless_server_fifo: false,
+                members: vec![coordinate.clone()],
+                duplicate_observations: Vec::new(),
+                state: state_str.into(),
+            },
+            state,
+            primary: vec![(coordinate.clone(), item.clone(), shape.clone())],
+            accepted: true,
+        };
+        let abandoned_group = make_group("AbandonedPending", NativeGroupState::AbandonedPending);
+        let live_group = make_group("LivePending", NativeGroupState::LivePending);
+        let source = NativeSource {
+            schema_version: 2,
+            lineage: "r4".into(),
+            source_revision: 1,
+            producing_bindings: Vec::new(),
+            responses: vec![
+                NativeResponseBoundary {
+                    occurrence: 0,
+                    request: "req-1".into(),
+                    lease: 1,
+                    attempt: 1,
+                    continuation: 0,
+                    provider_response_id: None,
+                    source_stop_reason: Some("tool_use".into()),
+                    block_start: 0,
+                    block_end: 3,
+                    stream_complete: true,
+                    status: NativeResponseStatus::Accepted,
+                },
+                NativeResponseBoundary {
+                    occurrence: 1,
+                    request: "req-2".into(),
+                    lease: 2,
+                    attempt: 1,
+                    continuation: 0,
+                    provider_response_id: None,
+                    source_stop_reason: Some("tool_use".into()),
+                    block_start: 3,
+                    block_end: 5,
+                    stream_complete: true,
+                    status: NativeResponseStatus::Accepted,
+                },
+            ],
+            ordered_blocks: Vec::new(),
+            eligible_snapshots: Vec::new(),
+            older_sources: Vec::new(),
+        };
+        let waiting = |client: &str, response: u64, binding: &str, delivery: &str| NativeWaitingClient {
+            client_id: client.into(),
+            source: NativeSourceCoordinate {
+                lineage: "r4".into(),
+                producing_binding: binding.into(),
+                turn: 1,
+                item: 0,
+                response,
+                block: 1,
+                submember: None,
+                occurrence: response,
+            },
+            result: None,
+            delivery: delivery.into(),
+        };
+        let mut ledger = NativeLedger::default();
+        ledger.lifecycle.terminal.insert(
+            "req-2:1".into(),
+            NativeTerminalMarker {
+                outcome: NativeUnavailable::Cancelled,
+                last_accepted_response: Some(1),
+                observed_bytes: 1,
+                failed_block: None,
+            },
+        );
+        // Request 1 (response 0, earlier committed response) still has its Waiting entry in the
+        // ledger (deliveries are never removed after ToolResult is pushed).
+        ledger
+            .lifecycle
+            .waiting_clients
+            .push(waiting("toolu_req1", 0, "req-1", "Waiting"));
+        // Request 2 (response 1, abandoned) had its client call marked Unavailable on reject.
+        ledger
+            .lifecycle
+            .waiting_clients
+            .push(waiting("toolu_req2", 1, "req-2", "Unavailable"));
+
+        let results = |parts: Vec<Value>| NativePendingContext {
+            live_binding: None,
+            next: NativeNextInput::Results {
+                messages: vec![json!({"role": "user", "content": parts})],
+                client_outputs: Vec::new(),
+            },
+        };
+        let r1 = json!({"type":"tool_result","tool_use_id":"toolu_req1","content":"ok"});
+        let r2 = json!({"type":"tool_result","tool_use_id":"toolu_req2","content":"cancelled"});
+        let prompt = json!({"type":"text","text":"follow up"});
+
+        // Earlier committed response's ToolResult (+ User2 text, or alone) must OmitSendOnly.
+        let with_text = native_pending_action(
+            &abandoned_group,
+            &source,
+            &ledger,
+            &results(vec![r1.clone(), prompt.clone()]),
+        );
+        assert!(
+            matches!(with_text, Ok((NativeHistoryAction::OmitSendOnly, ref ids)) if ids.is_empty()),
+            "earlier committed response result + user text must OmitSendOnly, got {with_text:?}"
+        );
+        let result_only = native_pending_action(
+            &abandoned_group,
+            &source,
+            &ledger,
+            &results(vec![r1.clone()]),
+        );
+        assert!(
+            matches!(result_only, Ok((NativeHistoryAction::OmitSendOnly, ref ids)) if ids.is_empty()),
+            "earlier committed response result alone must OmitSendOnly, got {result_only:?}"
+        );
+
+        // Genuine Incomplete checks MUST remain refused:
+        // 1. Mixed earlier + Request 2's own id.
+        let mixed = native_pending_action(
+            &abandoned_group,
+            &source,
+            &ledger,
+            &results(vec![r1.clone(), r2.clone()]),
+        );
+        assert_eq!(
+            mixed.err(),
+            Some(NativeUnavailable::Incomplete),
+            "mixed earlier + own id must stay Err(Incomplete)"
+        );
+        // 2. Request 2's own Waiting id.
+        let mut own_waiting = ledger.clone();
+        own_waiting
+            .lifecycle
+            .waiting_clients
+            .push(waiting("toolu_req2_live", 1, "req-2", "Waiting"));
+        let own_refused = native_pending_action(
+            &abandoned_group,
+            &source,
+            &own_waiting,
+            &results(vec![json!({"type":"tool_result","tool_use_id":"toolu_req2_live","content":"ok"})]),
+        );
+        assert_eq!(
+            own_refused.err(),
+            Some(NativeUnavailable::Incomplete),
+            "own Waiting id must stay Err(Incomplete)"
+        );
+        // 3. Duplicate client id appearing in BOTH response 0 and response 1 (own response).
+        let mut dup_id = ledger.clone();
+        dup_id
+            .lifecycle
+            .waiting_clients
+            .push(waiting("toolu_req1", 1, "req-2", "Waiting"));
+        let dup_refused = native_pending_action(
+            &abandoned_group,
+            &source,
+            &dup_id,
+            &results(vec![r1.clone(), prompt.clone()]),
+        );
+        assert_eq!(
+            dup_refused.err(),
+            Some(NativeUnavailable::Incomplete),
+            "client id also present on g's own response must stay Err(Incomplete)"
+        );
+        // 4. Genuine LivePending (not abandoned) group still refuses.
+        let mut live_ledger = ledger.clone();
+        live_ledger.lifecycle.terminal.clear();
+        let live_refused = native_pending_action(
+            &live_group,
+            &source,
+            &live_ledger,
+            &results(vec![r1.clone(), prompt.clone()]),
+        );
+        assert_eq!(
+            live_refused.err(),
+            Some(NativeUnavailable::Incomplete),
+            "genuine LivePending group must stay Err(Incomplete)"
+        );
+        // 5. AbandonedPending without terminal marker still refuses.
+        let unterminated = native_pending_action(
+            &abandoned_group,
+            &source,
+            &live_ledger,
+            &results(vec![r1, prompt]),
+        );
+        assert_eq!(
+            unterminated.err(),
+            Some(NativeUnavailable::Incomplete),
+            "unterminated AbandonedPending group must stay Err(Incomplete)"
+        );
+    }
+
+    /// Formal low finding #2 (LaterResultsTail): `native_later_results_tail` admits a waiting
+    /// client from an earlier response `r0 < g` ONLY when there is no committed response strictly
+    /// between `r0` and `g`, and fails closed (`Err(Incomplete)`) across any intervening committed
+    /// response `r1` (`r0 < r1 < g`), preventing stale `ToolResult(c0)` after `r1`.
+    #[test]
+    fn abandoned_terminal_refuses_stale_earlier_result_across_intervening_committed_response() {
+        use crate::conversation::projection::NativeHistoryAction;
+        let call = json!({"type":"server_tool_use","id":"srvtoolu_abandoned","name":"tool_search_tool_regex","input":{}});
+        let item = super::super::tool_search::ToolSearchItem::from_wire(call).unwrap();
+        let shape = native_item_shape(&item, NativeIdAuthorship::Provider).unwrap();
+        let make_abandoned_group = |response: u64, binding: &str| {
+            let coordinate = NativeSourceCoordinate {
+                lineage: "lrt".into(),
+                producing_binding: binding.into(),
+                turn: 1,
+                item: 4,
+                response,
+                block: 0,
+                submember: None,
+                occurrence: response,
+            };
+            NativeValidatedGroup {
+                record: NativeGroupRecord {
+                    key: format!("{binding}-group"),
+                    family: "Messages".into(),
+                    execution: "server".into(),
+                    origin_ref: NativeBlobRef {
+                        kind: "producing_binding".into(),
+                        byte_len: 2,
+                        digest: "ab".into(),
+                    },
+                    validated_join: None,
+                    keyless_server_fifo: false,
+                    members: vec![coordinate.clone()],
+                    duplicate_observations: Vec::new(),
+                    state: "AbandonedPending".into(),
+                },
+                state: NativeGroupState::AbandonedPending,
+                primary: vec![(coordinate, item.clone(), shape.clone())],
+                accepted: true,
+            }
+        };
+        let boundary = |occ: u64, req: &str| NativeResponseBoundary {
+            occurrence: occ,
+            request: req.into(),
+            lease: occ + 1,
+            attempt: 1,
+            continuation: 0,
+            provider_response_id: None,
+            source_stop_reason: Some("tool_use".into()),
+            block_start: occ * 2,
+            block_end: occ * 2 + 2,
+            stream_complete: true,
+            status: NativeResponseStatus::Accepted,
+        };
+        let waiting = |client: &str, response: u64, binding: &str, delivery: &str| NativeWaitingClient {
+            client_id: client.into(),
+            source: NativeSourceCoordinate {
+                lineage: "lrt".into(),
+                producing_binding: binding.into(),
+                turn: 1,
+                item: 0,
+                response,
+                block: 1,
+                submember: None,
+                occurrence: response,
+            },
+            result: None,
+            delivery: delivery.into(),
+        };
+        let results = |ids: &[&str]| NativePendingContext {
+            live_binding: None,
+            next: NativeNextInput::Results {
+                messages: vec![json!({
+                    "role": "user",
+                    "content": ids.iter().map(|id| json!({"type":"tool_result","tool_use_id":id,"content":"ok"})).collect::<Vec<_>>()
+                })],
+                client_outputs: Vec::new(),
+            },
+        };
+
+        // Case 1: r0 committed, r1 abandoned+terminal, tail [ToolResult(c0)] -> Ok(OmitSendOnly).
+        let source_01 = NativeSource {
+            schema_version: 2,
+            lineage: "lrt".into(),
+            source_revision: 1,
+            producing_bindings: Vec::new(),
+            responses: vec![boundary(0, "req-0"), boundary(1, "req-1")],
+            ordered_blocks: Vec::new(),
+            eligible_snapshots: Vec::new(),
+            older_sources: Vec::new(),
+        };
+        let mut ledger_01 = NativeLedger::default();
+        ledger_01.transitions.push(json!({
+            "primary_resolution": "Committed",
+            "request": "req-0",
+            "lease": 1,
+            "attempt": 1,
+            "occurrence": 0
+        }));
+        ledger_01.transitions.push(json!({
+            "primary_resolution": "Rejected",
+            "request": "req-1",
+            "lease": 2,
+            "attempt": 1,
+            "occurrence": 1
+        }));
+        ledger_01.lifecycle.terminal.insert(
+            "req-1:1".into(),
+            NativeTerminalMarker {
+                outcome: NativeUnavailable::Cancelled,
+                last_accepted_response: Some(1),
+                observed_bytes: 1,
+                failed_block: None,
+            },
+        );
+        ledger_01
+            .lifecycle
+            .waiting_clients
+            .push(waiting("c0", 0, "req-0", "Waiting"));
+        ledger_01
+            .lifecycle
+            .waiting_clients
+            .push(waiting("c1", 1, "req-1", "Unavailable"));
+        let g1 = make_abandoned_group(1, "req-1");
+        let ok_r0_before_r1 =
+            native_pending_action(&g1, &source_01, &ledger_01, &results(&["c0"]));
+        assert!(
+            matches!(ok_r0_before_r1, Ok((NativeHistoryAction::OmitSendOnly, ref ids)) if ids.is_empty()),
+            "r0 committed, r1 abandoned+terminal, tail [ToolResult(c0)] must OmitSendOnly, got {ok_r0_before_r1:?}"
+        );
+
+        // Case 2: r0 committed, r1 committed, r2 abandoned+terminal, tail [ToolResult(c0)] -> Err(Incomplete).
+        let source_012 = NativeSource {
+            schema_version: 2,
+            lineage: "lrt".into(),
+            source_revision: 1,
+            producing_bindings: Vec::new(),
+            responses: vec![
+                boundary(0, "req-0"),
+                boundary(1, "req-1"),
+                boundary(2, "req-2"),
+            ],
+            ordered_blocks: Vec::new(),
+            eligible_snapshots: Vec::new(),
+            older_sources: Vec::new(),
+        };
+        let mut ledger_012 = NativeLedger::default();
+        ledger_012.transitions.push(json!({
+            "primary_resolution": "Committed",
+            "request": "req-0",
+            "lease": 1,
+            "attempt": 1,
+            "occurrence": 0
+        }));
+        ledger_012.transitions.push(json!({
+            "primary_resolution": "Committed",
+            "request": "req-1",
+            "lease": 2,
+            "attempt": 1,
+            "occurrence": 1
+        }));
+        ledger_012.transitions.push(json!({
+            "primary_resolution": "Rejected",
+            "request": "req-2",
+            "lease": 3,
+            "attempt": 1,
+            "occurrence": 2
+        }));
+        ledger_012.lifecycle.terminal.insert(
+            "req-2:1".into(),
+            NativeTerminalMarker {
+                outcome: NativeUnavailable::Cancelled,
+                last_accepted_response: Some(2),
+                observed_bytes: 1,
+                failed_block: None,
+            },
+        );
+        ledger_012
+            .lifecycle
+            .waiting_clients
+            .push(waiting("c0", 0, "req-0", "Waiting"));
+        ledger_012
+            .lifecycle
+            .waiting_clients
+            .push(waiting("c1", 1, "req-1", "Waiting"));
+        ledger_012
+            .lifecycle
+            .waiting_clients
+            .push(waiting("c2", 2, "req-2", "Unavailable"));
+        let g2 = make_abandoned_group(2, "req-2");
+
+        // Stale c0 across committed r1 MUST refuse with Err(Incomplete).
+        let stale_c0 = native_pending_action(&g2, &source_012, &ledger_012, &results(&["c0"]));
+        assert_eq!(
+            stale_c0.err(),
+            Some(NativeUnavailable::Incomplete),
+            "r0 committed, r1 committed, r2 abandoned+terminal, tail [ToolResult(c0)] must fail closed with Incomplete"
+        );
+        // Mixed [c1, c0] MUST also refuse.
+        let mixed_c1_c0 =
+            native_pending_action(&g2, &source_012, &ledger_012, &results(&["c1", "c0"]));
+        assert_eq!(
+            mixed_c1_c0.err(),
+            Some(NativeUnavailable::Incomplete),
+            "mixed tail containing stale c0 across committed r1 must fail closed with Incomplete"
+        );
+        // Newest committed response below r2 (c1) MUST still omit cleanly.
+        let newest_c1 = native_pending_action(&g2, &source_012, &ledger_012, &results(&["c1"]));
+        assert!(
+            matches!(newest_c1, Ok((NativeHistoryAction::OmitSendOnly, ref ids)) if ids.is_empty()),
+            "newest committed response below r2 (c1) must still OmitSendOnly, got {newest_c1:?}"
+        );
+        // Same check without `ledger.transitions` (immediate-publication / source-only fixture).
+        let mut ledger_012_no_transitions = ledger_012.clone();
+        ledger_012_no_transitions.transitions.clear();
+        let stale_c0_no_transitions = native_pending_action(
+            &g2,
+            &source_012,
+            &ledger_012_no_transitions,
+            &results(&["c0"]),
+        );
+        assert_eq!(
+            stale_c0_no_transitions.err(),
+            Some(NativeUnavailable::Incomplete),
+            "intervening accepted non-terminal r1 in source.responses must also fail closed even without ledger.transitions"
+        );
+        // Case 3: r0 committed, r1 rejected+abandoned+terminal, r2 abandoned+terminal, tail [ToolResult(c0)] -> Ok(OmitSendOnly).
+        let mut ledger_0_rej1_ab2 = ledger_012.clone();
+        ledger_0_rej1_ab2.transitions[1] = json!({
+            "primary_resolution": "Rejected",
+            "request": "req-1",
+            "lease": 2,
+            "attempt": 1,
+            "occurrence": 1
+        });
+        ledger_0_rej1_ab2.lifecycle.terminal.insert(
+            "req-1:1".into(),
+            NativeTerminalMarker {
+                outcome: NativeUnavailable::Cancelled,
+                last_accepted_response: Some(1),
+                observed_bytes: 1,
+                failed_block: None,
+            },
+        );
+        let ok_across_rejected_r1 =
+            native_pending_action(&g2, &source_012, &ledger_0_rej1_ab2, &results(&["c0"]));
+        assert!(
+            matches!(ok_across_rejected_r1, Ok((NativeHistoryAction::OmitSendOnly, ref ids)) if ids.is_empty()),
+            "rejected intervening r1 is not committed and must not block c0, got {ok_across_rejected_r1:?}"
+        );
+        // Case 4: r0 committed, r1 committed+cancelled (has terminal marker AND Committed transition),
+        // r2 abandoned+terminal, tail [ToolResult(c0)] -> Err(Incomplete).
+        let mut ledger_0_comm_cancel1_ab2 = ledger_012.clone();
+        ledger_0_comm_cancel1_ab2.lifecycle.terminal.insert(
+            "req-1:1".into(),
+            NativeTerminalMarker {
+                outcome: NativeUnavailable::Cancelled,
+                last_accepted_response: Some(1),
+                observed_bytes: 1,
+                failed_block: None,
+            },
+        );
+        let stale_across_cancelled_committed_r1 = native_pending_action(
+            &g2,
+            &source_012,
+            &ledger_0_comm_cancel1_ab2,
+            &results(&["c0"]),
+        );
+        assert_eq!(
+            stale_across_cancelled_committed_r1.err(),
+            Some(NativeUnavailable::Incomplete),
+            "committed r1 that was later user-cancelled is still committed and must refuse stale c0"
+        );
+
+        // Case 5: Reused client_id in r1 (the newest committed response below r2):
+        // r0 committed (c0), r1 committed (reused c0), r2 abandoned+terminal (c2),
+        // tail [ToolResult(c0)] answers r1 and MUST OmitSendOnly.
+        let mut ledger_reuse_r1 = ledger_012.clone();
+        ledger_reuse_r1
+            .lifecycle
+            .waiting_clients
+            .push(waiting("c0", 1, "req-1", "Waiting"));
+        let reused_in_r1 =
+            native_pending_action(&g2, &source_012, &ledger_reuse_r1, &results(&["c0"]));
+        assert!(
+            matches!(reused_in_r1, Ok((NativeHistoryAction::OmitSendOnly, ref ids)) if ids.is_empty()),
+            "client_id reused in newest committed r1 below r2 must OmitSendOnly, got {reused_in_r1:?}"
+        );
+
+        // Case 6: Reused client_id in a NEWER live/committed response r3 > r2:
+        // r0 committed (c0), r1 committed (c1), r2 abandoned+terminal (c2), r3 committed (reused c0),
+        // tail [ToolResult(c0)] answers newer r3 and MUST OmitSendOnly.
+        let mut source_0123 = source_012.clone();
+        source_0123.responses.push(boundary(3, "req-3"));
+        let mut ledger_reuse_r3 = ledger_012.clone();
+        ledger_reuse_r3.transitions.push(json!({
+            "primary_resolution": "Committed",
+            "request": "req-3",
+            "lease": 4,
+            "attempt": 1,
+            "occurrence": 3
+        }));
+        ledger_reuse_r3
+            .lifecycle
+            .waiting_clients
+            .push(waiting("c0", 3, "req-3", "Waiting"));
+        let reused_in_r3 =
+            native_pending_action(&g2, &source_0123, &ledger_reuse_r3, &results(&["c0"]));
+        assert!(
+            matches!(reused_in_r3, Ok((NativeHistoryAction::OmitSendOnly, ref ids)) if ids.is_empty()),
+            "client_id reused in newer committed r3 after r2 must OmitSendOnly, got {reused_in_r3:?}"
+        );
+
+        // Case 7 (negative): Reused client_id in an intervening REJECTED/abandoned r2 must NOT
+        // mask stale r0 across committed r1:
+        // r0 committed (c0), r1 committed (c1), r2 rejected+abandoned (c0, Unavailable),
+        // r3 abandoned+terminal (c3), tail [ToolResult(c0)] -> Err(Incomplete).
+        let mut ledger_reuse_rej_r2 = ledger_012.clone();
+        ledger_reuse_rej_r2
+            .lifecycle
+            .waiting_clients
+            .push(waiting("c0", 2, "req-2", "Unavailable"));
+        ledger_reuse_rej_r2.transitions.push(json!({
+            "primary_resolution": "Rejected",
+            "request": "req-3",
+            "lease": 4,
+            "attempt": 1,
+            "occurrence": 3
+        }));
+        ledger_reuse_rej_r2.lifecycle.terminal.insert(
+            "req-3:1".into(),
+            NativeTerminalMarker {
+                outcome: NativeUnavailable::Cancelled,
+                last_accepted_response: Some(3),
+                observed_bytes: 1,
+                failed_block: None,
+            },
+        );
+        ledger_reuse_rej_r2
+            .lifecycle
+            .waiting_clients
+            .push(waiting("c3", 3, "req-3", "Unavailable"));
+        let g3 = make_abandoned_group(3, "req-3");
+        let stale_masked_by_rej_r2 =
+            native_pending_action(&g3, &source_0123, &ledger_reuse_rej_r2, &results(&["c0"]));
+        assert_eq!(
+            stale_masked_by_rej_r2.err(),
+            Some(NativeUnavailable::Incomplete),
+            "rejected/abandoned r2 reusing c0 must not mask stale r0 across committed r1"
+        );
+
+        // Case 8 (negative): Mixed tail combining results from two distinct earlier responses
+        // (even when the intervening r1 is Rejected, e.g. an answered-Rejected slice):
+        // r0 committed (c0), r1 rejected+abandoned (c1, Unavailable), r2 abandoned+terminal (c2),
+        // tail [ToolResult(c1), ToolResult(c0)] -> Err(Incomplete).
+        let mut ledger_answered_rej_r1 = ledger_0_rej1_ab2.clone();
+        ledger_answered_rej_r1
+            .lifecycle
+            .waiting_clients
+            .retain(|client| client.client_id != "c1");
+        ledger_answered_rej_r1
+            .lifecycle
+            .waiting_clients
+            .push(waiting("c1", 1, "req-1", "Unavailable"));
+        let mixed_across_answered_rej = native_pending_action(
+            &g2,
+            &source_012,
+            &ledger_answered_rej_r1,
+            &results(&["c1", "c0"]),
+        );
+        assert_eq!(
+            mixed_across_answered_rej.err(),
+            Some(NativeUnavailable::Incomplete),
+            "mixed tail spanning answered-Rejected r1 and earlier committed r0 must fail closed with Incomplete"
+        );
+
+        // Case 9 (negative): r0 committed (c0), r1 committed+user-cancelled (AbandonedPending +
+        // Cancelled terminal, primary_resolution == Committed), tail [ToolResult(c0)] -> Err(Incomplete).
+        let mut ledger_comm_cancel_r1 = ledger_01.clone();
+        ledger_comm_cancel_r1.transitions[1] = json!({
+            "primary_resolution": "Committed",
+            "request": "req-1",
+            "lease": 2,
+            "attempt": 1,
+            "occurrence": 1
+        });
+        let stale_across_committed_cancelled_g = native_pending_action(
+            &g1,
+            &source_01,
+            &ledger_comm_cancel_r1,
+            &results(&["c0"]),
+        );
+        assert_eq!(
+            stale_across_committed_cancelled_g.err(),
+            Some(NativeUnavailable::Incomplete),
+            "stale c0 must refuse when g itself (r1) was committed then cancelled"
+        );
+
+        // Case 10 (negative): r0 committed (c0), r1 abandoned+terminal (g1), r2 committed (c2),
+        // tail [ToolResult(c0)] -> Err(Incomplete) (stale c0 cannot follow later committed r2).
+        let mut ledger_0_ab1_comm2 = ledger_012.clone();
+        ledger_0_ab1_comm2.transitions[1] = json!({
+            "primary_resolution": "Rejected",
+            "request": "req-1",
+            "lease": 2,
+            "attempt": 1,
+            "occurrence": 1
+        });
+        ledger_0_ab1_comm2.transitions[2] = json!({
+            "primary_resolution": "Committed",
+            "request": "req-2",
+            "lease": 3,
+            "attempt": 1,
+            "occurrence": 2
+        });
+        ledger_0_ab1_comm2.lifecycle.terminal.clear();
+        ledger_0_ab1_comm2.lifecycle.terminal.insert(
+            "req-1:1".into(),
+            NativeTerminalMarker {
+                outcome: NativeUnavailable::Cancelled,
+                last_accepted_response: Some(1),
+                observed_bytes: 1,
+                failed_block: None,
+            },
+        );
+        let stale_across_later_committed_r2 = native_pending_action(
+            &g1,
+            &source_012,
+            &ledger_0_ab1_comm2,
+            &results(&["c0"]),
+        );
+        assert_eq!(
+            stale_across_later_committed_r2.err(),
+            Some(NativeUnavailable::Incomplete),
+            "stale c0 must refuse when a later r2 > g1 is already committed"
+        );
+
+        // Case 11 (negative): r0 abandoned+terminal (g0), r1 committed (c1), r2 committed (c2),
+        // tail [ToolResult(c1)] -> Err(Incomplete) (stale c1 cannot follow later committed r2).
+        let g0 = make_abandoned_group(0, "req-0");
+        let mut ledger_ab0_comm1_comm2 = ledger_012.clone();
+        ledger_ab0_comm1_comm2.transitions[0] = json!({
+            "primary_resolution": "Rejected",
+            "request": "req-0",
+            "lease": 1,
+            "attempt": 1,
+            "occurrence": 0
+        });
+        ledger_ab0_comm1_comm2.transitions[2] = json!({
+            "primary_resolution": "Committed",
+            "request": "req-2",
+            "lease": 3,
+            "attempt": 1,
+            "occurrence": 2
+        });
+        ledger_ab0_comm1_comm2.lifecycle.terminal.clear();
+        ledger_ab0_comm1_comm2.lifecycle.terminal.insert(
+            "req-0:1".into(),
+            NativeTerminalMarker {
+                outcome: NativeUnavailable::Cancelled,
+                last_accepted_response: Some(0),
+                observed_bytes: 1,
+                failed_block: None,
+            },
+        );
+        let stale_after_across_committed_r2 = native_pending_action(
+            &g0,
+            &source_012,
+            &ledger_ab0_comm1_comm2,
+            &results(&["c1"]),
+        );
+        assert_eq!(
+            stale_after_across_committed_r2.err(),
+            Some(NativeUnavailable::Incomplete),
+            "stale c1 (> g0) must refuse when an even later r2 > r1 is already committed"
+        );
+
+        // Case 12 (negative): mixed captured + uncaptured tail [ToolResult(c0), ToolResult(c_uncap)]
+        // -> Err(Incomplete).
+        let mixed_captured_uncaptured = native_pending_action(
+            &g1,
+            &source_01,
+            &ledger_01,
+            &results(&["c0", "c_uncap"]),
+        );
+        assert_eq!(
+            mixed_captured_uncaptured.err(),
+            Some(NativeUnavailable::Incomplete),
+            "mixed tail combining captured c0 and uncaptured c_uncap must fail closed with Incomplete"
+        );
     }
 
     /// kp-port-b c2 (add30 A(a)): the abandoned arm admits a `Results` tail only

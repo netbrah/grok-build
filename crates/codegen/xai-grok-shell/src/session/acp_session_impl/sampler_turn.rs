@@ -381,7 +381,8 @@ impl PreparedTurnTools {
 }
 
 pub(super) struct PrimaryNativeReceipt {
-    lease: xai_grok_sampling_types::conversation::native_search_history::NativeCaptureLease,
+    pub(super) lease:
+        xai_grok_sampling_types::conversation::native_search_history::NativeCaptureLease,
     phase: u64,
 }
 
@@ -3454,13 +3455,25 @@ impl SessionActor {
         receipt: Option<PrimaryNativeReceipt>,
         decision: xai_chat_state::persistence::native::NativePrimaryDecision,
     ) {
+        let _ = self
+            .resolve_primary_native_checked(receipt, decision, true)
+            .await;
+    }
+
+    pub(super) async fn resolve_primary_native_checked(
+        &self,
+        receipt: Option<PrimaryNativeReceipt>,
+        decision: xai_chat_state::persistence::native::NativePrimaryDecision,
+        pin_on_shell_timeout: bool,
+    ) -> Result<(), xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable>
+    {
         use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
         let Some(receipt) = receipt else {
-            return;
+            return Ok(());
         };
         if receipt.phase != self.turn_phases.current_generation() {
             receipt.lease.unavailable(NativeUnavailable::Cancelled);
-            return;
+            return Err(NativeUnavailable::Cancelled);
         }
         match tokio::time::timeout(
             std::time::Duration::from_secs(6),
@@ -3469,13 +3482,23 @@ impl SessionActor {
         )
         .await
         {
-            Ok(Ok(_)) => {}
+            Ok(Ok(_)) => Ok(()),
             Ok(Err(reason)) => {
                 receipt.lease.unavailable(reason);
+                if !matches!(
+                    reason,
+                    NativeUnavailable::StaleHistory | NativeUnavailable::Cancelled
+                ) {
+                    self.pin_native_hold_for_owning_turn().await;
+                }
                 tracing::warn!(?reason, "native primary resolution unavailable");
+                Err(reason)
             }
             Err(_) => {
                 receipt.lease.unavailable(NativeUnavailable::Indeterminate);
+                if pin_on_shell_timeout {
+                    self.pin_native_hold_for_owning_turn().await;
+                }
                 tracing::warn!("native primary resolution acknowledgement timed out");
                 xai_grok_telemetry::unified_log::warn(
                     "shell.native_history.timeout",
@@ -3485,6 +3508,7 @@ impl SessionActor {
                         "limit_ms": 6000u64,
                     })),
                 );
+                Err(NativeUnavailable::Indeterminate)
             }
         }
     }

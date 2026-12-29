@@ -473,6 +473,7 @@ impl ChatStateActor {
 
         let mut persistence = persistence;
         let loaded_pin = persistence.take_loaded_history_pin();
+        let disk_initial = initial_conversation.clone();
         let mut actor = ChatStateActor {
             state: ChatState::new(initial_conversation, sampling_config),
             pruning_config,
@@ -487,11 +488,23 @@ impl ChatStateActor {
             native_timeouts: NativeTimeouts::PRODUCTION,
         };
         // kp-wedge item 1 (c_raw): keep the pin only if memory is exactly what the load read
-        // (ChatState::new may repair items in place).
-        actor.state.native.loaded_pin = loaded_pin.filter(|pin| {
-            pin.items == actor.state.conversation.len()
-                && pin.before(&actor.state.conversation).is_some()
-        });
+        // (ChatState::new may repair items in place). When `ChatState::new` mutated memory in
+        // place without writing to disk, retain `load_disk_baseline` so compound rewrites (such
+        // as boot-time uncommitted-slice rollback) build `before` against disk's actual bytes.
+        let unchanged = actor.state.conversation.len() == disk_initial.len()
+            && crate::persistence::native::history_boundary(&actor.state.conversation).ok()
+                == crate::persistence::native::history_boundary(&disk_initial).ok();
+        if unchanged {
+            actor.state.native.loaded_pin = loaded_pin.filter(|pin| {
+                pin.items == actor.state.conversation.len()
+                    && pin.before(&actor.state.conversation).is_some()
+            });
+        } else {
+            let disk_pin = loaded_pin.filter(|pin| {
+                pin.items == disk_initial.len() && pin.before(&disk_initial).is_some()
+            });
+            actor.state.native.load_disk_baseline = Some((disk_initial, disk_pin));
+        }
         (actor, cmd_tx)
     }
 
@@ -806,20 +819,8 @@ impl ChatStateActor {
                         // Branch B (since `!intact`, disk still holding stale `before` is also
                         // diverged from memory and must stay failed closed).
                         if non_compound_authority_lineage.is_none() {
-                            let expected_now = self
-                                .state
-                                .native
-                                .loaded_pin
-                                .as_ref()
-                                .and_then(|pin| pin.before(&self.state.conversation))
-                                .map_or_else(
-                                    || {
-                                        crate::persistence::native::canonical_before(
-                                            &self.state.conversation,
-                                        )
-                                    },
-                                    Ok,
-                                );
+                            let expected_now =
+                                self.current_disk_before().map(|(_, before)| before);
                             let matches_now = expected_now.is_ok_and(|b| {
                                 read.chat.len() as u64 == b.byte_len
                                     && digest(&read.chat) == b.raw_digest
@@ -922,20 +923,7 @@ impl ChatStateActor {
                             self.state.native.lineage.as_deref(),
                             self.state.native.confirmed_generation,
                         )
-                        && let Ok(expected_before) = self
-                            .state
-                            .native
-                            .loaded_pin
-                            .as_ref()
-                            .and_then(|pin| pin.before(&self.state.conversation))
-                            .map_or_else(
-                                || {
-                                    crate::persistence::native::canonical_before(
-                                        &self.state.conversation,
-                                    )
-                                },
-                                Ok,
-                            )
+                        && let Ok((_, expected_before)) = self.current_disk_before()
                         && reconcile.chat.len() as u64 == expected_before.byte_len
                         && digest(&reconcile.chat) == expected_before.raw_digest
                     {
@@ -1041,6 +1029,7 @@ impl ChatStateActor {
         if !self.state.native.orphan_primaries.is_empty() {
             self.apply_native_orphan_primary_rejects(false).await;
         }
+        self.reconcile_rejected_primary_slices_from_disk(false).await;
         if !self.state.native.reload_after_reject {
             self.apply_native_load_cancels(false);
         }
@@ -1067,6 +1056,11 @@ impl ChatStateActor {
                 route,
                 reply,
             } => {
+                // Quiet site only: with an answer window open the entries stay queued
+                // for the next quiet site (a non-deferred push or the FIFO flush).
+                if self.state.answer_window.is_empty() {
+                    self.reconcile_unsettled_at_quiet_site().await;
+                }
                 let result = self
                     .project_native_switch_history(candidates, target_model, target_pin, route)
                     .await;
@@ -1148,6 +1142,11 @@ impl ChatStateActor {
                 route,
                 reply,
             } => {
+                // Quiet site only: with an answer window open the entries stay queued
+                // for the next quiet site (a non-deferred push or the FIFO flush).
+                if self.state.answer_window.is_empty() {
+                    self.reconcile_unsettled_at_quiet_site().await;
+                }
                 let result = self
                     .commit_native_history_projection(preparation, *request, route)
                     .await;
@@ -1161,6 +1160,7 @@ impl ChatStateActor {
                         .deferred_pushes
                         .push_back(state::DeferredUserPush::PushUserMessage { item });
                 } else {
+                    self.reconcile_unsettled_at_quiet_site().await;
                     self.push_user_message(item);
                 }
             }
@@ -1172,6 +1172,7 @@ impl ChatStateActor {
                             .push_back(state::DeferredUserPush::PushUserMessagesBatch { items });
                     }
                 } else {
+                    self.reconcile_unsettled_at_quiet_site().await;
                     self.push_user_messages_batch(items);
                 }
             }
@@ -1182,6 +1183,10 @@ impl ChatStateActor {
                         state::DeferredUserPush::PushUserMessagesBatchAndAck { items, reply },
                     );
                 } else {
+                    // An empty batch-ack fence carries no items: no reconcile.
+                    if !items.is_empty() {
+                        self.reconcile_unsettled_at_quiet_site().await;
+                    }
                     self.push_user_messages_batch(items);
                     let _ = reply.send(());
                 }
@@ -1192,6 +1197,7 @@ impl ChatStateActor {
                         .deferred_pushes
                         .push_back(state::DeferredUserPush::PushUserMessageAndAck { item, reply });
                 } else {
+                    self.reconcile_unsettled_at_quiet_site().await;
                     self.push_user_message(item);
                     let _ = reply.send(());
                 }
@@ -1210,6 +1216,7 @@ impl ChatStateActor {
                         },
                     );
                 } else {
+                    self.reconcile_unsettled_at_quiet_site().await;
                     self.handle_append_working_directory_switch_and_ack(
                         content,
                         cwd_generation,
@@ -1297,6 +1304,24 @@ impl ChatStateActor {
                 let result = self.resolve_native_primary(lease, decision).await;
                 let _ = reply.send(result);
             }
+            ChatStateCommand::NativePrimaryCaptureStatus {
+                lease,
+                expects_primary,
+                reply,
+            } => {
+                let result = self.native_primary_capture_status(&lease, expects_primary);
+                let _ = reply.send(result);
+            }
+            ChatStateCommand::SettleNativePrimaryCommit {
+                lease,
+                expects_primary,
+                reply,
+            } => {
+                let result = self
+                    .settle_native_primary_commit(&lease, expects_primary)
+                    .await;
+                let _ = reply.send(result);
+            }
             ChatStateCommand::NativeSourceUnretained { reply } => {
                 let blocked = self
                     .state
@@ -1323,24 +1348,12 @@ impl ChatStateActor {
                 let _ = reply.send(result);
             }
             ChatStateCommand::ReadNativeHistory { reply } => {
-                let result = if let Some(reason) = self.state.native.unavailable {
-                    Err(reason)
-                } else if self.state.native.reload_after_reject {
-                    // q2: transient; memory may lag the disk. Does not set `unavailable`.
-                    Err(xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Indeterminate)
-                } else if let Some(checkpoint) = &self.state.native.checkpoint
-                    && let Err(reason) = checkpoint.matches_history(&self.state.conversation)
-                {
-                    Err(reason)
-                } else if let Some(lineage) = &self.state.native.lineage {
-                    Ok(crate::persistence::native::NativeRead {
-                        lineage: lineage.clone(),
-                        checkpoint: self.state.native.checkpoint.clone(),
-                    })
-                } else {
-                    Err(xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Persistence)
-                };
+                let result = self.read_native_history_result();
                 let _ = reply.send(result);
+            }
+            ChatStateCommand::ReadNativeHistoryWithEpoch { reply } => {
+                let result = self.read_native_history_result();
+                let _ = reply.send((result, self.state.native.unavailable_epoch));
             }
             ChatStateCommand::PushUserMessageWithRepairReason { item, reason } => {
                 if !self.state.answer_window.is_empty() {
@@ -1348,6 +1361,7 @@ impl ChatStateActor {
                         state::DeferredUserPush::PushUserMessageWithRepairReason { item, reason },
                     );
                 } else {
+                    self.reconcile_unsettled_at_quiet_site().await;
                     self.push_user_message_with_repair_reason(item, reason);
                 }
             }
@@ -1681,6 +1695,7 @@ impl ChatStateActor {
                     let _ = reply.send(outcome);
                 } else {
                     self.state.native.loaded_pin = None; // kp-wedge item 1: a whole-file write
+                    self.state.native.load_disk_baseline = None;
                     let ack_rx = self
                         .persistence
                         .replace_history_for_strip_and_ack(&self.state.conversation);
@@ -1734,6 +1749,11 @@ impl ChatStateActor {
                 self.state.seal_harness_trace_turn();
             }
             ChatStateCommand::RepairDanglingAfterHarnessHalt { class, answers } => {
+                // HOLD(formal): placement pending. Reconcile before the repair and the
+                // window clear, as auto-merged from 065565f87.
+                if !self.state.native.unsettled_primary_commits.is_empty() {
+                    let _ = self.reconcile_unsettled_primary_commits().await;
+                }
                 self.repair_dangling_after_harness_halt(class, answers);
                 self.state.answer_window.clear();
                 self.flush_deferred_pushes().await;
@@ -1773,6 +1793,11 @@ impl ChatStateActor {
                 req_id,
                 reply,
             } => {
+                // HOLD(formal): placement pending. Reconcile before the integrity repair
+                // and the window clear, as auto-merged from 065565f87.
+                if !self.state.native.unsettled_primary_commits.is_empty() {
+                    let _ = self.reconcile_unsettled_primary_commits().await;
+                }
                 self.ensure_conversation_integrity();
                 self.state.answer_window.clear();
                 self.flush_deferred_pushes().await;
@@ -1798,6 +1823,12 @@ impl ChatStateActor {
                 req_id,
                 reply,
             } => {
+                // HOLD(formal): placement pending. Reconcile before bound_build (and so
+                // before its window clear and flush) as in 065565f87; the build placement is
+                // still being adjudicated.
+                if !self.state.native.unsettled_primary_commits.is_empty() {
+                    let _ = self.reconcile_unsettled_primary_commits().await;
+                }
                 let built = self
                     .bound_build(
                         tool_candidates,
@@ -1824,6 +1855,14 @@ impl ChatStateActor {
                     "ChatState: cloning full conversation for GetConversation"
                 );
                 let _ = reply.send(self.state.conversation.clone());
+            }
+            ChatStateCommand::GetBootstrapReconciledConversation { reply } => {
+                let reconciled = self
+                    .state
+                    .native
+                    .rejected_primary_slice_reconciled
+                    .then(|| self.state.conversation.clone());
+                let _ = reply.send(reconciled);
             }
             ChatStateCommand::GetPromptIndex { reply } => {
                 let _ = reply.send(self.state.prompt_index);
@@ -2134,6 +2173,7 @@ impl ChatStateActor {
             Some(checkpoint) => {
                 self.state.native.lineage = Some(read.lineage);
                 self.install_native_checkpoint(Some(checkpoint));
+                self.reconcile_rejected_primary_slices_from_disk(false).await;
                 Ok(true)
             }
             None => Ok(false),
@@ -2215,6 +2255,10 @@ impl ChatStateActor {
         // only after every refusal above, so a refused registration writes no
         // cancel (k) and no stamped history (h); nothing above reads its effects.
         self.apply_native_orphan_primary_rejects(true).await;
+        self.reconcile_rejected_primary_slices_from_disk(true).await;
+        if let Some(reason) = self.state.native.unavailable {
+            return Err(reason);
+        }
         self.apply_native_load_cancels(true);
         let token = crate::NativeHistoryOwnerToken::new(seal);
         self.state.native.owner = Some(token.clone());
@@ -2257,6 +2301,7 @@ impl ChatStateActor {
             return self.reconcile_moved_native_projection(pending, count, intact).await;
         }
         self.state.native.loaded_pin = None; // kp-wedge item 1: a whole-file write
+        self.state.native.load_disk_baseline = None;
         let acknowledgement = await_native_reply(
             "reconcile_ack",
             self.native_timeouts().reconcile_ack,
@@ -2376,6 +2421,8 @@ impl ChatStateActor {
         );
         self.snapshot_turn_slice();
         self.swap_native_conversation(history);
+        self.state.native.loaded_pin = None;
+        self.state.native.load_disk_baseline = None;
         self.rebase_turn_capture_offset();
         self.state.native.history_revision = self
             .state
@@ -2433,6 +2480,8 @@ impl ChatStateActor {
         use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
         self.snapshot_turn_slice();
         self.swap_native_conversation(conversation);
+        self.state.native.loaded_pin = None;
+        self.state.native.load_disk_baseline = None;
         self.rebase_turn_capture_offset();
         self.state.native.history_revision = self
             .state
@@ -2584,6 +2633,7 @@ impl ChatStateActor {
                 stage: stage.clone(),
             });
         self.state.native.loaded_pin = None; // kp-wedge item 1: a whole-file write
+        self.state.native.load_disk_baseline = None;
         let first = await_native_reply(
             "projection_ack",
             self.native_timeouts().projection_ack,
@@ -2907,6 +2957,17 @@ impl ChatStateActor {
             Err(_) => None,
         };
         if let Some(authoritative) = authoritative {
+            if matches!(
+                result,
+                Ok(StrictAppendAck::Appended)
+                    | Err(crate::commands::StrictAppendError::Committed {
+                        acknowledgement: StrictAppendAck::Appended,
+                        ..
+                    })
+            ) && let Some((disk_items, _)) = self.state.native.load_disk_baseline.as_mut()
+            {
+                disk_items.push(authoritative.clone());
+            }
             self.converge_working_directory_switch(generation, authoritative.clone());
         }
         let _ = reply.send(result);
@@ -2946,6 +3007,22 @@ impl ChatStateActor {
         replace(self)
     }
 
+    /// Rolls back rejected unsettled primary slices at a quiet site only.
+    ///
+    /// The quiet-window assert lives here, at the call sites, and not inside
+    /// `reconcile_unsettled_primary_commits`: `settle_native_primary_commit` calls that
+    /// function with the turn's own answer window open (formal AssertQuietSettle).
+    async fn reconcile_unsettled_at_quiet_site(&mut self) {
+        if self.state.native.unsettled_primary_commits.is_empty() {
+            return;
+        }
+        debug_assert!(
+            self.state.answer_window.is_empty(),
+            "unsettled primary reconcile must not run with the answer window open"
+        );
+        let _ = self.reconcile_unsettled_primary_commits().await;
+    }
+
     /// C10 FIFO flush: replays every deferred user push through its original path,
     /// in order, once `state.answer_window` is closed.
     ///
@@ -2957,6 +3034,12 @@ impl ChatStateActor {
             self.state.answer_window.is_empty(),
             "flush_deferred_pushes must only run after answer_window is closed"
         );
+        if self.state.deferred_pushes.is_empty() {
+            return;
+        }
+        // Reconcile once before replaying: deferred pushes see any entry armed while
+        // they waited, and the rollback never runs with the window open.
+        self.reconcile_unsettled_at_quiet_site().await;
         while let Some(deferred) = self.state.deferred_pushes.pop_front() {
             match deferred {
                 state::DeferredUserPush::PushUserMessage { item } => {

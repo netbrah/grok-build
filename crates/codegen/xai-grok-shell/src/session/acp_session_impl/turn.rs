@@ -4393,6 +4393,34 @@ impl SessionActor {
                     .filter(|(kind, ..)| *kind == ToolSearchKind::Call)
                     .map(|(_, call_id, ..)| call_id.clone()),
             );
+            let selected_primary_lease = (native_requirement
+                == xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Selected)
+                .then(|| primary_receipt.as_ref().map(|receipt| receipt.lease.clone()))
+                .flatten();
+            let expects_primary = response
+                .items
+                .iter()
+                .any(|item| matches!(item, ConversationItem::Discovery { .. }));
+            if let Some(lease) = selected_primary_lease.as_ref()
+                && let Err(reason) = self
+                    .chat_state_handle
+                    .native_primary_capture_status(lease.clone(), expects_primary)
+                    .await
+            {
+                // Fence off any not-yet-delivered Attempt still queued in `sampler_event_rx`
+                // so it cannot later write a stranded `"Pending"` primary after this early return.
+                lease.finish();
+                self.resolve_primary_native(
+                    primary_receipt,
+                    xai_chat_state::persistence::native::NativePrimaryDecision::Rejected,
+                )
+                .await;
+                self.pin_native_hold_for_owning_turn().await;
+                return Err(crate::sampling::error::local_error(
+                    "native_history_read_refused",
+                    format!("native history read refused: {reason:?}"),
+                ));
+            }
             let record_response_span = xai_grok_telemetry::region::Region::from_span(
                 tracing::info_span!("turn.record_response", item_count = response_item_count),
             );
@@ -4400,13 +4428,47 @@ impl SessionActor {
                 .await;
             #[cfg(test)]
             m2_test_window_abort_hook("after_record_response").await;
-            self.resolve_primary_native(
-                primary_receipt,
-                xai_chat_state::persistence::native::NativePrimaryDecision::Committed,
-            )
-            .await;
+            let resolve_result = self
+                .resolve_primary_native_checked(
+                    primary_receipt,
+                    xai_chat_state::persistence::native::NativePrimaryDecision::Committed,
+                    selected_primary_lease.is_none(),
+                )
+                .await;
             #[cfg(test)]
             m2_test_window_abort_hook("after_resolve_primary_native").await;
+            if let Some(lease) = selected_primary_lease
+                && let Err(reason) = resolve_result
+            {
+                match self
+                    .chat_state_handle
+                    .settle_native_primary_commit(lease, expects_primary)
+                    .await
+                {
+                    Ok(
+                        xai_chat_state::persistence::native::NativePrimaryCommitSettlement::Committed
+                        | xai_chat_state::persistence::native::NativePrimaryCommitSettlement::NoPrimary,
+                    ) => {}
+                    Ok(
+                        xai_chat_state::persistence::native::NativePrimaryCommitSettlement::NotCommitted,
+                    ) => {
+                        self.pin_native_hold_for_owning_turn().await;
+                        record_response_span.close();
+                        return Err(crate::sampling::error::local_error(
+                            "native_history_read_refused",
+                            format!("native history read refused: {reason:?}"),
+                        ));
+                    }
+                    Err(settle_reason) => {
+                        self.pin_native_hold_for_owning_turn().await;
+                        record_response_span.close();
+                        return Err(crate::sampling::error::local_error(
+                            "native_history_read_refused",
+                            format!("native history read refused: {settle_reason:?}"),
+                        ));
+                    }
+                }
+            }
             record_response_span.close();
             if inject_length_reminder {
                 // Flush after tool results so the reminder cannot split their pairing run.

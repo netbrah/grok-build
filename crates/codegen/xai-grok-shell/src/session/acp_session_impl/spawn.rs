@@ -328,6 +328,39 @@ mod session_thread_stack_size_tests {
     }
 }
 
+/// Refresh a resumed session's local `conversation` from `ChatStateActor` after bootstrap
+/// when (and only when) bootstrap reconciled and rolled back an uncommitted rejected primary slice.
+///
+/// `ChatStateActor::bootstrap_native_history` runs before the actor accepts commands and may roll
+/// back an uncommitted primary response slice (and any orphan load-synthesized `ToolResult`) from
+/// memory and disk. Leaving `conversation` untouched on query failure, unexpected empty return, or
+/// normal boot (no rollback) ensures we never overwrite a resumed session with empty history on
+/// actor failure and never persist `ChatState::new`'s load-time-only in-memory repairs to disk via
+/// `install_spawned_conversation`.
+pub(crate) async fn sync_spawned_conversation_after_bootstrap(
+    chat_state_handle: &xai_chat_state::ChatStateHandle,
+    conversation: &mut Vec<ConversationItem>,
+) {
+    if conversation.is_empty() {
+        return;
+    }
+    let reconciled = chat_state_handle
+        .get_bootstrap_reconciled_conversation()
+        .await;
+    apply_bootstrap_reconciled_conversation(reconciled, conversation);
+}
+
+fn apply_bootstrap_reconciled_conversation(
+    reconciled: Option<Vec<ConversationItem>>,
+    conversation: &mut Vec<ConversationItem>,
+) {
+    if let Some(reconciled) = reconciled
+        && !reconciled.is_empty()
+    {
+        *conversation = reconciled;
+    }
+}
+
 /// The spawn path's history install (an N1 caller, before the native bootstrap). Formal's ruling
 /// (SpawnInstall.tla): `install_spawned_conversation = replace_conversation_guarded(R)` only.
 /// Memory still holds the loaded history (the chat-state actor was spawned with it), and the
@@ -637,7 +670,6 @@ pub(crate) async fn spawn_session_actor(
         .filter(|item| matches!(item, ConversationItem::User(_)))
         .count();
     history_scan.record("history_turns", initial_prompt_index as i64);
-    let initial_conversation_len = conversation.len();
     let title_session_dir = crate::session::persistence::session_dir(&session_info);
     let title_refresh_watermark =
         crate::session::helpers::session_summary::load_title_refresh_watermark(&title_session_dir);
@@ -1550,6 +1582,8 @@ pub(crate) async fn spawn_session_actor(
     save_prompt_context(&session_info, &prompt_context);
     let is_subagent_spawn = startup_hints.is_subagent;
     let session_non_interactive = startup_hints.non_interactive;
+    sync_spawned_conversation_after_bootstrap(&chat_state_handle, &mut conversation).await;
+    let initial_conversation_len = conversation.len();
     let mut initial_native_form_latch =
         crate::session::persistence::NativeFormLatch::resolve_initial(
             startup_hints.inherited_native_form_latch,
@@ -3565,5 +3599,462 @@ mod boot_search_admission_tests {
                  route is exactly the body this field did not exist for: {channel}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod finding2_bootstrap_sync_tests {
+    use super::*;
+    use crate::session::storage::StorageAdapter;
+    use xai_grok_sampling_types::{
+        ConversationItem, SamplingConfig, ToolCall,
+        conversation::native_search_history::{
+            NativeAttemptEvidence, NativeBlockState, NativeCapturedBlock, NativeEvidenceEvent,
+            NativeMessagesCapture, NativeResponseStatus,
+        },
+        conversation::tool_search::ToolSearchItem,
+    };
+
+    fn dangling_and_duplicate_repair_conversation() -> Vec<ConversationItem> {
+        vec![
+            ConversationItem::user("resumed prompt"),
+            ConversationItem::assistant_tool_calls(vec![ToolCall {
+                namespace: None,
+                id: "answered_call_0".into(),
+                name: "read_file".into(),
+                arguments: "{}".into(),
+            }]),
+            ConversationItem::tool_result("answered_call_0", "first result"),
+            ConversationItem::tool_result("answered_call_0", "duplicate result"),
+            ConversationItem::assistant_tool_calls(vec![ToolCall {
+                namespace: None,
+                id: "dangling_call_1".into(),
+                name: "read_file".into(),
+                arguments: "{}".into(),
+            }]),
+        ]
+    }
+
+    /// Review finding 1: an unresponsive/dropped actor (query failure) must NEVER overwrite a
+    /// non-empty local conversation with `vec![]`.
+    #[tokio::test]
+    async fn finding2_sync_keeps_local_conversation_on_dropped_or_unresponsive_actor() {
+        let initial = vec![
+            ConversationItem::user("keep me"),
+            ConversationItem::assistant("still here"),
+        ];
+
+        // Case 1: noop handle (dropped receiver -> query fails immediately).
+        let noop_handle = xai_chat_state::ChatStateHandle::noop();
+        let mut conv = initial.clone();
+        sync_spawned_conversation_after_bootstrap(&noop_handle, &mut conv).await;
+        assert_eq!(
+            conv.len(),
+            initial.len(),
+            "noop/dropped actor must not overwrite non-empty local conversation"
+        );
+        assert_eq!(conv[0].text_content(), "keep me");
+        assert_eq!(conv[1].text_content(), "still here");
+
+        // Case 2: cancelled/exited real actor (query fails after shutdown).
+        let (event_tx, _event_rx) = tokio::sync::mpsc::unbounded_channel();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let handle = xai_chat_state::ChatStateActor::spawn(
+            initial.clone(),
+            SamplingConfig::default(),
+            Box::new(xai_chat_state::NullChatPersistence),
+            event_tx,
+            cancel.clone(),
+        );
+        // Ensure actor finished bootstrap before cancelling it.
+        assert_eq!(handle.get_conversation_len().await, 2);
+        cancel.cancel();
+        // Wait until actor stops responding.
+        for _ in 0..50 {
+            if handle.get_bootstrap_reconciled_conversation().await.is_none()
+                && handle.get_conversation().await.is_empty()
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let mut conv2 = initial.clone();
+        sync_spawned_conversation_after_bootstrap(&handle, &mut conv2).await;
+        assert_eq!(
+            conv2.len(),
+            initial.len(),
+            "cancelled/exited actor must not overwrite non-empty local conversation with empty"
+        );
+
+        // Case 3: unexpected empty `Some(vec![])` reply must never overwrite non-empty local
+        // conversation either.
+        let mut conv3 = initial.clone();
+        apply_bootstrap_reconciled_conversation(Some(Vec::new()), &mut conv3);
+        assert_eq!(
+            conv3.len(),
+            initial.len(),
+            "unexpected empty bootstrap reply must not overwrite non-empty local conversation"
+        );
+        apply_bootstrap_reconciled_conversation(None, &mut conv3);
+        assert_eq!(conv3.len(), initial.len());
+    }
+
+    /// Review finding 2: on a normal resumed session (no rejected primary slice rollback),
+    /// `ChatState::new` performs load-time-only in-memory repairs (synthesizing a cancelled
+    /// `ToolResult` for a dangling `tool_use`, deduplicating duplicate `ToolResult`s).
+    /// `sync_spawned_conversation_after_bootstrap` MUST leave `spawn.rs`'s local `conversation`
+    /// unchanged so `install_spawned_conversation` does NOT persist those load-time-only repairs
+    /// to disk.
+    #[tokio::test]
+    async fn finding2_sync_normal_resume_does_not_persist_load_time_only_repairs() {
+        let dir = tempfile::tempdir().unwrap();
+        let adapter = crate::session::storage::JsonlStorageAdapter::with_explicit_session_dir(
+            dir.path().to_path_buf(),
+        );
+        let info = crate::session::info::Info {
+            id: acp::SessionId::new("spawn-sync-normal-resume"),
+            cwd: "/tmp".into(),
+        };
+        let on_disk_initial = dangling_and_duplicate_repair_conversation();
+        adapter
+            .init_session(&info, acp::ModelId::new("test-model"))
+            .await
+            .unwrap();
+        for item in &on_disk_initial {
+            adapter.append_chat_message(&info, item).await.unwrap();
+        }
+        let loaded = adapter.load_session(&info).await.unwrap();
+        assert_eq!(
+            loaded.chat_history.len(),
+            5,
+            "precondition: disk has 5 items (User, Asst0, ToolResult0, DupToolResult0, DanglingAsst1)"
+        );
+
+        let persistence = crate::session::persistence::new_with_explicit_dir(
+            &info,
+            dir.path().to_path_buf(),
+            acp::ModelId::new("test-model"),
+            xai_grok_sampler::SamplingClient::new(xai_grok_sampler::SamplerConfig::default())
+                .unwrap(),
+            "test-model".into(),
+            crate::session::persistence::ExplicitSessionOpen::Wake,
+        )
+        .await
+        .unwrap();
+        let (event_tx, _event_rx) = tokio::sync::mpsc::unbounded_channel();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let handle = xai_chat_state::ChatStateActor::spawn(
+            loaded.chat_history.clone(),
+            SamplingConfig::default(),
+            Box::new(
+                crate::session::chat_persistence::ChannelChatPersistence::new(
+                    persistence.tx.clone(),
+                )
+                .with_loaded_history_pin(loaded.chat_pin),
+            ),
+            event_tx,
+            cancel.clone(),
+        );
+
+        // Precondition: `ChatState::new` repaired both the duplicate ToolResult (-1) and the
+        // dangling tool call (+1 synthesized cancelled ToolResult) in memory only.
+        let in_memory = handle.get_conversation().await;
+        assert_eq!(
+            in_memory.len(),
+            5,
+            "precondition: ChatState::new deduped 1 duplicate and synthesized 1 cancelled ToolResult"
+        );
+        assert!(matches!(
+            in_memory.last(),
+            Some(ConversationItem::ToolResult(r)) if r.tool_call_id == "dangling_call_1"
+        ));
+        assert!(
+            handle
+                .get_bootstrap_reconciled_conversation()
+                .await
+                .is_none(),
+            "normal resumed session with no rollback must report None for bootstrap reconciliation"
+        );
+
+        // Sync local conversation and install it as `spawn_session_actor` does.
+        let mut local_conv = loaded.chat_history;
+        sync_spawned_conversation_after_bootstrap(&handle, &mut local_conv).await;
+        assert_eq!(
+            local_conv.len(),
+            5,
+            "sync must NOT copy load-time-only repairs into local conversation on normal resume"
+        );
+        assert!(
+            !local_conv.iter().any(|item| matches!(
+                item,
+                ConversationItem::ToolResult(r) if r.tool_call_id == "dangling_call_1"
+            )),
+            "local conversation must remain without load-time-only synthesized ToolResult"
+        );
+        assert_eq!(
+            local_conv
+                .iter()
+                .filter(|item| matches!(
+                    item,
+                    ConversationItem::ToolResult(r) if r.tool_call_id == "answered_call_0"
+                ))
+                .count(),
+            2,
+            "local conversation must keep as-loaded duplicate ToolResult untouched"
+        );
+
+        install_spawned_conversation(&handle, local_conv);
+        // Drain actor command queue + flush persistence worker before checking disk.
+        let _ = handle.get_conversation().await;
+        let (ftx, frx) = tokio::sync::oneshot::channel();
+        let _ = persistence
+            .tx
+            .send(crate::session::persistence::PersistenceMsg::FlushAndAck { respond_to: ftx });
+        let _ = frx.await;
+
+        let reloaded = adapter.load_session(&info).await.unwrap();
+        assert_eq!(
+            reloaded.chat_history.len(),
+            5,
+            "disk must match as-loaded 5 items: {:?}",
+            reloaded.chat_history
+        );
+        assert!(
+            !reloaded.chat_history.iter().any(|item| matches!(
+                item,
+                ConversationItem::ToolResult(r) if r.tool_call_id == "dangling_call_1"
+            )),
+            "load-time-only synthesized ToolResult must not be written to disk on normal resumed session"
+        );
+        assert_eq!(
+            reloaded
+                .chat_history
+                .iter()
+                .filter(|item| matches!(
+                    item,
+                    ConversationItem::ToolResult(r) if r.tool_call_id == "answered_call_0"
+                ))
+                .count(),
+            2,
+            "load-time-only duplicate removal must not be written to disk on normal resumed session"
+        );
+        cancel.cancel();
+    }
+
+    /// Review finding 2(c): a crashed resumed session that DID roll back a rejected primary slice
+    /// at bootstrap still syncs `local_conv` to the post-rollback conversation and does NOT
+    /// re-inject the rolled-back slice onto disk when `install_spawned_conversation` runs.
+    #[tokio::test]
+    async fn finding2_sync_crashed_resume_with_rollback_syncs_and_does_not_reinject_slice() {
+        let dir = tempfile::tempdir().unwrap();
+        let adapter = crate::session::storage::JsonlStorageAdapter::with_explicit_session_dir(
+            dir.path().to_path_buf(),
+        );
+        let info = crate::session::info::Info {
+            id: acp::SessionId::new("spawn-sync-crashed-resume"),
+            cwd: "/tmp".into(),
+        };
+        adapter
+            .init_session(&info, acp::ModelId::new("test-model"))
+            .await
+            .unwrap();
+
+        // Phase 1: write `[User, Discovery, Discovery, Assistant]` + a `Pending` primary
+        // (window a) on disk, then simulate crash before `Committed` lands.
+        let persistence1 = crate::session::persistence::new_with_explicit_dir(
+            &info,
+            dir.path().to_path_buf(),
+            acp::ModelId::new("test-model"),
+            xai_grok_sampler::SamplingClient::new(xai_grok_sampler::SamplerConfig::default())
+                .unwrap(),
+            "test-model".into(),
+            crate::session::persistence::ExplicitSessionOpen::Wake,
+        )
+        .await
+        .unwrap();
+        let (event_tx1, _event_rx1) = tokio::sync::mpsc::unbounded_channel();
+        let cancel1 = tokio_util::sync::CancellationToken::new();
+        let handle1 = xai_chat_state::ChatStateActor::spawn(
+            Vec::new(),
+            SamplingConfig::default(),
+            Box::new(
+                crate::session::chat_persistence::ChannelChatPersistence::new(
+                    persistence1.tx.clone(),
+                ),
+            ),
+            event_tx1,
+            cancel1.clone(),
+        );
+        handle1
+            .push_user_message_and_ack(ConversationItem::user("turn 1 before crash"))
+            .await;
+        let lineage = handle1.read_native_history().await.unwrap().lineage;
+        let lease = handle1
+            .begin_native_primary_capture(lineage, "spawn-sync-crash-req".into(), 1, None)
+            .await
+            .unwrap();
+        let call_raw = serde_json::json!({
+            "type": "server_tool_use",
+            "id": "srv_spawn_sync",
+            "name": "tool_search_tool_regex",
+            "input": {"query": "lookup"}
+        });
+        let result_raw = serde_json::json!({
+            "type": "tool_search_tool_result",
+            "tool_use_id": "srv_spawn_sync",
+            "content": {"type": "tool_search_tool_search_result", "tool_references": []}
+        });
+        let text_raw = serde_json::json!({"type": "text", "text": "uncommitted reply"});
+        let pushed_items = vec![
+            ConversationItem::Discovery {
+                item: ToolSearchItem::from_wire(call_raw.clone()).unwrap(),
+            },
+            ConversationItem::Discovery {
+                item: ToolSearchItem::from_wire(result_raw.clone()).unwrap(),
+            },
+            ConversationItem::assistant("uncommitted reply"),
+        ];
+        let view_digests: Vec<String> = pushed_items
+            .iter()
+            .map(|item| {
+                xai_chat_state::persistence::native::history_boundary(std::slice::from_ref(item))
+                    .unwrap()
+                    .digest
+            })
+            .collect();
+        let attempt = NativeAttemptEvidence {
+            attempt: 1,
+            admitted: true,
+            response_started: true,
+            provider_response_id: Some(serde_json::json!("msg_spawn_sync")),
+            source_stop_reason: Some("end_turn".into()),
+            stream_complete: true,
+            status: NativeResponseStatus::Accepted,
+            blocks: vec![
+                NativeCapturedBlock {
+                    wire_index: 0,
+                    arrival_ordinal: 0,
+                    raw: call_raw.to_string(),
+                    partial_json: None,
+                    state: NativeBlockState::ClosedFaithful,
+                },
+                NativeCapturedBlock {
+                    wire_index: 1,
+                    arrival_ordinal: 1,
+                    raw: result_raw.to_string(),
+                    partial_json: None,
+                    state: NativeBlockState::ClosedFaithful,
+                },
+                NativeCapturedBlock {
+                    wire_index: 2,
+                    arrival_ordinal: 2,
+                    raw: text_raw.to_string(),
+                    partial_json: None,
+                    state: NativeBlockState::ClosedFaithful,
+                },
+            ],
+            usage: std::collections::BTreeMap::new(),
+            messages_metadata: NativeMessagesCapture::CompatibilityUnrecorded,
+            latency_ms: Some(1),
+            http_dispatches: 1,
+            observed_bytes: 256,
+            failed_block: None,
+            view_roles: vec![
+                Some((0, "discovery".into())),
+                Some((1, "discovery".into())),
+                Some((2, "assistant".into())),
+            ],
+            view_digests,
+        };
+        handle1
+            .append_native_evidence(
+                "spawn-sync-crash-req".into(),
+                lease.clone(),
+                NativeEvidenceEvent::Attempt(std::sync::Arc::new(attempt)),
+            )
+            .await
+            .unwrap();
+        for item in pushed_items {
+            handle1.push_model_output(item);
+        }
+        handle1
+            .append_native_evidence(
+                "spawn-sync-crash-req".into(),
+                lease,
+                NativeEvidenceEvent::End,
+            )
+            .await
+            .unwrap();
+        let _ = handle1.get_conversation().await;
+        let (ftx1, frx1) = tokio::sync::oneshot::channel();
+        let _ = persistence1
+            .tx
+            .send(crate::session::persistence::PersistenceMsg::FlushAndAck { respond_to: ftx1 });
+        let _ = frx1.await;
+        cancel1.cancel();
+
+        // Phase 2: restart against disk, verify sync picks up the rolled-back conversation and
+        // `install_spawned_conversation` does NOT re-inject the rolled-back Discovery slice.
+        let loaded = adapter.load_session(&info).await.unwrap();
+        assert_eq!(
+            loaded.chat_history.len(),
+            4,
+            "precondition: crashed disk has [User, Discovery, Discovery, Assistant]"
+        );
+        let persistence2 = crate::session::persistence::new_with_explicit_dir(
+            &info,
+            dir.path().to_path_buf(),
+            acp::ModelId::new("test-model"),
+            xai_grok_sampler::SamplingClient::new(xai_grok_sampler::SamplerConfig::default())
+                .unwrap(),
+            "test-model".into(),
+            crate::session::persistence::ExplicitSessionOpen::Wake,
+        )
+        .await
+        .unwrap();
+        let (event_tx2, _event_rx2) = tokio::sync::mpsc::unbounded_channel();
+        let cancel2 = tokio_util::sync::CancellationToken::new();
+        let handle2 = xai_chat_state::ChatStateActor::spawn(
+            loaded.chat_history.clone(),
+            SamplingConfig::default(),
+            Box::new(
+                crate::session::chat_persistence::ChannelChatPersistence::new(
+                    persistence2.tx.clone(),
+                )
+                .with_loaded_history_pin(loaded.chat_pin),
+            ),
+            event_tx2,
+            cancel2.clone(),
+        );
+        let mut local_conv = loaded.chat_history;
+        sync_spawned_conversation_after_bootstrap(&handle2, &mut local_conv).await;
+        assert_eq!(
+            local_conv.len(),
+            1,
+            "sync must update local_conv to the post-rollback conversation: {local_conv:?}"
+        );
+        assert!(
+            !local_conv
+                .iter()
+                .any(|item| matches!(item, ConversationItem::Discovery { .. })),
+            "rolled-back Discovery slice must not remain in local_conv"
+        );
+
+        install_spawned_conversation(&handle2, local_conv);
+        let _ = handle2.get_conversation().await;
+        let (ftx2, frx2) = tokio::sync::oneshot::channel();
+        let _ = persistence2
+            .tx
+            .send(crate::session::persistence::PersistenceMsg::FlushAndAck { respond_to: ftx2 });
+        let _ = frx2.await;
+
+        let reloaded = adapter.load_session(&info).await.unwrap();
+        assert_eq!(
+            reloaded.chat_history.len(),
+            1,
+            "install_spawned_conversation must not re-inject rolled-back slice onto disk: {:?}",
+            reloaded.chat_history
+        );
+        cancel2.cancel();
     }
 }

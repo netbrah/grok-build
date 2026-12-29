@@ -491,6 +491,15 @@ type HeldTurnBinding = xai_message_delivery_core::TurnBinding<String, TurnEpoch>
 
 pub(super) struct HoldLatch {
     pub(super) binding: HeldTurnBinding,
+    /// Actor-side `unavailable_epoch` when this turn's hold latch was armed.
+    /// If the actor later transitions through native unavailability and round 2's
+    /// FIFO reload clears `unavailable = None`, `unavailable_epoch > armed_unavailable_epoch`
+    /// still proves this owning turn degraded.
+    pub(super) armed_unavailable_epoch: u64,
+    /// Once native history becomes unavailable (or native capture/resolution fails)
+    /// during this latched turn, hold harness inputs for the remainder of the owning
+    /// turn even if a FIFO disk re-read clears `unavailable` meanwhile.
+    pub(super) retain_for_turn: bool,
 }
 
 #[derive(Clone)]
@@ -901,6 +910,7 @@ struct HeldNativeObservation {
     live: bool,
     unavailable: bool,
     chat_closed: bool,
+    unavailable_epoch: u64,
 }
 
 impl SessionActor {
@@ -913,7 +923,7 @@ impl SessionActor {
     }
 
     async fn latched_native_observation(&self) -> Option<HeldNativeObservation> {
-        let read = self.chat_state_handle.read_native_history().await;
+        let (read, unavailable_epoch) = self.chat_state_handle.read_native_history_with_epoch().await;
         let live = read.as_ref().is_ok_and(|read| {
             read.checkpoint.as_ref().is_some_and(|checkpoint| {
                 checkpoint.ledger.groups.iter().any(|group| {
@@ -938,7 +948,34 @@ impl SessionActor {
             live,
             unavailable,
             chat_closed,
+            unavailable_epoch,
         })
+    }
+
+    fn latch_degraded(latch: &HoldLatch, observation: &HeldNativeObservation) -> bool {
+        latch.retain_for_turn
+            || observation.unavailable
+            || observation.unavailable_epoch > latch.armed_unavailable_epoch
+    }
+
+    fn record_unavailable_on_latch(state: &mut State, observation: Option<&HeldNativeObservation>) {
+        let Some(observation) = observation else {
+            return;
+        };
+        if observation.chat_closed {
+            return;
+        }
+        let Some(task) = state.running_task.as_ref() else {
+            return;
+        };
+        let binding =
+            xai_message_delivery_core::TurnBinding::new(task.prompt_id.clone(), task.epoch);
+        if let Some(latch) = state.message_delivery.held_input.latch.as_mut()
+            && latch.binding == binding
+            && Self::latch_degraded(latch, observation)
+        {
+            latch.retain_for_turn = true;
+        }
     }
 
     fn held_matches(state: &State, observation: Option<&HeldNativeObservation>) -> bool {
@@ -955,12 +992,15 @@ impl SessionActor {
         ledger.latch.as_ref().is_some_and(|latch| {
             latch.binding
                 == xai_message_delivery_core::TurnBinding::new(task.prompt_id.clone(), task.epoch)
-        }) && (observation.live || (observation.unavailable && !observation.chat_closed))
+                && (observation.live
+                    || (Self::latch_degraded(latch, observation) && !observation.chat_closed))
+        })
     }
 
     pub(super) async fn native_inputs_held(&self) -> bool {
         let observation = self.held_native_observation().await;
-        let state = self.state.lock().await;
+        let mut state = self.state.lock().await;
+        Self::record_unavailable_on_latch(&mut state, observation.as_ref());
         Self::held_matches(&state, observation.as_ref())
     }
 
@@ -971,6 +1011,7 @@ impl SessionActor {
     ) -> Result<(), acp::Error> {
         let observation = self.held_native_observation().await;
         let mut state = self.state.lock().await;
+        Self::record_unavailable_on_latch(&mut state, observation.as_ref());
         if !Self::held_matches(&state, observation.as_ref()) {
             drop(state);
             self.chat_state_handle.push_user_message(item);
@@ -991,6 +1032,7 @@ impl SessionActor {
     pub(super) async fn hold_inputs_at_native_safe_point(&self) -> bool {
         let observation = self.held_native_observation().await;
         let mut state = self.state.lock().await;
+        Self::record_unavailable_on_latch(&mut state, observation.as_ref());
         let holding = Self::held_matches(&state, observation.as_ref());
         #[cfg(test)]
         super::native_messages_replay_tests::u6_record_native_safe_point(
@@ -1065,6 +1107,7 @@ impl SessionActor {
     pub(super) async fn flush_skills_at_native_safe_point(&self) {
         let observation = self.held_native_observation().await;
         let mut state = self.state.lock().await;
+        Self::record_unavailable_on_latch(&mut state, observation.as_ref());
         if Self::held_matches(&state, observation.as_ref()) {
             if state.message_delivery.held_input.terminal {
                 return;
@@ -1106,6 +1149,11 @@ impl SessionActor {
 
 impl SessionActor {
     pub(super) async fn arm_native_hold_latch(&self) {
+        let (_, unavailable_epoch) = self.chat_state_handle.read_native_history_with_epoch().await;
+        self.arm_native_hold_latch_at_epoch(unavailable_epoch).await;
+    }
+
+    pub(super) async fn arm_native_hold_latch_at_epoch(&self, unavailable_epoch: u64) {
         let mut state = self.state.lock().await;
         if state.message_delivery.held_input.terminal {
             return;
@@ -1120,9 +1168,37 @@ impl SessionActor {
             epoch: format!("{:?}", task.epoch),
         };
         let ledger = &mut state.message_delivery.held_input;
-        ledger.latch = Some(HoldLatch { binding });
+        let (armed_unavailable_epoch, retain_for_turn) = match ledger.latch.as_ref() {
+            Some(existing) if existing.binding == binding => (
+                existing.armed_unavailable_epoch.min(unavailable_epoch),
+                existing.retain_for_turn,
+            ),
+            _ => (unavailable_epoch, false),
+        };
+        ledger.latch = Some(HoldLatch {
+            binding,
+            armed_unavailable_epoch,
+            retain_for_turn,
+        });
         ledger.latch_meta = Some(meta);
         ledger.refresh_header();
+    }
+
+    pub(super) async fn pin_native_hold_for_owning_turn(&self) {
+        let mut state = self.state.lock().await;
+        if state.message_delivery.held_input.terminal {
+            return;
+        }
+        let Some(task) = state.running_task.as_ref() else {
+            return;
+        };
+        let binding =
+            xai_message_delivery_core::TurnBinding::new(task.prompt_id.clone(), task.epoch);
+        if let Some(latch) = state.message_delivery.held_input.latch.as_mut()
+            && latch.binding == binding
+        {
+            latch.retain_for_turn = true;
+        }
     }
 }
 
@@ -1208,6 +1284,7 @@ impl SessionActor {
         let mut missing_stamp_report = None;
         let committed = {
             let mut state = self.state.lock().await;
+            Self::record_unavailable_on_latch(&mut state, observation.as_ref());
             let current = state.running_task.as_ref().map(|task| {
                 xai_message_delivery_core::TurnBinding::new(task.prompt_id.clone(), task.epoch)
             });
@@ -1515,7 +1592,7 @@ impl SessionActor {
             return false;
         }
         // Custody outlives the turn's native-selection context.
-        let read = self.chat_state_handle.read_native_history().await;
+        let (read, unavailable_epoch) = self.chat_state_handle.read_native_history_with_epoch().await;
         let unavailable = read.as_ref().map_or(true, |read| read.checkpoint.is_none());
         let chat_closed = read.is_err()
             && self.chat_state_handle.get_sampling_config().await.is_none();
@@ -1548,7 +1625,17 @@ impl SessionActor {
             if chat_closed {
                 self.settle_held_inputs_terminal(&mut state)
             } else {
-                unavailable.then(|| {
+                let retained_after_unavailable = unavailable
+                    || state
+                        .message_delivery
+                        .held_input
+                        .latch
+                        .as_ref()
+                        .is_some_and(|latch| {
+                            latch.retain_for_turn
+                                || unavailable_epoch > latch.armed_unavailable_epoch
+                        });
+                retained_after_unavailable.then(|| {
                     let record = HeldInputHostRecord {
                         reason: "retained_view_unavailable",
                         bands: self.held_input_bands(&state),
@@ -1637,6 +1724,7 @@ impl SessionActor {
     pub(super) async fn queue_active_peer_text(&self, text: String) -> bool {
         let observation = self.latched_native_observation().await;
         let mut state = self.state.lock().await;
+        Self::record_unavailable_on_latch(&mut state, observation.as_ref());
         let holding = Self::held_matches(&state, observation.as_ref());
         let entry = PendingInterjection { text, attachments: Vec::new() };
         if holding {
@@ -1656,6 +1744,7 @@ impl SessionActor {
     pub(super) async fn queue_active_native_peer(&self, item: ConversationItem) {
         let observation = self.latched_native_observation().await;
         let mut state = self.state.lock().await;
+        Self::record_unavailable_on_latch(&mut state, observation.as_ref());
         let holding = Self::held_matches(&state, observation.as_ref());
         if let Ok(mut buffered) = self.pending_native_agent_messages.lock()
             && (!holding || state.message_delivery.held_input.peer_band_available(buffered.len()))

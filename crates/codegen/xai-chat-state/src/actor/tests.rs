@@ -23403,5 +23403,3794 @@ async fn fleet_r2_not_intact_plain_no_authority_stale_before_stays_failed_closed
     worker.abort();
 }
 
+/// Hold-boost regression: `native_primary_capture_status` reports the actor-side capture
+/// failure even after `End` + FIFO reload clears `unavailable` and C4 rejects the orphan
+/// Pending primary, while still returning `Ok(())` when the shell's 6 s timeout fired on
+/// a slow capture write that succeeded in the actor.
+#[tokio::test]
+async fn fleet_r2_capture_status_preserves_failure_across_reload_and_allows_slow_success() {
+    use xai_grok_sampling_types::conversation::native_search_history::*;
 
+    // Case 1: capture write times out (`Indeterminate`), lands late on disk, `End` + FIFO
+    // reload clears `unavailable`, yet `native_primary_capture_status` still reports
+    // `Err(Indeterminate)` so the shell refuses before pushing unlinked Discovery items.
+    {
+        let disk = KpbDisk::default();
+        let (control, handle, token, worker) = fleet_fifo_spawn(
+            &disk,
+            crate::actor::NativeTimeouts {
+                capture_write: KPIH_SHORT_LIMIT,
+                reload_read: KPIH_SHORT_LIMIT,
+                ..crate::actor::NativeTimeouts::PRODUCTION
+            },
+        );
+        handle.push_user_message(ConversationItem::user("capture fail turn 1"));
+        let lease = handle
+            .begin_native_primary_capture("mock".into(), "fleet-cap-status-1".into(), 1, None)
+            .await
+            .unwrap();
+        let (attempt, _items) = fleet_attempt_and_items("cap_status_fail");
+        let (entered, release) = control.arm_native_write();
+        let refused = handle
+            .append_native_evidence(
+                "fleet-cap-status-1".into(),
+                lease.clone(),
+                NativeEvidenceEvent::Attempt(std::sync::Arc::new(attempt)),
+            )
+            .await;
+        assert_eq!(refused.err(), Some(NativeUnavailable::Indeterminate));
+        entered.await.unwrap();
+        release.send(FleetGateAction::Land).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while kpih_stored_generation(&disk) != Some(1) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
 
+        // Stream End triggers FIFO reload (clearing `unavailable` and C4-rejecting gen 1 -> 2).
+        let end = handle
+            .append_native_evidence(
+                "fleet-cap-status-1".into(),
+                lease.clone(),
+                NativeEvidenceEvent::End,
+            )
+            .await;
+        assert!(end.is_ok(), "End must succeed after reload: {end:?}");
+        let (read, epoch_after_reload) = handle.read_native_history_with_epoch().await;
+        assert!(read.is_ok(), "round 2 reload must clear unavailable: {read:?}");
+        assert_eq!(read.unwrap().checkpoint.unwrap().record.generation, 2);
+        assert!(
+            epoch_after_reload > 0,
+            "unavailable_epoch must advance across Indeterminate + reload clear"
+        );
+
+        // Even though `unavailable` is now cleared, this lease's capture failed!
+        let status = handle.native_primary_capture_status(lease.clone(), true).await;
+        assert_eq!(
+            status,
+            Err(NativeUnavailable::Indeterminate),
+            "capture failure must remain visible to the owning turn after FIFO reload"
+        );
+        // resolve_native_primary also surfaces the recorded capture failure (not StaleHistory).
+        let resolve_err = handle
+            .resolve_native_primary(
+                lease,
+                crate::persistence::native::NativePrimaryDecision::Rejected,
+            )
+            .await
+            .err();
+        assert_eq!(resolve_err, Some(NativeUnavailable::Indeterminate));
+        token.cancel();
+        worker.abort();
+    }
+
+    // Case 2: shell's 6 s wait marks `lease.unavailable(Indeterminate)`, but the actor's
+    // 30 s capture write succeeds -> `native_primary_capture_status` must return `Ok(())`
+    // and `unavailable_epoch` must remain 0.
+    {
+        let disk = KpbDisk::default();
+        let (control, handle, token, worker) = fleet_fifo_spawn(
+            &disk,
+            crate::actor::NativeTimeouts {
+                capture_write: Duration::from_secs(5),
+                reload_read: KPIH_SHORT_LIMIT,
+                ..crate::actor::NativeTimeouts::PRODUCTION
+            },
+        );
+        handle.push_user_message(ConversationItem::user("slow capture ok turn 1"));
+        let lease = handle
+            .begin_native_primary_capture("mock".into(), "fleet-cap-status-2".into(), 1, None)
+            .await
+            .unwrap();
+        let (attempt, _items) = fleet_attempt_and_items("cap_status_ok");
+        let (entered, release) = control.arm_native_write();
+        let cap_task = tokio::spawn({
+            let handle = handle.clone();
+            let lease = lease.clone();
+            async move {
+                handle
+                    .append_native_evidence(
+                        "fleet-cap-status-2".into(),
+                        lease,
+                        NativeEvidenceEvent::Attempt(std::sync::Arc::new(attempt)),
+                    )
+                    .await
+            }
+        });
+        entered.await.unwrap();
+        lease.unavailable(NativeUnavailable::Indeterminate);
+        release.send(FleetGateAction::Land).unwrap();
+        assert!(cap_task.await.unwrap().is_ok());
+
+        let (read, epoch) = handle.read_native_history_with_epoch().await;
+        assert!(read.is_ok());
+        assert_eq!(epoch, 0, "slow-but-succeeding capture must not bump unavailable_epoch");
+        let status = handle.native_primary_capture_status(lease, true).await;
+        assert_eq!(
+            status,
+            Ok(()),
+            "slow capture write that succeeded in actor must report Ok(())"
+        );
+        token.cancel();
+        worker.abort();
+    }
+
+    // Case 3: `ConflictingObservation` records `owner.capture_failure` even though
+    // `self.state.native.unavailable` stays `None`, so both `native_primary_capture_status`
+    // and `resolve_native_primary` surface `ConflictingObservation`.
+    {
+        let disk = KpbDisk::default();
+        let (_control, handle, token, worker) =
+            fleet_fifo_spawn(&disk, crate::actor::NativeTimeouts::PRODUCTION);
+        handle.push_user_message(ConversationItem::user("conflicting observation capture status"));
+        let lease = handle
+            .begin_native_primary_capture("mock".into(), "fleet-cap-conflict".into(), 1, None)
+            .await
+            .unwrap();
+        let (mut attempt1, _items1) = fleet_attempt_and_items("cap_conflict_1");
+        attempt1.attempt = 1;
+        attempt1.admitted = false;
+        assert!(
+            handle
+                .append_native_evidence(
+                    "fleet-cap-conflict".into(),
+                    lease.clone(),
+                    NativeEvidenceEvent::Attempt(std::sync::Arc::new(attempt1)),
+                )
+                .await
+                .is_ok()
+        );
+        let (mut attempt1_diff, _items2) = fleet_attempt_and_items("cap_conflict_2");
+        attempt1_diff.attempt = 1;
+        attempt1_diff.admitted = false;
+        let conflict = handle
+            .append_native_evidence(
+                "fleet-cap-conflict".into(),
+                lease.clone(),
+                NativeEvidenceEvent::Attempt(std::sync::Arc::new(attempt1_diff)),
+            )
+            .await;
+        assert_eq!(conflict.err(), Some(NativeUnavailable::ConflictingObservation));
+        assert!(
+            handle.read_native_history().await.is_ok(),
+            "ConflictingObservation does not poison global native history"
+        );
+        assert_eq!(
+            handle.native_primary_capture_status(lease.clone(), false).await,
+            Err(NativeUnavailable::ConflictingObservation),
+            "native_primary_capture_status must report ConflictingObservation"
+        );
+        assert_eq!(
+            handle
+                .resolve_native_primary(
+                    lease,
+                    crate::persistence::native::NativePrimaryDecision::Rejected,
+                )
+                .await
+                .err(),
+            Some(NativeUnavailable::ConflictingObservation)
+        );
+        token.cancel();
+        worker.abort();
+    }
+
+    // Case 4: Cleanly finished non-admitted lease returns `Ok(())` when `expects_primary == false`,
+    // whereas an uncaptured `expects_primary == true` lease (e.g., sampler dropped attempt on
+    // `Capacity`) must refuse with `Err(...)`.
+    {
+        let disk = KpbDisk::default();
+        let (_control, handle, token, worker) =
+            fleet_fifo_spawn(&disk, crate::actor::NativeTimeouts::PRODUCTION);
+        handle.push_user_message(ConversationItem::user("plain vs uncaptured discovery"));
+        let plain_lease = handle
+            .begin_native_primary_capture("mock".into(), "fleet-cap-plain".into(), 1, None)
+            .await
+            .unwrap();
+        assert!(
+            handle
+                .append_native_evidence(
+                    "fleet-cap-plain".into(),
+                    plain_lease.clone(),
+                    NativeEvidenceEvent::End,
+                )
+                .await
+                .is_ok()
+        );
+        assert_eq!(
+            handle.native_primary_capture_status(plain_lease, false).await,
+            Ok(()),
+            "cleanly finished non-admitted lease must succeed when expects_primary is false"
+        );
+
+        let dropped_lease = handle
+            .begin_native_primary_capture("mock".into(), "fleet-cap-dropped".into(), 1, None)
+            .await
+            .unwrap();
+        dropped_lease.unavailable(NativeUnavailable::Capacity);
+        assert!(
+            handle
+                .append_native_evidence(
+                    "fleet-cap-dropped".into(),
+                    dropped_lease.clone(),
+                    NativeEvidenceEvent::End,
+                )
+                .await
+                .is_ok()
+        );
+        assert_eq!(
+            handle.native_primary_capture_status(dropped_lease, true).await,
+            Err(NativeUnavailable::Indeterminate),
+            "uncaptured discovery primary must refuse even if actor never saw Attempt"
+        );
+        token.cancel();
+        worker.abort();
+    }
+
+    // Case 5: If attempt 1 installed `owner.primary_pending` cleanly and a later conflicting
+    // observation on the same lease sets `owner.capture_failure`, `native_primary_capture_status`
+    // refuses AND resolving the lease as `Rejected` cleanly rejects the live `Pending` primary
+    // on disk rather than stranding it.
+    {
+        let disk = KpbDisk::default();
+        let (_control, handle, token, worker) =
+            fleet_fifo_spawn(&disk, crate::actor::NativeTimeouts::PRODUCTION);
+        handle.push_user_message(ConversationItem::user(
+            "pending primary rejected after late conflict",
+        ));
+        let lease = handle
+            .begin_native_primary_capture("mock".into(), "fleet-cap-pending-conflict".into(), 1, None)
+            .await
+            .unwrap();
+        let (mut attempt1, _items1) = fleet_attempt_and_items("cap_pending_1");
+        attempt1.attempt = 1;
+        attempt1.admitted = true;
+        assert!(
+            handle
+                .append_native_evidence(
+                    "fleet-cap-pending-conflict".into(),
+                    lease.clone(),
+                    NativeEvidenceEvent::Attempt(std::sync::Arc::new(attempt1)),
+                )
+                .await
+                .is_ok()
+        );
+        let (mut attempt1_conflict, _items2) = fleet_attempt_and_items("cap_pending_2");
+        attempt1_conflict.attempt = 1;
+        attempt1_conflict.admitted = true;
+        assert_eq!(
+            handle
+                .append_native_evidence(
+                    "fleet-cap-pending-conflict".into(),
+                    lease.clone(),
+                    NativeEvidenceEvent::Attempt(std::sync::Arc::new(attempt1_conflict)),
+                )
+                .await
+                .err(),
+            Some(NativeUnavailable::ConflictingObservation)
+        );
+        assert_eq!(
+            handle.native_primary_capture_status(lease.clone(), true).await,
+            Err(NativeUnavailable::ConflictingObservation)
+        );
+        assert!(
+            handle
+                .resolve_native_primary(
+                    lease,
+                    crate::persistence::native::NativePrimaryDecision::Rejected,
+                )
+                .await
+                .is_ok(),
+            "early-return rejection must clear an installed primary_pending"
+        );
+        let read = handle.read_native_history().await.unwrap();
+        let checkpoint = read.checkpoint.expect("checkpoint should exist");
+        assert!(
+            checkpoint.pending_primary_keys().is_empty(),
+            "rejected primary must not remain Pending on disk"
+        );
+        token.cancel();
+        worker.abort();
+    }
+
+    // Case 6: Non-clearable `Capacity` on attempt 1 (which does not set `lease.unavailable` or
+    // global `self.state.native.unavailable`) must NOT be wiped if a subsequent attempt 2 on the
+    // same lease installs `owner.primary_pending` cleanly; and calling `lease.finish()` +
+    // `resolve_native_primary(..., Rejected)` still cleanly rejects attempt 2's `Pending` primary.
+    {
+        let disk = KpbDisk::default();
+        let (_control, handle, token, worker) =
+            fleet_fifo_spawn(&disk, crate::actor::NativeTimeouts::PRODUCTION);
+        handle.push_user_message(ConversationItem::user(
+            "non-clearable capacity failure preserved across later attempt",
+        ));
+        let lease = handle
+            .begin_native_primary_capture("mock".into(), "fleet-cap-capacity-sticky".into(), 1, None)
+            .await
+            .unwrap();
+        let (mut oversized_attempt1, _items1) = fleet_attempt_and_items("cap_sticky_1");
+        oversized_attempt1.attempt = 1;
+        oversized_attempt1.admitted = false;
+        oversized_attempt1.source_stop_reason = Some("x".repeat((NATIVE_RESPONSE_BYTES as usize) + 64));
+        assert_eq!(
+            handle
+                .append_native_evidence(
+                    "fleet-cap-capacity-sticky".into(),
+                    lease.clone(),
+                    NativeEvidenceEvent::Attempt(std::sync::Arc::new(oversized_attempt1)),
+                )
+                .await
+                .err(),
+            Some(NativeUnavailable::Capacity)
+        );
+        // Attempt 2 on the same lease installs cleanly, yet must NOT wipe non-clearable Capacity.
+        let (mut attempt2, _items2) = fleet_attempt_and_items("cap_sticky_2");
+        attempt2.attempt = 2;
+        attempt2.admitted = true;
+        let a2_res = handle
+            .append_native_evidence(
+                "fleet-cap-capacity-sticky".into(),
+                lease.clone(),
+                NativeEvidenceEvent::Attempt(std::sync::Arc::new(attempt2)),
+            )
+            .await;
+        assert!(a2_res.is_ok(), "attempt 2 install failed unexpectedly: {a2_res:?}");
+        assert_eq!(
+            handle.native_primary_capture_status(lease.clone(), true).await,
+            Err(NativeUnavailable::Capacity),
+            "subsequent attempt install must not wipe non-clearable Capacity"
+        );
+        lease.finish();
+        assert!(
+            handle
+                .resolve_native_primary(
+                    lease,
+                    crate::persistence::native::NativePrimaryDecision::Rejected,
+                )
+                .await
+                .is_ok(),
+            "finished lease must still reject its installed primary_pending on disk"
+        );
+        let read = handle.read_native_history().await.unwrap();
+        let checkpoint = read.checkpoint.expect("checkpoint should exist");
+        assert!(
+            checkpoint.pending_primary_keys().is_empty(),
+            "attempt 2 primary must not remain Pending on disk"
+        );
+        token.cancel();
+        worker.abort();
+    }
+
+    // Case 7: If `native_primary_capture_status(..., true)` refuses before any `Attempt` reaches
+    // the actor (e.g. `STREAM_DRAIN_TIMEOUT` while `Attempt` is still in `sampler_event_rx`),
+    // calling `lease.finish()` fences off a late `Attempt` so it cannot strand a `Pending` primary.
+    {
+        let disk = KpbDisk::default();
+        let (_control, handle, token, worker) =
+            fleet_fifo_spawn(&disk, crate::actor::NativeTimeouts::PRODUCTION);
+        handle.push_user_message(ConversationItem::user(
+            "late attempt fenced after early-return finish",
+        ));
+        let lease = handle
+            .begin_native_primary_capture("mock".into(), "fleet-cap-late-fence".into(), 1, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            handle.native_primary_capture_status(lease.clone(), true).await,
+            Err(NativeUnavailable::Indeterminate)
+        );
+        lease.finish();
+        assert_eq!(
+            handle
+                .resolve_native_primary(
+                    lease.clone(),
+                    crate::persistence::native::NativePrimaryDecision::Rejected,
+                )
+                .await
+                .err(),
+            Some(NativeUnavailable::StaleHistory)
+        );
+        let (mut late_attempt, _items) = fleet_attempt_and_items("cap_late_fence");
+        late_attempt.attempt = 1;
+        late_attempt.admitted = true;
+        assert_eq!(
+            handle
+                .append_native_evidence(
+                    "fleet-cap-late-fence".into(),
+                    lease.clone(),
+                    NativeEvidenceEvent::Attempt(std::sync::Arc::new(late_attempt)),
+                )
+                .await
+                .err(),
+            Some(NativeUnavailable::StaleHistory),
+            "late Attempt after lease.finish() must be rejected before writing Pending primary"
+        );
+        let read = handle.read_native_history().await.unwrap();
+        assert!(
+            read.checkpoint
+                .as_ref()
+                .is_none_or(|cp| cp.pending_primary_keys().is_empty()),
+            "fenced late Attempt must never leave a Pending primary on disk"
+        );
+        token.cancel();
+        worker.abort();
+    }
+}
+
+/// Formal hold-boost finding 1: a non-admitted lease that buffered an attempt and then
+/// recorded a capture failure is kept past `End` so the status query can read the failure.
+/// Its buffered attempts can never be published once the lease is finished, so they must
+/// not keep `native_source_unretained()` true and block compaction.
+#[tokio::test]
+async fn fleet_hold_boost_failed_lease_kept_past_end_does_not_strand_pending() {
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    {
+        let disk = KpbDisk::default();
+        let (_control, handle, token, worker) =
+            fleet_fifo_spawn(&disk, crate::actor::NativeTimeouts::PRODUCTION);
+        handle.push_user_message(ConversationItem::user("failed lease pending conflict"));
+        let lease = handle
+            .begin_native_primary_capture("mock".into(), "fleet-hb-pending-conflict".into(), 1, None)
+            .await
+            .unwrap();
+        let (mut attempt1, _items1) = fleet_attempt_and_items("hb_pending_1");
+        attempt1.attempt = 1;
+        attempt1.admitted = false;
+        handle
+            .append_native_evidence(
+                "fleet-hb-pending-conflict".into(),
+                lease.clone(),
+                NativeEvidenceEvent::Attempt(std::sync::Arc::new(attempt1)),
+            )
+            .await
+            .unwrap();
+        assert!(
+            handle.native_source_unretained().await,
+            "precondition: a buffered attempt is unretained source"
+        );
+        let (mut attempt1_diff, _items2) = fleet_attempt_and_items("hb_pending_2");
+        attempt1_diff.attempt = 1;
+        attempt1_diff.admitted = false;
+        let conflict = handle
+            .append_native_evidence(
+                "fleet-hb-pending-conflict".into(),
+                lease.clone(),
+                NativeEvidenceEvent::Attempt(std::sync::Arc::new(attempt1_diff)),
+            )
+            .await;
+        assert_eq!(conflict.err(), Some(NativeUnavailable::ConflictingObservation));
+        let end = handle
+            .append_native_evidence(
+                "fleet-hb-pending-conflict".into(),
+                lease.clone(),
+                NativeEvidenceEvent::End,
+            )
+            .await;
+        assert!(end.is_ok(), "End: {end:?}");
+        assert_eq!(
+            handle.native_primary_capture_status(lease.clone(), false).await,
+            Err(NativeUnavailable::ConflictingObservation),
+            "the kept lease must still report its capture failure after End"
+        );
+        assert!(
+            !handle.native_source_unretained().await,
+            "a finished failed lease's buffered attempts can never be published"
+        );
+        token.cancel();
+        worker.abort();
+    }
+
+    // Known-bad is not driven here: a second open primary lease is refused with
+    // Capacity, and the End rule does not depend on why `capture_failure` is set.
+    // Under known-bad, begin returns before collecting finished leases, so a
+    // stranded pending would refuse compaction until the latch clears.
+}
+
+/// Formal hold-boost finding 2 actor-level unit tests:
+/// 1. Lost `Committed` ack whose write never landed: `settle_native_primary_commit` runs FIFO
+///    reload + C4 orphan rejection, rolls back the pushed uncommitted response items from memory
+///    and disk, and returns `Ok(NotCommitted)`.
+/// 2. Lost `Committed` ack whose write DID land: `settle_native_primary_commit` recovers
+///    `Committed` with intact items and returns `Ok(Committed)`.
+/// 3. Transient reload timeout on `settle_native_primary_commit`: keeps `unsettled_primary_commits`
+///    and returns `Err(Indeterminate)`; a later `push_user_message` reloads, C4 rejects the orphan,
+///    and reconciles the uncommitted items before pushing the new user prompt.
+/// 4. Known-bad error (`Persistence`) on `resolve_native_primary(Committed)`: stays failed closed
+///    (does not weaken the clearing policy) and returns `Err(Persistence)`.
+#[tokio::test]
+async fn fleet_finding2_settle_primary_commit_reconciles_uncommitted_and_preserves_landed() {
+    use crate::persistence::native::{NativePrimaryCommitSettlement, NativePrimaryDecision};
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+
+    // Case 1: Timed-out `Committed` resolve never landed -> settle rejects orphan and rolls back.
+    {
+        let disk = KpbDisk::default();
+        let (control, handle, token, worker) = fleet_fifo_spawn(
+            &disk,
+            crate::actor::NativeTimeouts {
+                primary_write: KPIH_SHORT_LIMIT,
+                reload_read: KPIH_SHORT_LIMIT,
+                ..crate::actor::NativeTimeouts::PRODUCTION
+            },
+        );
+        handle.push_user_message(ConversationItem::user("finding2 case 1 prompt"));
+        let lease = fleet_commit_capture_turn(&handle, "fleet-f2-abort", 1, "f2a").await;
+        assert!(
+            handle
+                .get_conversation()
+                .await
+                .iter()
+                .any(|item| matches!(item, ConversationItem::Discovery { .. })),
+            "precondition: response items were pushed before resolve"
+        );
+
+        let (entered, release) = control.arm_native_write();
+        let err = handle
+            .resolve_native_primary(lease.clone(), NativePrimaryDecision::Committed)
+            .await
+            .err();
+        assert_eq!(err, Some(NativeUnavailable::Indeterminate));
+        entered.await.unwrap();
+        release.send(FleetGateAction::Abort).unwrap();
+
+        let settled = handle.settle_native_primary_commit(lease, true).await;
+        assert_eq!(settled, Ok(NativePrimaryCommitSettlement::NotCommitted));
+        assert_eq!(n17p_resolutions(&disk), vec!["Rejected".to_string()]);
+        let conv = handle.get_conversation().await;
+        assert_eq!(
+            conv.len(),
+            1,
+            "uncommitted response items must be rolled back from memory: {conv:?}"
+        );
+        assert!(
+            !conv
+                .iter()
+                .any(|item| matches!(item, ConversationItem::Discovery { .. })),
+            "no unlinked Discovery item may remain in memory"
+        );
+        let disk_history = disk.history.lock().unwrap().clone();
+        assert_eq!(
+            disk_history.len(),
+            1,
+            "uncommitted response items must be rolled back on disk too"
+        );
+        assert!(
+            handle.read_native_history().await.is_ok(),
+            "native history must remain readable after reconciliation"
+        );
+        token.cancel();
+        worker.abort();
+    }
+
+    // Case 2: Timed-out `Committed` resolve DID land -> settle recovers `Committed` and keeps items.
+    {
+        let disk = KpbDisk::default();
+        let (control, handle, token, worker) = fleet_fifo_spawn(
+            &disk,
+            crate::actor::NativeTimeouts {
+                primary_write: KPIH_SHORT_LIMIT,
+                reload_read: KPIH_SHORT_LIMIT,
+                ..crate::actor::NativeTimeouts::PRODUCTION
+            },
+        );
+        handle.push_user_message(ConversationItem::user("finding2 case 2 prompt"));
+        let lease = fleet_commit_capture_turn(&handle, "fleet-f2-land", 1, "f2l").await;
+        let len_before = handle.get_conversation().await.len();
+        assert!(len_before > 1);
+
+        let (entered, release) = control.arm_native_write();
+        let err = handle
+            .resolve_native_primary(lease.clone(), NativePrimaryDecision::Committed)
+            .await
+            .err();
+        assert_eq!(err, Some(NativeUnavailable::Indeterminate));
+        entered.await.unwrap();
+        release.send(FleetGateAction::Land).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while kpih_stored_generation(&disk) != Some(2) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let settled = handle.settle_native_primary_commit(lease, true).await;
+        assert_eq!(settled, Ok(NativePrimaryCommitSettlement::Committed));
+        assert_eq!(n17p_resolutions(&disk), vec!["Committed".to_string()]);
+        assert_eq!(
+            handle.get_conversation().await.len(),
+            len_before,
+            "landed commit must keep all pushed response items intact"
+        );
+        token.cancel();
+        worker.abort();
+    }
+
+    // Case 3: Immediate settle hits transient reload timeout (write still blocked on FIFO worker);
+    // once write drains without landing, the next turn's `push_user_message` reloads, C4 rejects
+    // the orphan, and reconciles uncommitted items before pushing the new user prompt.
+    {
+        let disk = KpbDisk::default();
+        let (control, handle, token, worker) = fleet_fifo_spawn(
+            &disk,
+            crate::actor::NativeTimeouts {
+                primary_write: KPIH_SHORT_LIMIT,
+                reload_read: KPIH_SHORT_LIMIT,
+                ..crate::actor::NativeTimeouts::PRODUCTION
+            },
+        );
+        handle.push_user_message(ConversationItem::user("finding2 case 3 turn 1"));
+        let lease = fleet_commit_capture_turn(&handle, "fleet-f2-delayed", 1, "f2d").await;
+
+        let (entered, release) = control.arm_native_write();
+        let err = handle
+            .resolve_native_primary(lease.clone(), NativePrimaryDecision::Committed)
+            .await
+            .err();
+        assert_eq!(err, Some(NativeUnavailable::Indeterminate));
+        entered.await.unwrap();
+
+        // While the write is still blocked on the FIFO worker, settle's reload times out.
+        let settle_err = handle.settle_native_primary_commit(lease, true).await;
+        assert_eq!(settle_err, Err(NativeUnavailable::Indeterminate));
+
+        // Now the write drains without landing.
+        release.send(FleetGateAction::Abort).unwrap();
+
+        // Next turn pushes a user message -> reload + C4 + deferred reconciliation before push!
+        handle
+            .push_user_message_and_ack(ConversationItem::user("finding2 case 3 turn 2"))
+            .await;
+        assert_eq!(n17p_resolutions(&disk), vec!["Rejected".to_string()]);
+        let conv = handle.get_conversation().await;
+        assert_eq!(
+            conv.len(),
+            2,
+            "only turn 1 prompt and turn 2 prompt should remain after deferred reconciliation: {conv:?}"
+        );
+        assert!(
+            !conv
+                .iter()
+                .any(|item| matches!(item, ConversationItem::Discovery { .. })),
+            "deferred reconciliation must remove unlinked Discovery items"
+        );
+        assert!(
+            handle.read_native_history().await.is_ok(),
+            "native history must be healthy after deferred recovery"
+        );
+        token.cancel();
+        worker.abort();
+    }
+
+    // Case 4: Known-bad error (`Persistence`) on `resolve_native_primary(Committed)` stays closed.
+    {
+        let disk = KpbDisk::default();
+        let (control, handle, token, worker) = fleet_fifo_spawn(
+            &disk,
+            crate::actor::NativeTimeouts {
+                primary_write: KPIH_SHORT_LIMIT,
+                reload_read: KPIH_SHORT_LIMIT,
+                ..crate::actor::NativeTimeouts::PRODUCTION
+            },
+        );
+        handle.push_user_message(ConversationItem::user("finding2 case 4 known-bad"));
+        let lease = fleet_commit_capture_turn(&handle, "fleet-f2-kb", 1, "f2k").await;
+
+        let (entered, release) = control.arm_native_write();
+        let resolve_fut =
+            handle.resolve_native_primary(lease.clone(), NativePrimaryDecision::Committed);
+        let (res, _) = tokio::join!(resolve_fut, async {
+            entered.await.unwrap();
+            release
+                .send(FleetGateAction::FailWith(NativeUnavailable::Persistence))
+                .unwrap();
+        });
+        assert_eq!(res.err(), Some(NativeUnavailable::Persistence));
+
+        let settled = handle.settle_native_primary_commit(lease, true).await;
+        assert_eq!(
+            settled,
+            Err(NativeUnavailable::Persistence),
+            "known-bad Persistence must stay failed closed"
+        );
+        assert_eq!(
+            handle.read_native_history().await.err(),
+            Some(NativeUnavailable::Persistence),
+            "known-bad must not clear on reload"
+        );
+        token.cancel();
+        worker.abort();
+    }
+}
+
+async fn fleet_finding2_capture_with_client_tool(
+    handle: &crate::handle::ChatStateHandle,
+    request: &str,
+    turn: u64,
+    call_id: &str,
+) -> xai_grok_sampling_types::conversation::native_search_history::NativeCaptureLease {
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let attempt = s3l_attempt(
+        S3lProfile::Observed,
+        1,
+        "tool_use",
+        vec![
+            s3l_json!({"type":"server_tool_use","id":format!("srv_{call_id}"),"name":"tool_search_tool_regex","input":{"query":"lookup"}}),
+            s3l_json!({"type":"tool_use","id":call_id,"name":"alpha__lookup","input":{}}),
+        ],
+    );
+    let items = s3l_output_items(&attempt);
+    let lease = handle
+        .begin_native_primary_capture("mock".into(), request.into(), turn, None)
+        .await
+        .unwrap();
+    handle
+        .append_native_evidence(
+            request.into(),
+            lease.clone(),
+            NativeEvidenceEvent::Attempt(attempt),
+        )
+        .await
+        .unwrap();
+    for item in &items {
+        handle.push_model_output(item.clone());
+    }
+    handle
+        .append_native_evidence(request.into(), lease.clone(), NativeEvidenceEvent::End)
+        .await
+        .unwrap();
+    handle.get_conversation().await;
+    lease
+}
+
+/// Edge-case regression A (Inactive-row passive capture): when `settle_native_primary_commit` is
+/// NOT called (because an Inactive turn completed and pushed its `ToolResult`), a later
+/// `push_user_message` must NOT retroactively delete Turn 1's `[Discovery, Assistant(tool_use)]`
+/// and orphan its `ToolResult`.
+#[tokio::test]
+async fn fleet_finding2_inactive_passive_capture_preserves_accepted_response() {
+    use crate::persistence::native::NativePrimaryDecision;
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+
+    let disk = KpbDisk::default();
+    let (control, handle, token, worker) = fleet_fifo_spawn(
+        &disk,
+        crate::actor::NativeTimeouts {
+            primary_write: KPIH_SHORT_LIMIT,
+            reload_read: KPIH_SHORT_LIMIT,
+            ..crate::actor::NativeTimeouts::PRODUCTION
+        },
+    );
+    handle.push_user_message(ConversationItem::user("inactive turn 1"));
+    let lease =
+        fleet_finding2_capture_with_client_tool(&handle, "fleet-f2-inactive", 1, "c_inactive")
+            .await;
+
+    let (entered, release) = control.arm_native_write();
+    let err = handle
+        .resolve_native_primary(lease, NativePrimaryDecision::Committed)
+        .await
+        .err();
+    assert_eq!(err, Some(NativeUnavailable::Indeterminate));
+    entered.await.unwrap();
+    release.send(FleetGateAction::Abort).unwrap();
+
+    // Inactive turn proceeds, runs client tool, pushes ToolResult, then Turn 2 starts.
+    handle.push_tool_result(ConversationItem::tool_result(
+        "c_inactive",
+        "tool output ok",
+    ));
+    handle
+        .push_user_message_and_ack(ConversationItem::user("inactive turn 2"))
+        .await;
+
+    let conv = handle.get_conversation().await;
+    let has_assistant_call = conv.iter().any(|item| match item {
+        ConversationItem::Assistant(a) => {
+            a.tool_calls.iter().any(|tc| tc.id.as_ref() == "c_inactive")
+        }
+        _ => false,
+    });
+    let has_tool_result = conv.iter().any(|item| match item {
+        ConversationItem::ToolResult(r) => r.tool_call_id == "c_inactive",
+        _ => false,
+    });
+    assert!(
+        has_assistant_call && has_tool_result,
+        "Inactive turn's accepted Assistant(tool_use) must NOT be retroactively deleted from under its ToolResult: {conv:?}"
+    );
+    token.cancel();
+    worker.abort();
+}
+
+/// Edge-case regression B: transient settle timeout followed by `repair_dangling_after_harness_halt`
+/// must reconcile the uncommitted slice BEFORE synthesizing any `ToolResult`, leaving zero orphan
+/// `ToolResult`s in memory or on disk.
+#[tokio::test]
+async fn fleet_finding2_transient_settle_then_harness_halt_leaves_no_orphan_tool_result() {
+    use crate::persistence::native::NativePrimaryDecision;
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+
+    let disk = KpbDisk::default();
+    let (control, handle, token, worker) = fleet_fifo_spawn(
+        &disk,
+        crate::actor::NativeTimeouts {
+            primary_write: KPIH_SHORT_LIMIT,
+            reload_read: KPIH_SHORT_LIMIT,
+            ..crate::actor::NativeTimeouts::PRODUCTION
+        },
+    );
+    handle.push_user_message(ConversationItem::user("halt turn 1"));
+    let lease =
+        fleet_finding2_capture_with_client_tool(&handle, "fleet-f2-halt", 1, "c_halt").await;
+
+    let (entered, release) = control.arm_native_write();
+    let err = handle
+        .resolve_native_primary(lease.clone(), NativePrimaryDecision::Committed)
+        .await
+        .err();
+    assert_eq!(err, Some(NativeUnavailable::Indeterminate));
+    entered.await.unwrap();
+
+    // Immediate settle hits transient reload timeout while write is still blocked.
+    assert_eq!(
+        handle.settle_native_primary_commit(lease, true).await,
+        Err(NativeUnavailable::Indeterminate)
+    );
+    release.send(FleetGateAction::Abort).unwrap();
+
+    // Harness halt / cancel repair runs after disk recovers, BEFORE Turn 2 user prompt.
+    handle.repair_dangling_after_harness_halt("user_cancel", HashMap::new());
+    handle
+        .push_user_message_and_ack(ConversationItem::user("halt turn 2"))
+        .await;
+
+    let conv = handle.get_conversation().await;
+    assert!(
+        !conv
+            .iter()
+            .any(|item| matches!(item, ConversationItem::Discovery { .. })),
+        "unlinked Discovery must be reconciled out before halt repair: {conv:?}"
+    );
+    assert!(
+        !conv
+            .iter()
+            .any(|item| matches!(item, ConversationItem::ToolResult(_))),
+        "no orphaned synthetic ToolResult may exist after halt repair + reconciliation: {conv:?}"
+    );
+    assert_eq!(
+        conv.len(),
+        2,
+        "only turn 1 and turn 2 user prompts must remain: {conv:?}"
+    );
+    assert_eq!(
+        disk.history.lock().unwrap().len(),
+        2,
+        "disk history must also contain only the 2 user prompts"
+    );
+    token.cancel();
+    worker.abort();
+}
+
+/// Edge-case regression C: double-fault — rollback rewrite itself times out, `push_user_message`
+/// runs while `reload_reconcile` still times out (synthesizing `ToolResult`), then the rollback
+/// rewrite lands late and C3 adopts it; next boundary must clean up the orphaned synthetic
+/// `ToolResult` from memory and disk.
+#[tokio::test]
+async fn fleet_finding2_double_fault_rewrite_timeout_c3_adoption_cleans_orphan_tool_result() {
+    use crate::persistence::native::NativePrimaryDecision;
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+
+    let disk = KpbDisk::default();
+    let (control, handle, token, worker) = fleet_fifo_spawn(
+        &disk,
+        crate::actor::NativeTimeouts {
+            primary_write: KPIH_SHORT_LIMIT,
+            reload_read: KPIH_SHORT_LIMIT,
+            ..crate::actor::NativeTimeouts::PRODUCTION
+        },
+    );
+    handle.push_user_message(ConversationItem::user("double fault turn 1"));
+    let lease = fleet_finding2_capture_with_client_tool(&handle, "fleet-f2-df", 1, "c_df").await;
+
+    // Fault 1: primary commit write times out and never lands.
+    let (entered, release) = control.arm_native_write();
+    let err = handle
+        .resolve_native_primary(lease.clone(), NativePrimaryDecision::Committed)
+        .await
+        .err();
+    assert_eq!(err, Some(NativeUnavailable::Indeterminate));
+    entered.await.unwrap();
+    release.send(FleetGateAction::Abort).unwrap();
+
+    // Fault 2: rollback rewrite during settle times out (5s write + 5s reconcile read).
+    let (rw_entered, rw_release) = control.arm_rewrite();
+    let settle_task = tokio::spawn({
+        let handle = handle.clone();
+        let lease = lease.clone();
+        async move { handle.settle_native_primary_commit(lease, true).await }
+    });
+    rw_entered.await.unwrap();
+    let settle_err = settle_task.await.unwrap();
+    assert_eq!(settle_err, Err(NativeUnavailable::Indeterminate));
+
+    // While the rewrite is STILL blocked on the FIFO worker, Turn 2 pushes a user message.
+    // reload_reconcile times out -> push_user_message runs ensure_conversation_integrity().
+    handle
+        .push_user_message_and_ack(ConversationItem::user("double fault turn 2"))
+        .await;
+
+    // Now the timed-out rollback rewrite lands late on disk!
+    rw_release.send(FleetGateAction::Land).unwrap();
+
+    // Next boundary (e.g., BuildConversationRequest) runs reload_after_reject_timeout (C3) +
+    // reconciliation.
+    let _req = handle
+        .build_request(
+            Vec::new(),
+            None,
+            false,
+            None,
+            "conv-df".into(),
+            "req-df".into(),
+        )
+        .await;
+
+    let conv = handle.get_conversation().await;
+    assert!(
+        !conv
+            .iter()
+            .any(|item| matches!(item, ConversationItem::Discovery { .. })),
+        "no Discovery may remain after C3 adoption + reconciliation: {conv:?}"
+    );
+    assert!(
+        !conv
+            .iter()
+            .any(|item| matches!(item, ConversationItem::ToolResult(_))),
+        "no orphaned synthetic ToolResult may remain after C3 adoption + reconciliation: {conv:?}"
+    );
+    assert_eq!(
+        conv.len(),
+        2,
+        "only turn 1 and turn 2 user prompts must remain: {conv:?}"
+    );
+    assert_eq!(
+        disk.history.lock().unwrap().len(),
+        2,
+        "disk history must also have zero orphaned ToolResults"
+    );
+    assert!(
+        handle.read_native_history().await.is_ok(),
+        "native history must be healthy after double-fault recovery"
+    );
+    token.cancel();
+    worker.abort();
+}
+
+async fn fleet_finding2_selected_plan(
+    handle: &crate::handle::ChatStateHandle,
+) -> Result<
+    (
+        Vec<xai_grok_sampling_types::conversation::native_search_history::NativeHistoryAction>,
+        Vec<ConversationItem>,
+    ),
+    String,
+> {
+    let read = handle
+        .read_native_history()
+        .await
+        .map_err(|reason| format!("read:{reason:?}"))?;
+    let checkpoint = read.checkpoint.ok_or_else(|| "missing checkpoint".to_string())?;
+    let (route, domain) = keep_route();
+    let request = xai_grok_sampling_types::ConversationRequest {
+        items: handle.get_conversation().await,
+        ..Default::default()
+    };
+    checkpoint.owning_primary_plan_checked(&request, &route, &domain)
+}
+
+/// Restart recovery, window (a): commit never landed (`Pending` primary + uncommitted ordinary
+/// response slice on disk, including both Discovery-only and Discovery + client `tool_use` where
+/// `ChatState::new` synthesizes a `ToolResult` at load). Rebuilding the actor from the same disk
+/// must reject the orphan, roll back the uncommitted slice and any orphan load-synthesized
+/// `ToolResult` from memory and disk, allow the first Selected plan to succeed without
+/// `InvalidHistory`, and allow compaction to install cleanly.
+#[tokio::test]
+async fn fleet_finding2_restart_window_a_pending_with_slice_recovers_and_compacts() {
+    use crate::persistence::native::NativePrimaryDecision;
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+
+    // Variant 1: Discovery-only slice (same shape as
+    // `fleet_r2_resolve_primary_timeout_never_landed_clears_primary_pending_and_rejects_orphan`).
+    {
+        let disk = KpbDisk::default();
+        let (control, handle, token, worker) = fleet_fifo_spawn(
+            &disk,
+            crate::actor::NativeTimeouts {
+                primary_write: KPIH_SHORT_LIMIT,
+                reload_read: KPIH_SHORT_LIMIT,
+                ..crate::actor::NativeTimeouts::PRODUCTION
+            },
+        );
+        handle.push_user_message(ConversationItem::user("window a discovery turn 1"));
+        let lease = fleet_commit_capture_turn(&handle, "fleet-f2-win-a-disc", 1, "wad").await;
+        assert_eq!(n17p_resolutions(&disk), vec!["Pending".to_string()]);
+        assert_eq!(disk.history.lock().unwrap().len(), 3);
+
+        let (entered, release) = control.arm_native_write();
+        let err = handle
+            .resolve_native_primary(lease, NativePrimaryDecision::Committed)
+            .await
+            .err();
+        assert_eq!(err, Some(NativeUnavailable::Indeterminate));
+        entered.await.unwrap();
+        release.send(FleetGateAction::Abort).unwrap();
+        // Process dies before reload/settle: disk still holds Pending + pushed slice.
+        token.cancel();
+        worker.abort();
+        assert_eq!(n17p_resolutions(&disk), vec!["Pending".to_string()]);
+        assert_eq!(disk.history.lock().unwrap().len(), 3);
+
+        let restarted_history = disk.history.lock().unwrap().clone();
+        let (_control2, handle2, token2, worker2) = fleet_fifo_spawn_with_history(
+            restarted_history,
+            &disk,
+            crate::actor::NativeTimeouts::PRODUCTION,
+        );
+        let plan = fleet_finding2_selected_plan(&handle2).await;
+        assert!(
+            plan.is_ok(),
+            "first Selected plan after window (a) restart must succeed: {plan:?}"
+        );
+        assert_eq!(n17p_resolutions(&disk), vec!["Rejected".to_string()]);
+        let conv = handle2.get_conversation().await;
+        assert_eq!(
+            conv.len(),
+            1,
+            "uncommitted Discovery slice must be gone from memory after restart: {conv:?}"
+        );
+        assert!(
+            !conv
+                .iter()
+                .any(|item| matches!(item, ConversationItem::Discovery { .. })),
+            "no unlinked Discovery may remain in memory: {conv:?}"
+        );
+        assert_eq!(
+            disk.history.lock().unwrap().len(),
+            1,
+            "uncommitted Discovery slice must be gone from disk after restart"
+        );
+        // Goal 9: compaction succeeds cleanly on the recovered session.
+        let snapshot = crate::CompactionSnapshot::of(&conv);
+        assert_eq!(
+            handle2
+                .install_compaction(vec![ConversationItem::user("[compacted after win a]")], snapshot)
+                .await,
+            crate::CompactionInstall::Installed
+        );
+        token2.cancel();
+        worker2.abort();
+    }
+
+    // Variant 2: Discovery + client `tool_use` slice (`ChatState::new` synthesizes a `ToolResult`
+    // in memory at load, which must also be removed cleanly while matching disk's pre-repair bytes).
+    {
+        let disk = KpbDisk::default();
+        let (control, handle, token, worker) = fleet_fifo_spawn(
+            &disk,
+            crate::actor::NativeTimeouts {
+                primary_write: KPIH_SHORT_LIMIT,
+                reload_read: KPIH_SHORT_LIMIT,
+                ..crate::actor::NativeTimeouts::PRODUCTION
+            },
+        );
+        handle.push_user_message(ConversationItem::user("window a tool_use turn 1"));
+        let lease =
+            fleet_finding2_capture_with_client_tool(&handle, "fleet-f2-win-a-tool", 1, "c_win_a")
+                .await;
+        assert_eq!(n17p_resolutions(&disk), vec!["Pending".to_string()]);
+        assert_eq!(disk.history.lock().unwrap().len(), 3);
+
+        let (entered, release) = control.arm_native_write();
+        let err = handle
+            .resolve_native_primary(lease, NativePrimaryDecision::Committed)
+            .await
+            .err();
+        assert_eq!(err, Some(NativeUnavailable::Indeterminate));
+        entered.await.unwrap();
+        release.send(FleetGateAction::Abort).unwrap();
+        token.cancel();
+        worker.abort();
+
+        let restarted_history = disk.history.lock().unwrap().clone();
+        let (_control2, handle2, token2, worker2) = fleet_fifo_spawn_with_history(
+            restarted_history,
+            &disk,
+            crate::actor::NativeTimeouts::PRODUCTION,
+        );
+        let plan = fleet_finding2_selected_plan(&handle2).await;
+        assert!(
+            plan.is_ok(),
+            "first Selected plan after window (a) tool_use restart must succeed: {plan:?}"
+        );
+        assert_eq!(n17p_resolutions(&disk), vec!["Rejected".to_string()]);
+        let conv = handle2.get_conversation().await;
+        assert_eq!(
+            conv.len(),
+            1,
+            "uncommitted Discovery, Assistant(tool_use), and load-synthesized ToolResult must all be gone from memory: {conv:?}"
+        );
+        assert_eq!(
+            disk.history.lock().unwrap().len(),
+            1,
+            "uncommitted slice must be gone from disk too"
+        );
+        let snapshot = crate::CompactionSnapshot::of(&conv);
+        assert_eq!(
+            handle2
+                .install_compaction(
+                    vec![ConversationItem::user("[compacted after win a tool]")],
+                    snapshot,
+                )
+                .await,
+            crate::CompactionInstall::Installed
+        );
+        token2.cancel();
+        worker2.abort();
+    }
+}
+
+/// Restart recovery, window (b): C4 reject ALREADY landed (`Rejected` primary + uncommitted
+/// response slice still on disk because rollback rewrite never landed). Both boot AND delayed
+/// reload (when boot read transiently fails) must roll back the slice and allow Selected plans.
+#[tokio::test]
+async fn fleet_finding2_restart_window_b_rejected_with_slice_recovers_at_boot_and_reload() {
+    use crate::persistence::native::NativePrimaryDecision;
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+
+    // Subcase (i): Boot recovery on window (b) (Rejected + slice on disk).
+    {
+        let disk = KpbDisk::default();
+        let (control, handle, token, worker) = fleet_fifo_spawn(
+            &disk,
+            crate::actor::NativeTimeouts {
+                primary_write: KPIH_SHORT_LIMIT,
+                reload_read: KPIH_SHORT_LIMIT,
+                ..crate::actor::NativeTimeouts::PRODUCTION
+            },
+        );
+        handle.push_user_message(ConversationItem::user("window b boot turn 1"));
+        let lease =
+            fleet_finding2_capture_with_client_tool(&handle, "fleet-f2-win-b-boot", 1, "c_win_b")
+                .await;
+
+        let (entered, release) = control.arm_native_write();
+        let err = handle
+            .resolve_native_primary(lease, NativePrimaryDecision::Committed)
+            .await
+            .err();
+        assert_eq!(err, Some(NativeUnavailable::Indeterminate));
+        entered.await.unwrap();
+        release.send(FleetGateAction::Abort).unwrap();
+
+        // Trigger C4 reject on disk (leaving uncommitted slice on disk), then crash.
+        let read = handle.read_native_history().await;
+        assert!(read.is_ok(), "C4 reload precondition: {read:?}");
+        assert_eq!(n17p_resolutions(&disk), vec!["Rejected".to_string()]);
+        assert_eq!(
+            disk.history.lock().unwrap().len(),
+            3,
+            "precondition: C4 rejected on disk while uncommitted slice is still on disk"
+        );
+        token.cancel();
+        worker.abort();
+
+        let restarted_history = disk.history.lock().unwrap().clone();
+        let (_control2, handle2, token2, worker2) = fleet_fifo_spawn_with_history(
+            restarted_history,
+            &disk,
+            crate::actor::NativeTimeouts::PRODUCTION,
+        );
+        let plan = fleet_finding2_selected_plan(&handle2).await;
+        assert!(
+            plan.is_ok(),
+            "first Selected plan after window (b) boot restart must succeed: {plan:?}"
+        );
+        let conv = handle2.get_conversation().await;
+        assert_eq!(
+            conv.len(),
+            1,
+            "window (b) uncommitted slice must be removed from memory at boot: {conv:?}"
+        );
+        assert_eq!(
+            disk.history.lock().unwrap().len(),
+            1,
+            "window (b) uncommitted slice must be removed from disk at boot"
+        );
+        token2.cancel();
+        worker2.abort();
+    }
+
+    // Subcase (ii): Reload recovery on window (b) (boot read times out transiently -> clearable
+    // Indeterminate -> next command triggers FIFO reload which rolls back the Rejected primary's
+    // uncommitted slice and restores Selected plans).
+    {
+        let disk = KpbDisk::default();
+        let (control, handle, token, worker) = fleet_fifo_spawn(
+            &disk,
+            crate::actor::NativeTimeouts {
+                primary_write: KPIH_SHORT_LIMIT,
+                reload_read: KPIH_SHORT_LIMIT,
+                ..crate::actor::NativeTimeouts::PRODUCTION
+            },
+        );
+        handle.push_user_message(ConversationItem::user("window b reload turn 1"));
+        let lease = fleet_commit_capture_turn(&handle, "fleet-f2-win-b-reload", 1, "wbr").await;
+
+        let (entered, release) = control.arm_native_write();
+        let err = handle
+            .resolve_native_primary(lease, NativePrimaryDecision::Committed)
+            .await
+            .err();
+        assert_eq!(err, Some(NativeUnavailable::Indeterminate));
+        entered.await.unwrap();
+        release.send(FleetGateAction::Abort).unwrap();
+        assert!(handle.read_native_history().await.is_ok());
+        assert_eq!(n17p_resolutions(&disk), vec!["Rejected".to_string()]);
+        assert_eq!(disk.history.lock().unwrap().len(), 3);
+        token.cancel();
+        worker.abort();
+
+        // Gate the boot read BEFORE spawning actor 2 so bootstrap hits clearable Indeterminate
+        // timeout without rolling back the slice yet.
+        let restarted_history = disk.history.lock().unwrap().clone();
+        let (control2, persistence2, worker2) = FleetFifoControl::new(disk.clone());
+        let (boot_read_entered, boot_read_release) = control2.arm_read();
+        let (event_tx2, _event_rx2) = mpsc::unbounded_channel();
+        let token2 = tokio_util::sync::CancellationToken::new();
+        let handle2 = ChatStateActor::spawn_with_native_timeouts(
+            restarted_history,
+            test_config(),
+            Default::default(),
+            Box::new(persistence2),
+            event_tx2,
+            token2.clone(),
+            crate::actor::NativeTimeouts {
+                bootstrap_read: KPIH_SHORT_LIMIT,
+                reload_read: KPIH_SHORT_LIMIT,
+                ..crate::actor::NativeTimeouts::PRODUCTION
+            },
+        );
+        boot_read_entered.await.unwrap();
+        // Let bootstrap_read time out, then unblock the gated read so the next reload succeeds.
+        tokio::time::sleep(KPIH_SHORT_LIMIT + Duration::from_millis(20)).await;
+        boot_read_release.send(FleetGateAction::Abort).unwrap();
+        assert_eq!(
+            handle2.get_conversation().await.len(),
+            1,
+            "FIFO reload after transient boot timeout must roll back Rejected primary's uncommitted slice"
+        );
+        assert_eq!(
+            disk.history.lock().unwrap().len(),
+            1,
+            "FIFO reload must roll back Rejected primary's uncommitted slice on disk"
+        );
+        let plan = fleet_finding2_selected_plan(&handle2).await;
+        assert!(
+            plan.is_ok(),
+            "Selected plan after window (b) reload recovery must succeed: {plan:?}"
+        );
+        token2.cancel();
+        worker2.abort();
+    }
+
+    // Subcase (iii): Explicit `reload_native_history_from_disk` on an available actor whose disk
+    // checkpoint was rejected externally while the uncommitted slice is still in conversation.
+    {
+        let disk = KpbDisk::default();
+        let (control, handle, token, worker) = fleet_fifo_spawn(
+            &disk,
+            crate::actor::NativeTimeouts {
+                primary_write: KPIH_SHORT_LIMIT,
+                reload_read: KPIH_SHORT_LIMIT,
+                ..crate::actor::NativeTimeouts::PRODUCTION
+            },
+        );
+        handle.push_user_message(ConversationItem::user("window b explicit reload turn 1"));
+        let lease = fleet_commit_capture_turn(&handle, "fleet-f2-win-b-explicit", 1, "wbe").await;
+        let (entered, release) = control.arm_native_write();
+        assert_eq!(
+            handle
+                .resolve_native_primary(lease, NativePrimaryDecision::Committed)
+                .await
+                .err(),
+            Some(NativeUnavailable::Indeterminate)
+        );
+        entered.await.unwrap();
+        release.send(FleetGateAction::Abort).unwrap();
+        assert!(handle.read_native_history().await.is_ok());
+        assert_eq!(n17p_resolutions(&disk), vec!["Rejected".to_string()]);
+        let rejected_cp = disk.checkpoint.lock().unwrap().clone().unwrap();
+        let rejected_auth = disk.authority.lock().unwrap().clone();
+        let slice_history = disk.history.lock().unwrap().clone();
+        token.cancel();
+        worker.abort();
+
+        // Boot a fresh actor with NO checkpoint on disk yet (available), then install the
+        // Rejected checkpoint on disk and call `reload_native_history_from_disk`.
+        let disk2 = KpbDisk::default();
+        *disk2.history.lock().unwrap() = slice_history.clone();
+        let (_control2, handle2, token2, worker2) = fleet_fifo_spawn_with_history(
+            slice_history,
+            &disk2,
+            crate::actor::NativeTimeouts::PRODUCTION,
+        );
+        assert!(handle2.read_native_history().await.is_ok());
+        assert_eq!(handle2.get_conversation().await.len(), 3);
+
+        *disk2.checkpoint.lock().unwrap() = Some(rejected_cp);
+        *disk2.authority.lock().unwrap() = rejected_auth;
+        assert_eq!(handle2.reload_native_history_from_disk().await, Ok(true));
+        assert_eq!(
+            handle2.get_conversation().await.len(),
+            1,
+            "explicit reload must roll back Rejected primary's uncommitted slice"
+        );
+        assert_eq!(disk2.history.lock().unwrap().len(), 1);
+        assert!(fleet_finding2_selected_plan(&handle2).await.is_ok());
+        token2.cancel();
+        worker2.abort();
+    }
+}
+
+/// Restart after a landed commit keeps the committed response completely untouched (zero writes on
+/// restart); and when Request 1 committed while Request 2 never landed (window (a)), restart keeps
+/// Request 1 intact and rolls back only Request 2.
+#[tokio::test]
+async fn fleet_finding2_restart_landed_commit_preserves_committed_response_and_req1() {
+    use crate::persistence::native::NativePrimaryDecision;
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+
+    // Part 1: Pure landed commit -> restart keeps committed response untouched with zero writes.
+    {
+        let disk = KpbDisk::default();
+        let (_control, handle, token, worker) =
+            fleet_fifo_spawn(&disk, crate::actor::NativeTimeouts::PRODUCTION);
+        handle.push_user_message(ConversationItem::user("landed commit turn 1"));
+        let lease = fleet_commit_capture_turn(&handle, "fleet-f2-landed-restart", 1, "lr1").await;
+        handle
+            .resolve_native_primary(lease, NativePrimaryDecision::Committed)
+            .await
+            .unwrap();
+        assert_eq!(n17p_resolutions(&disk), vec!["Committed".to_string()]);
+        let gen_before = kpih_stored_generation(&disk);
+        let history_before = disk.history.lock().unwrap().clone();
+        assert_eq!(history_before.len(), 3);
+        let log_len_before = disk.log.lock().unwrap().len();
+        token.cancel();
+        worker.abort();
+
+        let (_control2, handle2, token2, worker2) = fleet_fifo_spawn_with_history(
+            history_before.clone(),
+            &disk,
+            crate::actor::NativeTimeouts::PRODUCTION,
+        );
+        let plan = fleet_finding2_selected_plan(&handle2).await;
+        assert!(plan.is_ok(), "Selected plan on committed restart must succeed: {plan:?}");
+        assert_eq!(
+            handle2.get_conversation().await.len(),
+            history_before.len(),
+            "committed response items must remain unchanged after restart"
+        );
+        assert_eq!(
+            disk.history.lock().unwrap().len(),
+            history_before.len(),
+            "committed disk history must remain unchanged after restart"
+        );
+        assert_eq!(
+            kpih_stored_generation(&disk),
+            gen_before,
+            "committed restart must perform zero writes"
+        );
+        assert_eq!(
+            disk.log.lock().unwrap().len(),
+            log_len_before,
+            "no write log entries on committed restart"
+        );
+        token2.cancel();
+        worker2.abort();
+    }
+
+    // Part 2: Request 1 committed (with client tool + ToolResult); Request 2 never landed
+    // (window (a)). Restart preserves Request 1 and rolls back only Request 2.
+    {
+        let disk = KpbDisk::default();
+        let (control, handle, token, worker) = fleet_fifo_spawn(
+            &disk,
+            crate::actor::NativeTimeouts {
+                primary_write: KPIH_SHORT_LIMIT,
+                reload_read: KPIH_SHORT_LIMIT,
+                ..crate::actor::NativeTimeouts::PRODUCTION
+            },
+        );
+        handle.push_user_message(ConversationItem::user("two-request turn"));
+        // Request 1: Completed Discovery pair + client tool_use, committed cleanly, then ToolResult.
+        let req1_attempt = s3l_attempt(
+            S3lProfile::Observed,
+            1,
+            "tool_use",
+            vec![
+                s3l_json!({"type":"server_tool_use","id":"srv_c_req1","name":"tool_search_tool_regex","input":{"query":"lookup"}}),
+                s3l_json!({"type":"tool_search_tool_result","tool_use_id":"srv_c_req1","content":{"type":"tool_search_tool_search_result","tool_references":[]}}),
+                s3l_json!({"type":"tool_use","id":"c_req1","name":"alpha__lookup","input":{}}),
+            ],
+        );
+        let req1_items = s3l_output_items(&req1_attempt);
+        let lease1 = handle
+            .begin_native_primary_capture("mock".into(), "fleet-f2-req1-ok".into(), 1, None)
+            .await
+            .unwrap();
+        handle
+            .append_native_evidence(
+                "fleet-f2-req1-ok".into(),
+                lease1.clone(),
+                NativeEvidenceEvent::Attempt(req1_attempt),
+            )
+            .await
+            .unwrap();
+        for item in &req1_items {
+            handle.push_model_output(item.clone());
+        }
+        handle
+            .append_native_evidence("fleet-f2-req1-ok".into(), lease1.clone(), NativeEvidenceEvent::End)
+            .await
+            .unwrap();
+        handle.get_conversation().await;
+        handle
+            .resolve_native_primary(lease1, NativePrimaryDecision::Committed)
+            .await
+            .unwrap();
+        handle.push_tool_result(ConversationItem::tool_result("c_req1", "req1 output ok"));
+        handle.get_conversation().await;
+        assert_eq!(disk.history.lock().unwrap().len(), 5);
+
+        // Request 2: Completed Discovery pair + client tool_use whose commit never lands (window a).
+        let req2_attempt = s3l_attempt(
+            S3lProfile::Observed,
+            1,
+            "tool_use",
+            vec![
+                s3l_json!({"type":"server_tool_use","id":"srv_c_req2","name":"tool_search_tool_regex","input":{"query":"lookup2"}}),
+                s3l_json!({"type":"tool_search_tool_result","tool_use_id":"srv_c_req2","content":{"type":"tool_search_tool_search_result","tool_references":[]}}),
+                s3l_json!({"type":"tool_use","id":"c_req2","name":"alpha__lookup","input":{}}),
+            ],
+        );
+        let req2_items = s3l_output_items(&req2_attempt);
+        let lease2 = handle
+            .begin_native_primary_capture("mock".into(), "fleet-f2-req2-lost".into(), 1, None)
+            .await
+            .unwrap();
+        handle
+            .append_native_evidence(
+                "fleet-f2-req2-lost".into(),
+                lease2.clone(),
+                NativeEvidenceEvent::Attempt(req2_attempt),
+            )
+            .await
+            .unwrap();
+        for item in &req2_items {
+            handle.push_model_output(item.clone());
+        }
+        handle
+            .append_native_evidence(
+                "fleet-f2-req2-lost".into(),
+                lease2.clone(),
+                NativeEvidenceEvent::End,
+            )
+            .await
+            .unwrap();
+        handle.get_conversation().await;
+        assert_eq!(disk.history.lock().unwrap().len(), 8);
+        let (entered, release) = control.arm_native_write();
+        assert_eq!(
+            handle
+                .resolve_native_primary(lease2, NativePrimaryDecision::Committed)
+                .await
+                .err(),
+            Some(NativeUnavailable::Indeterminate)
+        );
+        entered.await.unwrap();
+        release.send(FleetGateAction::Abort).unwrap();
+        token.cancel();
+        worker.abort();
+
+        let restarted_history = disk.history.lock().unwrap().clone();
+        let (_control2, handle2, token2, worker2) = fleet_fifo_spawn_with_history(
+            restarted_history,
+            &disk,
+            crate::actor::NativeTimeouts::PRODUCTION,
+        );
+        let conv = handle2.get_conversation().await;
+        assert_eq!(
+            conv.len(),
+            5,
+            "req1 (User + 2 Discovery + Assistant(c_req1) + ToolResult(c_req1)) must survive while req2 is removed: {conv:?}"
+        );
+        // Push the restarted session's next user prompt (Fresh tail) and verify the Selected plan
+        // succeeds while preserving req1's committed items.
+        handle2
+            .push_user_message_and_ack(ConversationItem::user("turn 2 after req2 crash"))
+            .await;
+        let plan = fleet_finding2_selected_plan(&handle2).await;
+        assert!(
+            plan.is_ok(),
+            "Selected plan after req2 rollback must succeed while keeping req1: {plan:?}"
+        );
+        let conv = handle2.get_conversation().await;
+        assert_eq!(conv.len(), 6);
+        assert!(conv.iter().any(|item| matches!(
+            item,
+            ConversationItem::Assistant(a) if a.tool_calls.iter().any(|c| c.id.as_ref() == "c_req1")
+        )));
+        assert!(conv.iter().any(|item| matches!(
+            item,
+            ConversationItem::ToolResult(r) if r.tool_call_id == "c_req1"
+        )));
+        assert!(!conv.iter().any(|item| matches!(
+            item,
+            ConversationItem::Assistant(a) if a.tool_calls.iter().any(|c| c.id.as_ref() == "c_req2")
+        )));
+        assert!(!conv.iter().any(|item| matches!(
+            item,
+            ConversationItem::ToolResult(r) if r.tool_call_id == "c_req2"
+        )));
+        assert_eq!(disk.history.lock().unwrap().len(), 6);
+        assert_eq!(
+            n17p_resolutions(&disk),
+            vec!["Committed".to_string(), "Rejected".to_string()]
+        );
+        token2.cancel();
+        worker2.abort();
+    }
+}
+
+/// Restart recovery is strictly idempotent: a second restart after recovery performs zero writes,
+/// keeps checkpoint generation and conversation identical, and leaves Selected plans succeeding.
+#[tokio::test]
+async fn fleet_finding2_restart_recovery_is_idempotent_on_second_restart() {
+    use crate::persistence::native::NativePrimaryDecision;
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+
+    let disk = KpbDisk::default();
+    let (control, handle, token, worker) = fleet_fifo_spawn(
+        &disk,
+        crate::actor::NativeTimeouts {
+            primary_write: KPIH_SHORT_LIMIT,
+            reload_read: KPIH_SHORT_LIMIT,
+            ..crate::actor::NativeTimeouts::PRODUCTION
+        },
+    );
+    handle.push_user_message(ConversationItem::user("idempotent restart prompt"));
+    let lease =
+        fleet_finding2_capture_with_client_tool(&handle, "fleet-f2-idem", 1, "c_idem").await;
+    let (entered, release) = control.arm_native_write();
+    assert_eq!(
+        handle
+            .resolve_native_primary(lease, NativePrimaryDecision::Committed)
+            .await
+            .err(),
+        Some(NativeUnavailable::Indeterminate)
+    );
+    entered.await.unwrap();
+    release.send(FleetGateAction::Abort).unwrap();
+    token.cancel();
+    worker.abort();
+
+    // First restart: recovers Pending -> Rejected and rolls back the slice.
+    let history1 = disk.history.lock().unwrap().clone();
+    let (_control2, handle2, token2, worker2) = fleet_fifo_spawn_with_history(
+        history1,
+        &disk,
+        crate::actor::NativeTimeouts::PRODUCTION,
+    );
+    assert!(fleet_finding2_selected_plan(&handle2).await.is_ok());
+    assert_eq!(handle2.get_conversation().await.len(), 1);
+    assert_eq!(disk.history.lock().unwrap().len(), 1);
+    assert_eq!(n17p_resolutions(&disk), vec!["Rejected".to_string()]);
+    token2.cancel();
+    worker2.abort();
+
+    let gen_after_first = kpih_stored_generation(&disk);
+    let log_after_first = disk.log.lock().unwrap().clone();
+    let history_after_first = disk.history.lock().unwrap().clone();
+
+    // Second restart: Rejected primary with no matching slice is a strict no-op.
+    let (_control3, handle3, token3, worker3) = fleet_fifo_spawn_with_history(
+        history_after_first.clone(),
+        &disk,
+        crate::actor::NativeTimeouts::PRODUCTION,
+    );
+    assert!(fleet_finding2_selected_plan(&handle3).await.is_ok());
+    assert_eq!(handle3.get_conversation().await.len(), 1);
+    assert_eq!(
+        kpih_stored_generation(&disk),
+        gen_after_first,
+        "second restart must not bump checkpoint generation"
+    );
+    assert_eq!(
+        *disk.log.lock().unwrap(),
+        log_after_first,
+        "second restart must perform zero disk writes"
+    );
+    assert_eq!(
+        disk.history.lock().unwrap().len(),
+        history_after_first.len(),
+        "second restart must leave disk history untouched"
+    );
+    token3.cancel();
+    worker3.abort();
+}
+
+/// Goal 5 (Inactive-row restart): an Inactive passive row whose primary commit never landed
+/// continues the turn, runs its client tool, and persists a real `ToolResult` (`repair: None`).
+/// On restart (both window (a) Pending and window (b) Rejected), recovery MUST strip only the
+/// unlinked `Discovery` items from the answered Rejected slice while keeping the accepted
+/// `Assistant` response (untouched) and its real `ToolResult` intact, so subsequent `Selected`
+/// planning succeeds without `InvalidHistory` and a second restart is a 0-write no-op.
+#[tokio::test]
+async fn fleet_finding2_restart_inactive_row_with_real_tool_result_preserves_accepted_response() {
+    use crate::persistence::native::NativePrimaryDecision;
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+
+    for trigger_c4_before_crash in [false, true] {
+        let disk = KpbDisk::default();
+        let (control, handle, token, worker) = fleet_fifo_spawn(
+            &disk,
+            crate::actor::NativeTimeouts {
+                primary_write: KPIH_SHORT_LIMIT,
+                reload_read: KPIH_SHORT_LIMIT,
+                ..crate::actor::NativeTimeouts::PRODUCTION
+            },
+        );
+        handle.push_user_message(ConversationItem::user("inactive restart turn 1"));
+        let lease = fleet_finding2_capture_with_client_tool(
+            &handle,
+            "fleet-f2-inactive-restart",
+            1,
+            "c_inactive_restart",
+        )
+        .await;
+        let assistant_before = handle.get_conversation().await[2].clone();
+        assert!(matches!(assistant_before, ConversationItem::Assistant(_)));
+        let (entered, release) = control.arm_native_write();
+        assert_eq!(
+            handle
+                .resolve_native_primary(lease, NativePrimaryDecision::Committed)
+                .await
+                .err(),
+            Some(NativeUnavailable::Indeterminate)
+        );
+        entered.await.unwrap();
+        release.send(FleetGateAction::Abort).unwrap();
+
+        if trigger_c4_before_crash {
+            // Window (b): C4 rejects on disk before Inactive turn pushes ToolResult.
+            assert!(handle.read_native_history().await.is_ok());
+            assert_eq!(n17p_resolutions(&disk), vec!["Rejected".to_string()]);
+        }
+        // Inactive row continues past the never-landed commit and persists real ToolResult.
+        handle.push_tool_result(ConversationItem::tool_result(
+            "c_inactive_restart",
+            "real inactive tool output",
+        ));
+        handle.get_conversation().await;
+        assert_eq!(disk.history.lock().unwrap().len(), 4);
+        token.cancel();
+        worker.abort();
+
+        let restarted_history = disk.history.lock().unwrap().clone();
+        let (_control2, handle2, token2, worker2) = fleet_fifo_spawn_with_history(
+            restarted_history,
+            &disk,
+            crate::actor::NativeTimeouts::PRODUCTION,
+        );
+        let plan = fleet_finding2_selected_plan(&handle2).await;
+        assert!(
+            plan.is_ok(),
+            "trigger_c4={trigger_c4_before_crash}: first Selected plan after answered Rejected restart must succeed without InvalidHistory: {plan:?}"
+        );
+        assert_eq!(n17p_resolutions(&disk), vec!["Rejected".to_string()]);
+        let conv = handle2.get_conversation().await;
+        assert_eq!(
+            conv.len(),
+            3,
+            "trigger_c4={trigger_c4_before_crash}: answered Rejected slice must strip only unlinked Discovery and keep [User, Assistant, ToolResult]: {conv:?}"
+        );
+        assert!(
+            !conv
+                .iter()
+                .any(|item| matches!(item, ConversationItem::Discovery { .. })),
+            "trigger_c4={trigger_c4_before_crash}: no unlinked Discovery may remain after restart: {conv:?}"
+        );
+        assert_eq!(
+            serde_json::to_value(&conv[1]).unwrap(),
+            serde_json::to_value(&assistant_before).unwrap(),
+            "trigger_c4={trigger_c4_before_crash}: Assistant item blocks must remain completely untouched"
+        );
+        assert!(matches!(
+            &conv[2],
+            ConversationItem::ToolResult(r)
+                if r.tool_call_id == "c_inactive_restart" && r.repair.is_none()
+        ));
+        assert_eq!(disk.history.lock().unwrap().len(), 3);
+        token2.cancel();
+        worker2.abort();
+    }
+}
+
+/// Goal 3 verification:
+/// (1) `history_start == checkpoint.record.history_boundary.items` does NOT always hold when a
+///     later capture/commit advances `history_boundary.items` past an earlier Rejected primary's
+///     leftover slice. Reconstructing `history_start` from `source.ordered_blocks[block_start].coordinates.item`
+///     still locates and removes the exact earlier Rejected slice without harming the later committed
+///     primary.
+/// (2) A window whose recomputed `ordinary_digest` does NOT match the record is NEVER removed.
+#[tokio::test]
+async fn fleet_finding2_restart_reconstructs_when_history_start_precedes_history_boundary_and_rejects_digest_mismatch() {
+    use crate::persistence::native::NativePrimaryDecision;
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+
+    // Part 1: Primary 1 is Rejected at history_start=1 (items [1, 2]), then Turn 2 pushes User(3)
+    // and Primary 2 commits at history_start=4 (items [4, 5]), advancing `history_boundary.items`
+    // to 6 (!= Primary 1's history_start 1). Restart must still reconstruct Primary 1 at index 1
+    // from `coordinates.item`, roll back ONLY [1, 2], and keep Turn 2's committed Primary 2 intact.
+    {
+        let disk = KpbDisk::default();
+        let (control, handle, token, worker) = fleet_fifo_spawn(
+            &disk,
+            crate::actor::NativeTimeouts {
+                primary_write: KPIH_SHORT_LIMIT,
+                reload_read: KPIH_SHORT_LIMIT,
+                ..crate::actor::NativeTimeouts::PRODUCTION
+            },
+        );
+        handle.push_user_message(ConversationItem::user("turn 1 rejected"));
+        let lease1 = fleet_commit_capture_turn(&handle, "fleet-f2-hb-p1", 1, "hbp1").await;
+        let (entered, release) = control.arm_native_write();
+        assert_eq!(
+            handle
+                .resolve_native_primary(lease1, NativePrimaryDecision::Committed)
+                .await
+                .err(),
+            Some(NativeUnavailable::Indeterminate)
+        );
+        entered.await.unwrap();
+        release.send(FleetGateAction::Abort).unwrap();
+
+        // Reload rejects Primary 1 (leaving [1, 2] on disk because lease1 is still in-process).
+        assert!(handle.read_native_history().await.is_ok());
+        assert_eq!(n17p_resolutions(&disk), vec!["Rejected".to_string()]);
+        assert_eq!(disk.history.lock().unwrap().len(), 3);
+
+        // Now Turn 2 appends a user prompt and commits Primary 2, advancing `history_boundary.items`
+        // to 6 while Primary 1's uncommitted slice remains at indices 1..3.
+        handle
+            .push_user_message_and_ack(ConversationItem::user("turn 2 committed"))
+            .await;
+        let lease2 = fleet_commit_capture_turn(&handle, "fleet-f2-hb-p2", 2, "hbp2").await;
+        handle
+            .resolve_native_primary(lease2, NativePrimaryDecision::Committed)
+            .await
+            .unwrap();
+        let cp_before_restart = disk.checkpoint.lock().unwrap().clone().unwrap();
+        assert_eq!(
+            cp_before_restart.record.history_boundary.items, 6,
+            "precondition: history_boundary.items (6) advanced past Primary 1's history_start (1)"
+        );
+        assert_eq!(
+            n17p_resolutions(&disk),
+            vec!["Rejected".to_string(), "Committed".to_string()]
+        );
+        token.cancel();
+        worker.abort();
+
+        let restarted_history = disk.history.lock().unwrap().clone();
+        assert_eq!(restarted_history.len(), 6);
+        let (_control2, handle2, token2, worker2) = fleet_fifo_spawn_with_history(
+            restarted_history,
+            &disk,
+            crate::actor::NativeTimeouts::PRODUCTION,
+        );
+        let plan = fleet_finding2_selected_plan(&handle2).await;
+        assert!(
+            plan.is_ok(),
+            "Selected plan must succeed after reconstructing Primary 1 at coordinates.item=1 (< history_boundary.items=6): {plan:?}"
+        );
+        let conv = handle2.get_conversation().await;
+        assert_eq!(
+            conv.len(),
+            4,
+            "Primary 1's [1, 2] must be removed while Turn 1 User, Turn 2 User, and Primary 2's committed Discovery pair survive: {conv:?}"
+        );
+        assert_eq!(disk.history.lock().unwrap().len(), 4);
+        let cp_after = disk.checkpoint.lock().unwrap().clone().unwrap();
+        assert_eq!(cp_after.active.view_links.len(), 2);
+        // Primary 2's committed Discovery items shifted cleanly from indices 4, 5 to 2, 3.
+        let view_indices: Vec<Option<u64>> =
+            cp_after.active.view_links.iter().map(|l| l.view_item).collect();
+        assert_eq!(view_indices, vec![Some(2), Some(3)]);
+        token2.cancel();
+        worker2.abort();
+    }
+
+    // Part 2: Digest mismatch guard — if the items at history_start do not match ordinary_digest,
+    // recovery must NOT remove them.
+    {
+        let disk = KpbDisk::default();
+        let (control, handle, token, worker) = fleet_fifo_spawn(
+            &disk,
+            crate::actor::NativeTimeouts {
+                primary_write: KPIH_SHORT_LIMIT,
+                reload_read: KPIH_SHORT_LIMIT,
+                ..crate::actor::NativeTimeouts::PRODUCTION
+            },
+        );
+        handle.push_user_message(ConversationItem::user("digest mismatch turn 1"));
+        let lease = fleet_commit_capture_turn(&handle, "fleet-f2-mismatch", 1, "dmm").await;
+        let (entered, release) = control.arm_native_write();
+        assert_eq!(
+            handle
+                .resolve_native_primary(lease, NativePrimaryDecision::Committed)
+                .await
+                .err(),
+            Some(NativeUnavailable::Indeterminate)
+        );
+        entered.await.unwrap();
+        release.send(FleetGateAction::Abort).unwrap();
+        assert!(handle.read_native_history().await.is_ok());
+        assert_eq!(n17p_resolutions(&disk), vec!["Rejected".to_string()]);
+        token.cancel();
+        worker.abort();
+
+        // Replace the tail items after history_boundary (index 1..) with different content so
+        // `matches_history` still passes (prefix [0] unchanged) while `ordinary_digest` does NOT.
+        let mut tampered = disk.history.lock().unwrap().clone();
+        tampered[1] = ConversationItem::assistant("different item 1");
+        tampered[2] = ConversationItem::assistant("different item 2");
+        *disk.history.lock().unwrap() = tampered.clone();
+        let gen_before = kpih_stored_generation(&disk);
+
+        let (_control2, handle2, token2, worker2) = fleet_fifo_spawn_with_history(
+            tampered,
+            &disk,
+            crate::actor::NativeTimeouts::PRODUCTION,
+        );
+        assert!(handle2.read_native_history().await.is_ok());
+        assert_eq!(
+            handle2.get_conversation().await.len(),
+            3,
+            "mismatched-digest window must NEVER be removed"
+        );
+        assert_eq!(disk.history.lock().unwrap().len(), 3);
+        assert_eq!(
+            kpih_stored_generation(&disk),
+            gen_before,
+            "mismatched-digest window must perform zero writes"
+        );
+        token2.cancel();
+        worker2.abort();
+    }
+}
+
+/// Regression tests covering three crash/restart failure modes:
+/// (A) Boot rollback rewrite hits a non-timeout transient refusal (`CommitRefused` / `StaleHistory`):
+///     must fail closed transiently (`Indeterminate` + `reload_after_reject`) instead of leaving
+///     `unavailable == None` with the uncommitted Discovery slice still in memory, and recover cleanly
+///     on the next command's reload.
+/// (B) A queued `pending_rewrite` shifts indices (e.g. `install_spawned_conversation` prepending a
+///     System item) before `reconcile_rejected_primary_slices_from_disk` runs: must settle
+///     `pending_rewrite` BEFORE computing `remove_indices` so the uncommitted slice (not `User1`) is
+///     removed.
+/// (C) Boot-time double-fault: `persist_native_rewrite_and_ack` times out inside
+///     `reconcile_rejected_primary_slices_from_disk` on a `tool_use` slice (with `load_disk_baseline`
+///     active), covering both C3 late-landing adoption and C2 non-landing reload + retry.
+#[tokio::test]
+async fn fleet_finding2_restart_boot_rollback_transient_failure_pending_shift_and_double_fault() {
+    use crate::persistence::native::NativePrimaryDecision;
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+
+    // Subcase A: boot rollback rewrite refused with StaleHistory (CommitRefused, NOT OutcomeUnknown).
+    {
+        let disk = KpbDisk::default();
+        let (control, handle, token, worker) = fleet_fifo_spawn(
+            &disk,
+            crate::actor::NativeTimeouts {
+                primary_write: KPIH_SHORT_LIMIT,
+                reload_read: KPIH_SHORT_LIMIT,
+                ..crate::actor::NativeTimeouts::PRODUCTION
+            },
+        );
+        handle.push_user_message(ConversationItem::user("boot transient failure turn 1"));
+        let lease = fleet_finding2_capture_with_client_tool(
+            &handle,
+            "fleet-f2-boot-transient-refusal",
+            1,
+            "c_boot_refusal",
+        )
+        .await;
+        let (entered, release) = control.arm_native_write();
+        assert_eq!(
+            handle
+                .resolve_native_primary(lease, NativePrimaryDecision::Committed)
+                .await
+                .err(),
+            Some(NativeUnavailable::Indeterminate)
+        );
+        entered.await.unwrap();
+        release.send(FleetGateAction::Abort).unwrap();
+        // Land C4 Rejected on disk (window b) while slice stays on disk.
+        assert!(handle.read_native_history().await.is_ok());
+        assert_eq!(n17p_resolutions(&disk), vec!["Rejected".to_string()]);
+        assert_eq!(disk.history.lock().unwrap().len(), 3);
+        token.cancel();
+        worker.abort();
+
+        // Restart with the boot rollback rewrite armed to fail immediately with StaleHistory.
+        let restarted_history = disk.history.lock().unwrap().clone();
+        let (control2, persistence2, worker2) = FleetFifoControl::new(disk.clone());
+        let (rw_entered, rw_release) = control2.arm_rewrite();
+        let (event_tx2, _event_rx2) = mpsc::unbounded_channel();
+        let token2 = tokio_util::sync::CancellationToken::new();
+        let handle2 = ChatStateActor::spawn_with_native_timeouts(
+            restarted_history,
+            test_config(),
+            Default::default(),
+            Box::new(persistence2),
+            event_tx2,
+            token2.clone(),
+            crate::actor::NativeTimeouts::PRODUCTION,
+        );
+        rw_entered.await.unwrap();
+        rw_release
+            .send(FleetGateAction::FailWith(NativeUnavailable::StaleHistory))
+            .unwrap();
+        // Next command must NOT see an unrolled-back Discovery slice with unavailable == None:
+        // either reload already recovered cleanly (len == 1, Selected plan Ok), or it failed
+        // transiently (Indeterminate), never InvalidHistory.
+        let plan = fleet_finding2_selected_plan(&handle2).await;
+        assert!(
+            plan.is_ok(),
+            "after transient boot rollback refusal, next command must reload and recover (not wedge with InvalidHistory): {plan:?}"
+        );
+        assert_eq!(
+            handle2.get_conversation().await.len(),
+            1,
+            "uncommitted slice must be gone from memory after reload recovery"
+        );
+        assert_eq!(
+            disk.history.lock().unwrap().len(),
+            1,
+            "uncommitted slice must be gone from disk after reload recovery"
+        );
+        token2.cancel();
+        worker2.abort();
+    }
+
+    // Subcase B: queued `pending_rewrite` shifts indices before `reconcile_rejected_primary_slices_from_disk`.
+    // Directly tests the actor invariant when `pending_rewrite` is `Some(...)` (prepending System
+    // at index 0, shifting User1 -> 1 and [Discovery1, Discovery2] -> [2, 3]) upon entering
+    // `reconcile_rejected_primary_slices_from_disk`.
+    {
+        let disk = KpbDisk::default();
+        let (control, handle, token, worker) = fleet_fifo_spawn(
+            &disk,
+            crate::actor::NativeTimeouts {
+                primary_write: KPIH_SHORT_LIMIT,
+                reload_read: KPIH_SHORT_LIMIT,
+                ..crate::actor::NativeTimeouts::PRODUCTION
+            },
+        );
+        handle.push_user_message(ConversationItem::user("shift guard user 1"));
+        let lease = fleet_commit_capture_turn(&handle, "fleet-f2-shift", 1, "shift").await;
+        let (entered, release) = control.arm_native_write();
+        assert_eq!(
+            handle
+                .resolve_native_primary(lease, NativePrimaryDecision::Committed)
+                .await
+                .err(),
+            Some(NativeUnavailable::Indeterminate)
+        );
+        entered.await.unwrap();
+        release.send(FleetGateAction::Abort).unwrap();
+        assert!(handle.read_native_history().await.is_ok());
+        assert_eq!(n17p_resolutions(&disk), vec!["Rejected".to_string()]);
+        let slice_history = disk.history.lock().unwrap().clone();
+        assert_eq!(slice_history.len(), 3);
+        token.cancel();
+        worker.abort();
+
+        let (_control2, persistence2, worker2) = FleetFifoControl::new(disk.clone());
+        let (event_tx2, _event_rx2) = mpsc::unbounded_channel();
+        let token2 = tokio_util::sync::CancellationToken::new();
+        let (mut actor, _cmd_tx) = ChatStateActor::assemble(
+            slice_history.clone(),
+            test_config(),
+            Default::default(),
+            Box::new(persistence2),
+            event_tx2,
+            token2.clone(),
+        );
+        // Install the disk checkpoint (Rejected primary + uncommitted slice at [1, 2]) without
+        // running rollback yet, then queue a `pending_rewrite` that prepends System at index 0.
+        let read = actor.persistence.read_native_history().await.unwrap().unwrap();
+        actor.state.native.lineage = Some(read.lineage);
+        actor.install_native_checkpoint(read.checkpoint);
+        actor.raise_native_generation_floors();
+
+        let mut shifted = vec![ConversationItem::system("prepended system prompt")];
+        shifted.extend(slice_history);
+        assert_eq!(shifted.len(), 4);
+        actor.replace_conversation_guarded(shifted);
+        assert!(
+            actor.state.native.pending_rewrite.is_some(),
+            "precondition: pending_rewrite must be queued before reconcile runs"
+        );
+
+        actor.reconcile_rejected_primary_slices_from_disk(false).await;
+        let conv = &actor.state.conversation;
+        assert_eq!(
+            conv.len(),
+            2,
+            "shifted uncommitted slice must be removed while keeping [System, User1]: {conv:?}"
+        );
+        assert!(
+            matches!(&conv[0], ConversationItem::System(_)),
+            "index 0 must remain System: {conv:?}"
+        );
+        assert!(
+            matches!(&conv[1], ConversationItem::User(_)),
+            "index 1 must remain User1 (must NOT be deleted by stale pre-settle indices): {conv:?}"
+        );
+        let cp = actor.state.native.checkpoint.as_ref().unwrap();
+        let (route, domain) = keep_route();
+        let req = xai_grok_sampling_types::ConversationRequest {
+            items: conv.clone(),
+            ..Default::default()
+        };
+        assert!(
+            cp.owning_primary_plan_checked(&req, &route, &domain).is_ok(),
+            "Selected plan must succeed after shifted rollback"
+        );
+        token2.cancel();
+        worker2.abort();
+    }
+
+    // Subcase C: double-fault boot timeout (persist_native_rewrite_and_ack times out during boot)
+    // on a `tool_use` slice (`load_disk_baseline` active): both C3 (Land) and C2 (Abort) recover.
+    for action in [FleetGateAction::Land, FleetGateAction::Abort] {
+        let disk = KpbDisk::default();
+        let (control, handle, token, worker) = fleet_fifo_spawn(
+            &disk,
+            crate::actor::NativeTimeouts {
+                primary_write: KPIH_SHORT_LIMIT,
+                reload_read: KPIH_SHORT_LIMIT,
+                ..crate::actor::NativeTimeouts::PRODUCTION
+            },
+        );
+        handle.push_user_message(ConversationItem::user("boot double fault turn 1"));
+        let lease = fleet_finding2_capture_with_client_tool(
+            &handle,
+            "fleet-f2-boot-df",
+            1,
+            "c_boot_df",
+        )
+        .await;
+        let (entered, release) = control.arm_native_write();
+        assert_eq!(
+            handle
+                .resolve_native_primary(lease, NativePrimaryDecision::Committed)
+                .await
+                .err(),
+            Some(NativeUnavailable::Indeterminate)
+        );
+        entered.await.unwrap();
+        release.send(FleetGateAction::Abort).unwrap();
+        assert_eq!(n17p_resolutions(&disk), vec!["Pending".to_string()]);
+        assert_eq!(disk.history.lock().unwrap().len(), 3);
+        token.cancel();
+        worker.abort();
+
+        let restarted_history = disk.history.lock().unwrap().clone();
+        let (control2, persistence2, worker2) = FleetFifoControl::new(disk.clone());
+        let (rw_entered, rw_release) = control2.arm_rewrite();
+        let (event_tx2, _event_rx2) = mpsc::unbounded_channel();
+        let token2 = tokio_util::sync::CancellationToken::new();
+        let handle2 = ChatStateActor::spawn_with_native_timeouts(
+            restarted_history,
+            test_config(),
+            Default::default(),
+            Box::new(persistence2),
+            event_tx2,
+            token2.clone(),
+            crate::actor::NativeTimeouts {
+                reload_read: KPIH_SHORT_LIMIT,
+                ..crate::actor::NativeTimeouts::PRODUCTION
+            },
+        );
+        // Wait for boot rollback rewrite to reach the worker, then let the 5 s rewrite_write
+        // deadline expire (note: settle_native_rewrite_detailed uses 5 s write_limit), OR simulate
+        // immediate LandThenErrIndeterminate? Wait: test both OutcomeUnknown via Land/Abort!
+        // Hold past rewrite_write? No: rewrite_write is hardcoded 5 s, so sleep 5.2 s once to hit
+        // real OutcomeUnknown, then release with Land (C3) or Abort (C2).
+        rw_entered.await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(5_200)).await;
+        rw_release.send(action).unwrap();
+
+        let plan = fleet_finding2_selected_plan(&handle2).await;
+        assert!(
+            plan.is_ok(),
+            "action={action:?}: C3/C2 recovery after boot rewrite timeout must allow Selected plan: {plan:?}"
+        );
+        let conv = handle2.get_conversation().await;
+        assert_eq!(
+            conv.len(),
+            1,
+            "action={action:?}: uncommitted tool_use slice and synth ToolResult must be gone: {conv:?}"
+        );
+        assert_eq!(
+            disk.history.lock().unwrap().len(),
+            1,
+            "action={action:?}: disk must hold only [User1]"
+        );
+        let snapshot = crate::CompactionSnapshot::of(&conv);
+        assert_eq!(
+            handle2
+                .install_compaction(
+                    vec![ConversationItem::user("[compacted after boot df]")],
+                    snapshot,
+                )
+                .await,
+            crate::CompactionInstall::Installed,
+            "action={action:?}: compaction must succeed after C3/C2 recovery"
+        );
+        token2.cancel();
+        worker2.abort();
+    }
+}
+
+/// Finding 2 review item 4: Real Anthropic Messages shape where Request 1 committed paired
+/// `server_tool_use` + `tool_search_tool_result` + client `tool_use("c_req1_lp")` + `ToolResult("c_req1_lp")`,
+/// and Request 2 opened an *unclosed* `LivePending` `server_tool_use` (no `tool_search_tool_result`)
+/// + client `tool_use("c_req2_lp")` whose commit never landed before crash.
+///
+/// On restart, C4 rejects Request 2 -> `AbandonedPending` + terminal, rollback removes Request 2's
+/// slice and orphan synthetic `ToolResult("c_req2_lp")`, leaving `[..., Assistant(c_req1_lp), ToolResult(c_req1_lp)]`.
+/// Subsequent Selected planning (both with `[ToolResult(c_req1_lp)]` and `[ToolResult(c_req1_lp), User2]`)
+/// must succeed (`Keep` Request 1, `OmitSendOnly` Request 2) instead of failing with `Err(Incomplete)`.
+#[tokio::test]
+async fn fleet_finding2_restart_unclosed_live_pending_req2_rollback_above_req1_tool_result_plans_ok()
+{
+    use crate::persistence::native::NativePrimaryDecision;
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    use xai_grok_sampling_types::conversation::projection::NativeHistoryAction;
+
+    let disk = KpbDisk::default();
+    let (control, handle, token, worker) = fleet_fifo_spawn(
+        &disk,
+        crate::actor::NativeTimeouts {
+            primary_write: KPIH_SHORT_LIMIT,
+            reload_read: KPIH_SHORT_LIMIT,
+            ..crate::actor::NativeTimeouts::PRODUCTION
+        },
+    );
+    handle.push_user_message(ConversationItem::user("turn 1 req1 committed"));
+
+    // Request 1: committed paired Discovery + client tool_use("c_req1_lp") + real ToolResult("c_req1_lp").
+    let req1_attempt = s3l_attempt(
+        S3lProfile::Observed,
+        1,
+        "tool_use",
+        vec![
+            s3l_json!({"type":"server_tool_use","id":"srv_req1_lp","name":"tool_search_tool_regex","input":{"query":"lookup1"}}),
+            s3l_json!({"type":"tool_search_tool_result","tool_use_id":"srv_req1_lp","content":{"type":"tool_search_tool_search_result","tool_references":[]}}),
+            s3l_json!({"type":"tool_use","id":"c_req1_lp","name":"alpha__lookup","input":{}}),
+        ],
+    );
+    let req1_items = s3l_output_items(&req1_attempt);
+    let lease1 = handle
+        .begin_native_primary_capture("mock".into(), "fleet-f2-lp-req1".into(), 1, None)
+        .await
+        .unwrap();
+    handle
+        .append_native_evidence(
+            "fleet-f2-lp-req1".into(),
+            lease1.clone(),
+            NativeEvidenceEvent::Attempt(req1_attempt),
+        )
+        .await
+        .unwrap();
+    for item in &req1_items {
+        handle.push_model_output(item.clone());
+    }
+    handle
+        .append_native_evidence(
+            "fleet-f2-lp-req1".into(),
+            lease1.clone(),
+            NativeEvidenceEvent::End,
+        )
+        .await
+        .unwrap();
+    handle.get_conversation().await;
+    handle
+        .resolve_native_primary(lease1, NativePrimaryDecision::Committed)
+        .await
+        .unwrap();
+    handle.push_tool_result(ConversationItem::tool_result("c_req1_lp", "req1 ok"));
+    handle.get_conversation().await;
+    assert_eq!(disk.history.lock().unwrap().len(), 5);
+
+    // Request 2: UNCLOSED server_tool_use (LivePending!) + client tool_use("c_req2_lp"),
+    // whose Committed primary never lands before crash.
+    let lease2 = fleet_finding2_capture_with_client_tool(
+        &handle,
+        "fleet-f2-lp-req2",
+        1,
+        "c_req2_lp",
+    )
+    .await;
+    assert_eq!(disk.history.lock().unwrap().len(), 7);
+    let (entered, release) = control.arm_native_write();
+    assert_eq!(
+        handle
+            .resolve_native_primary(lease2, NativePrimaryDecision::Committed)
+            .await
+            .err(),
+        Some(NativeUnavailable::Indeterminate)
+    );
+    entered.await.unwrap();
+    release.send(FleetGateAction::Abort).unwrap();
+    token.cancel();
+    worker.abort();
+
+    // Restart fresh actor with crashed on-disk history.
+    let restarted_history = disk.history.lock().unwrap().clone();
+    let (_control2, handle2, token2, worker2) = fleet_fifo_spawn_with_history(
+        restarted_history,
+        &disk,
+        crate::actor::NativeTimeouts::PRODUCTION,
+    );
+    let conv_after_boot = handle2.get_conversation().await;
+    assert_eq!(
+        conv_after_boot.len(),
+        5,
+        "Request 2's unclosed LivePending slice and orphan synth ToolResult must roll back, keeping Request 1: {conv_after_boot:?}"
+    );
+    assert_eq!(
+        n17p_resolutions(&disk),
+        vec!["Committed".to_string(), "Rejected".to_string()]
+    );
+
+    // Plan BEFORE User2 (tail = [ToolResult(c_req1_lp)]) must succeed.
+    let plan_before_user2 = fleet_finding2_selected_plan(&handle2).await;
+    assert!(
+        plan_before_user2.is_ok(),
+        "Selected plan on [..., Assistant(c_req1), ToolResult(c_req1)] after req2 rollback must succeed: {plan_before_user2:?}"
+    );
+    let (actions_before, _) = plan_before_user2.unwrap();
+    assert!(
+        actions_before.contains(&NativeHistoryAction::Keep),
+        "Request 1 Completed group must be Kept: {actions_before:?}"
+    );
+    assert!(
+        actions_before.contains(&NativeHistoryAction::OmitSendOnly),
+        "Request 2 AbandonedPending group must be OmitSendOnly: {actions_before:?}"
+    );
+
+    // Push User2 (tail = [ToolResult(c_req1_lp), User2]) and verify Selected plan also succeeds.
+    handle2
+        .push_user_message_and_ack(ConversationItem::user("follow up after req2 rollback"))
+        .await;
+    let plan_after_user2 = fleet_finding2_selected_plan(&handle2).await;
+    assert!(
+        plan_after_user2.is_ok(),
+        "Selected plan on [..., Assistant(c_req1), ToolResult(c_req1), User2] after req2 rollback must succeed: {plan_after_user2:?}"
+    );
+    let (actions_after, _) = plan_after_user2.unwrap();
+    assert!(actions_after.contains(&NativeHistoryAction::Keep));
+    assert!(actions_after.contains(&NativeHistoryAction::OmitSendOnly));
+    token2.cancel();
+    worker2.abort();
+}
+
+/// Finding 2 review item 3: a finished lease kept in `self.state.native.leases` only for
+/// `capture_failure` reporting (both capture-write-timed-out admitted leases and finished
+/// non-admitted leases kept per `mutations.rs:1300`) must NOT block delayed in-process
+/// `reconcile_rejected_primary_slices_from_disk`, while an active/unfinished lease (`!is_finished()`)
+/// is still skipped.
+#[tokio::test]
+async fn fleet_finding2_in_process_reload_recovers_finished_capture_failed_lease_slice() {
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+
+    // Case A (full actor): capture write times out (`Indeterminate`), lands late on disk as
+    // `Pending`, response items are pushed, `End` runs (C4 rejects while lease is still
+    // unfinished, then `End` finishes the lease while keeping it in `leases` for `capture_failure`).
+    // A delayed in-process reload recovers the uncommitted slice WITHOUT waiting for process restart,
+    // while `native_primary_capture_status` still reports `Err(Indeterminate)`.
+    {
+        let disk = KpbDisk::default();
+        let (control, handle, token, worker) = fleet_fifo_spawn(
+            &disk,
+            crate::actor::NativeTimeouts {
+                capture_write: KPIH_SHORT_LIMIT,
+                reload_read: KPIH_SHORT_LIMIT,
+                ..crate::actor::NativeTimeouts::PRODUCTION
+            },
+        );
+        handle.push_user_message(ConversationItem::user("in-process finished capture fail"));
+        let lease = handle
+            .begin_native_primary_capture("mock".into(), "fleet-f2-cap-fail-inproc".into(), 1, None)
+            .await
+            .unwrap();
+        let (attempt, items) = fleet_attempt_and_items("f2_cap_fail_inproc");
+        let (entered, release) = control.arm_native_write();
+        assert_eq!(
+            handle
+                .append_native_evidence(
+                    "fleet-f2-cap-fail-inproc".into(),
+                    lease.clone(),
+                    NativeEvidenceEvent::Attempt(std::sync::Arc::new(attempt)),
+                )
+                .await
+                .err(),
+            Some(NativeUnavailable::Indeterminate)
+        );
+        entered.await.unwrap();
+        release.send(FleetGateAction::Land).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while kpih_stored_generation(&disk) != Some(1) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // Push the uncommitted response items while the lease is still unfinished.
+        for item in &items {
+            handle.push_model_output(item.clone());
+        }
+        handle.get_conversation().await;
+        assert_eq!(
+            disk.history.lock().unwrap().len(),
+            1 + items.len(),
+            "precondition: uncommitted slice is on disk"
+        );
+
+        // `End` runs reload_after_reject_timeout (C4 rejects gen 1 -> gen 2 while lease is still
+        // unfinished, so slice stays during End's pre-step), then finishes the lease while keeping
+        // it in `leases` with `capture_failure = Some(Indeterminate)`.
+        assert!(
+            handle
+                .append_native_evidence(
+                    "fleet-f2-cap-fail-inproc".into(),
+                    lease.clone(),
+                    NativeEvidenceEvent::End,
+                )
+                .await
+                .is_ok()
+        );
+        assert!(lease.is_finished(), "End must finish the lease");
+        assert_eq!(
+            n17p_resolutions(&disk),
+            vec!["Rejected".to_string()],
+            "C4 must have rejected the late-landed Pending primary"
+        );
+        assert_eq!(
+            handle
+                .native_primary_capture_status(lease.clone(), true)
+                .await,
+            Err(NativeUnavailable::Indeterminate),
+            "finished lease must remain in `leases` to report capture_failure"
+        );
+
+        // Delayed in-process reload (no process restart!) must now roll back the rejected slice.
+        assert_eq!(handle.reload_native_history_from_disk().await, Ok(true));
+        let conv = handle.get_conversation().await;
+        assert_eq!(
+            conv.len(),
+            1,
+            "delayed in-process reload must roll back finished capture-failed lease's slice: {conv:?}"
+        );
+        assert!(
+            !conv
+                .iter()
+                .any(|item| matches!(item, ConversationItem::Discovery { .. })),
+            "no unlinked Discovery may remain after in-process reload"
+        );
+        assert_eq!(
+            disk.history.lock().unwrap().len(),
+            1,
+            "disk must match rolled-back memory"
+        );
+        assert_eq!(
+            handle
+                .native_primary_capture_status(lease, true)
+                .await,
+            Err(NativeUnavailable::Indeterminate),
+            "capture_failure must still be readable after in-process slice recovery"
+        );
+        let plan = fleet_finding2_selected_plan(&handle).await;
+        assert!(
+            plan.is_ok(),
+            "Selected plan must succeed immediately in-process without restart: {plan:?}"
+        );
+        token.cancel();
+        worker.abort();
+    }
+
+    // Case B (direct actor state): explicitly verify the exact `mutations.rs:1300` shape
+    // (`!owner.admitted && owner.capture_failure.is_some()`):
+    // 1. While `!owner.capability.is_finished()`, `reconcile_rejected_primary_slices_from_disk(false)`
+    //    skips the slice (protecting an active unfinished lease).
+    // 2. Once `owner.capability.finish()` runs (finished non-admitted lease kept only for
+    //    `capture_failure`), `reconcile_rejected_primary_slices_from_disk(false)` recovers it.
+    {
+        let disk = KpbDisk::default();
+        let (control, handle, token, worker) = fleet_fifo_spawn(
+            &disk,
+            crate::actor::NativeTimeouts {
+                primary_write: KPIH_SHORT_LIMIT,
+                reload_read: KPIH_SHORT_LIMIT,
+                ..crate::actor::NativeTimeouts::PRODUCTION
+            },
+        );
+        handle.push_user_message(ConversationItem::user("direct finished non-admitted lease"));
+        let (attempt, items) = fleet_attempt_and_items("f2_non_admitted_cap_fail");
+        let lease = handle
+            .begin_native_primary_capture("mock".into(), "fleet-f2-non-admitted".into(), 1, None)
+            .await
+            .unwrap();
+        handle
+            .append_native_evidence(
+                "fleet-f2-non-admitted".into(),
+                lease.clone(),
+                NativeEvidenceEvent::Attempt(std::sync::Arc::new(attempt)),
+            )
+            .await
+            .unwrap();
+        for item in &items {
+            handle.push_model_output(item.clone());
+        }
+        handle
+            .append_native_evidence(
+                "fleet-f2-non-admitted".into(),
+                lease.clone(),
+                NativeEvidenceEvent::End,
+            )
+            .await
+            .unwrap();
+        handle.get_conversation().await;
+        // Reject primary on disk (window b: Rejected + uncommitted slice on disk).
+        let (entered, release) = control.arm_native_write();
+        assert_eq!(
+            handle
+                .resolve_native_primary(
+                    lease,
+                    crate::persistence::native::NativePrimaryDecision::Committed,
+                )
+                .await
+                .err(),
+            Some(NativeUnavailable::Indeterminate)
+        );
+        entered.await.unwrap();
+        release.send(FleetGateAction::Abort).unwrap();
+        assert!(handle.read_native_history().await.is_ok());
+        assert_eq!(n17p_resolutions(&disk), vec!["Rejected".to_string()]);
+        token.cancel();
+        worker.abort();
+
+        // Build an actor directly with that rejected checkpoint + uncommitted slice in memory,
+        // and insert a synthetic non-admitted lease with `capture_failure = Some(...)` matching
+        // `("fleet-f2-non-admitted", 1)`.
+        let saved_history = disk.history.lock().unwrap().clone();
+        let saved_cp = disk.stored();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (mut actor, _cmd_tx) = ChatStateActor::assemble(
+            saved_history,
+            SamplingConfig::default(),
+            crate::PruningConfig::default(),
+            Box::new(KpbPersistence(disk.clone())),
+            tx,
+            tokio_util::sync::CancellationToken::new(),
+        );
+        actor.state.native.lineage = Some("mock".into());
+        actor.state.native.checkpoint = Some(saved_cp);
+        let cap = NativeCaptureLease::issue(
+            "mock".into(),
+            "fleet-f2-non-admitted".into(),
+            1,
+            1,
+            NATIVE_SOURCE_BYTES,
+        );
+        actor.state.native.leases.insert(
+            1,
+            crate::persistence::native::NativeActorLease {
+                capability: cap.clone(),
+                pending: Vec::new(),
+                admitted: false,
+                reserved_bytes: 0,
+                inputs: None,
+                publication: crate::persistence::native::NativePrimaryPublication::Deferred,
+                primary_pending: None,
+                primary_decision: None,
+                capture_failure: Some(NativeUnavailable::ConflictingObservation),
+                unsettled_primary_commit: None,
+                passive_commit_attempted: false,
+                origin: None,
+                receipt: None,
+            },
+        );
+        // Step 1: while unfinished, must skip.
+        actor.reconcile_rejected_primary_slices_from_disk(false).await;
+        assert_eq!(
+            actor.state.conversation.len(),
+            1 + items.len(),
+            "unfinished lease must still be skipped by reconcile_rejected_primary_slices_from_disk"
+        );
+        // Step 2: once finished (kept only for capture_failure), must recover in-process.
+        cap.finish();
+        actor.reconcile_rejected_primary_slices_from_disk(false).await;
+        assert_eq!(
+            actor.state.conversation.len(),
+            1,
+            "finished non-admitted lease kept only for capture_failure must be recovered in-process"
+        );
+        assert_eq!(disk.history.lock().unwrap().len(), 1);
+    }
+}
+
+/// Adversarial regression for Finding 3:
+/// 1. Inactive turn with `capture_write` timeout (`Indeterminate`, write lands late on disk as
+///    `Pending`), `End` finishes the lease (kept for `capture_failure`), `record_response_items`
+///    pushes `[Discovery, Assistant(tool_call)]`, `resolve_native_primary(Committed)` fails without
+///    `primary_pending`, and then `PushToolResult` arrives while `reload_after_reject` triggers
+///    C4 reject + `reconcile_rejected_primary_slices_from_disk(false)`:
+///    MUST NOT delete `[Discovery, Assistant(tool_call)]` right before `PushToolResult` is pushed
+///    (which would orphan `ToolResult`).
+/// 2. When a subsequent Selected turn runs `reconcile_rejected_primary_slices_from_disk(true)`:
+///    - an answered Inactive slice (with real `ToolResult`) strips ONLY its unlinked `Discovery`
+///      items, preserving `Assistant` (all blocks untouched) + real `ToolResult`, so Selected
+///      planning succeeds without `InvalidHistory`, and a subsequent restart is a 0-write no-op
+///      where both Selected planning and compaction succeed;
+///    - an unanswered Inactive slice (no real `ToolResult`) IS rolled back so the Selected turn
+///      does not inherit unlinked `Discovery`.
+#[tokio::test]
+async fn fleet_finding2_inactive_capture_timeout_preserved_before_push_tool_result_and_selected_recovery()
+{
+    use crate::persistence::native::NativePrimaryDecision;
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+
+    // Subcase 1: Inactive turn with capture_write timeout -> late-landing Pending -> End ->
+    // record_response_items -> resolve_native_primary(Committed) fails -> PushToolResult triggers
+    // reload_after_reject_timeout -> MUST preserve Assistant(c_inact_cap) and pair ToolResult!
+    {
+        let disk = KpbDisk::default();
+        let (control, handle, token, worker) = fleet_fifo_spawn(
+            &disk,
+            crate::actor::NativeTimeouts {
+                capture_write: KPIH_SHORT_LIMIT,
+                reload_read: KPIH_SHORT_LIMIT,
+                ..crate::actor::NativeTimeouts::PRODUCTION
+            },
+        );
+        handle.push_user_message(ConversationItem::user("inactive capture timeout turn"));
+        let attempt = s3l_attempt(
+            S3lProfile::Observed,
+            1,
+            "tool_use",
+            vec![
+                s3l_json!({"type":"server_tool_use","id":"srv_inact_cap","name":"tool_search_tool_regex","input":{"query":"lookup"}}),
+                s3l_json!({"type":"tool_search_tool_result","tool_use_id":"srv_inact_cap","content":{"type":"tool_search_tool_search_result","tool_references":[]}}),
+                s3l_json!({"type":"tool_use","id":"c_inact_cap","name":"alpha__lookup","input":{}}),
+            ],
+        );
+        let items = s3l_output_items(&attempt);
+        let lease = handle
+            .begin_native_primary_capture("mock".into(), "fleet-f2-inact-cap".into(), 1, None)
+            .await
+            .unwrap();
+        // Gate the capture write so it times out (`capture_failure = Some(Indeterminate)`,
+        // `reload_after_reject = true`), then let it land late on disk as Pending (gen 1).
+        let (write_entered, write_release) = control.arm_native_write();
+        assert_eq!(
+            handle
+                .append_native_evidence(
+                    "fleet-f2-inact-cap".into(),
+                    lease.clone(),
+                    NativeEvidenceEvent::Attempt(attempt),
+                )
+                .await
+                .err(),
+            Some(NativeUnavailable::Indeterminate)
+        );
+        write_entered.await.unwrap();
+        write_release.send(FleetGateAction::Land).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while kpih_stored_generation(&disk) != Some(1) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // Stall reload_read during End, PushModelOutput, and ResolveNativePrimary so
+        // `reload_after_reject` remains true until PushToolResult arrives.
+        let (end_read_entered, end_read_release) = control.arm_read();
+        let end_fut = handle.append_native_evidence(
+            "fleet-f2-inact-cap".into(),
+            lease.clone(),
+            NativeEvidenceEvent::End,
+        );
+        let (end_res, ()) = tokio::join!(end_fut, async {
+            end_read_entered.await.unwrap();
+            end_read_release.send(FleetGateAction::Abort).unwrap();
+        });
+        assert!(end_res.is_ok(), "End must succeed: {end_res:?}");
+        assert!(lease.is_finished(), "End must finish the lease");
+
+        for item in &items {
+            let (r_ent, r_rel) = control.arm_read();
+            handle.push_model_output(item.clone());
+            r_ent.await.unwrap();
+            r_rel.send(FleetGateAction::Abort).unwrap();
+        }
+        let (res_read_ent, res_read_rel) = control.arm_read();
+        let res_fut = handle.resolve_native_primary(lease.clone(), NativePrimaryDecision::Committed);
+        let (resolve_res, ()) = tokio::join!(res_fut, async {
+            res_read_ent.await.unwrap();
+            res_read_rel.send(FleetGateAction::Abort).unwrap();
+        });
+        assert_eq!(resolve_res.err(), Some(NativeUnavailable::Indeterminate));
+
+        // Inactive turn now pushes ToolResult("c_inact_cap"). `reload_after_reject_timeout` runs
+        // at the top of `handle_command`, C4 rejects gen 1 -> gen 2, and calls
+        // `reconcile_rejected_primary_slices_from_disk(false)` BEFORE `push_tool_result`.
+        handle.push_tool_result(ConversationItem::tool_result("c_inact_cap", "real output"));
+        let conv = handle.get_conversation().await;
+        let has_assistant_call = conv.iter().any(|item| match item {
+            ConversationItem::Assistant(a) => {
+                a.tool_calls.iter().any(|tc| tc.id.as_ref() == "c_inact_cap")
+            }
+            _ => false,
+        });
+        let has_tool_result = conv.iter().any(|item| match item {
+            ConversationItem::ToolResult(r) => r.tool_call_id == "c_inact_cap",
+            _ => false,
+        });
+        assert!(
+            has_assistant_call && has_tool_result,
+            "Inactive turn's Assistant(c_inact_cap) must NOT be deleted right before PushToolResult arrives (orphaning ToolResult): {conv:?}"
+        );
+        assert_eq!(
+            n17p_resolutions(&disk),
+            vec!["Rejected".to_string()],
+            "C4 still rejected the late-landed Pending primary"
+        );
+        // Once a Selected turn registers on this Completed-group answered Rejected slice,
+        // only its unlinked Discovery is stripped and Selected planning succeeds.
+        let assistant_sub1_before = conv
+            .iter()
+            .find(|item| matches!(item, ConversationItem::Assistant(_)))
+            .cloned()
+            .unwrap();
+        let run_active_sub1 = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let _owner_sub1 = handle
+            .register_native_history_owner(
+                "mock".into(),
+                "fleet-f2-inact-cap-selected".into(),
+                kpb_domain(&test_config()),
+                NativeProjectionOwner::OwningPrimary,
+                run_active_sub1,
+            )
+            .await
+            .unwrap();
+        let plan_sub1 = fleet_finding2_selected_plan(&handle).await;
+        assert!(
+            plan_sub1.is_ok(),
+            "Selected plan after Completed-group answered Rejected slice must succeed: {plan_sub1:?}"
+        );
+        let conv_sub1 = handle.get_conversation().await;
+        assert_eq!(conv_sub1.len(), 3, "expected [User, Assistant, ToolResult]: {conv_sub1:?}");
+        assert!(
+            !conv_sub1
+                .iter()
+                .any(|item| matches!(item, ConversationItem::Discovery { .. })),
+            "Completed-group unlinked Discovery must be stripped: {conv_sub1:?}"
+        );
+        assert_eq!(
+            serde_json::to_value(&conv_sub1[1]).unwrap(),
+            serde_json::to_value(&assistant_sub1_before).unwrap(),
+        );
+        token.cancel();
+        worker.abort();
+    }
+
+    // Subcase 2: Selected turn (`selected == true`) rolls back an unanswered Inactive slice with
+    // `unsettled_primary_commit.is_some()`, while for an answered slice it strips ONLY unlinked
+    // `Discovery` items and preserves `Assistant` (untouched) + real `ToolResult` so Selected
+    // planning and post-restart compaction both succeed cleanly.
+    for answered in [false, true] {
+        let disk = KpbDisk::default();
+        let (control, handle, token, worker) = fleet_fifo_spawn(
+            &disk,
+            crate::actor::NativeTimeouts {
+                primary_write: KPIH_SHORT_LIMIT,
+                reload_read: KPIH_SHORT_LIMIT,
+                ..crate::actor::NativeTimeouts::PRODUCTION
+            },
+        );
+        handle.push_user_message(ConversationItem::user("inactive before selected"));
+        let lease =
+            fleet_finding2_capture_with_client_tool(&handle, "fleet-f2-inact-sel", 1, "c_inact_sel")
+                .await;
+        let (entered, release) = control.arm_native_write();
+        assert_eq!(
+            handle
+                .resolve_native_primary(lease, NativePrimaryDecision::Committed)
+                .await
+                .err(),
+            Some(NativeUnavailable::Indeterminate)
+        );
+        entered.await.unwrap();
+        release.send(FleetGateAction::Abort).unwrap();
+        // Trigger reload so C4 rejects Pending -> Rejected, while `unsettled_primary_commit`
+        // protects the slice during `selected == false` reload.
+        assert!(handle.read_native_history().await.is_ok());
+        assert_eq!(n17p_resolutions(&disk), vec!["Rejected".to_string()]);
+        // 1. Before PushToolResult: [User, Discovery, Assistant(c)] is preserved intact.
+        let conv_before_tool_result = handle.get_conversation().await;
+        assert_eq!(
+            conv_before_tool_result.len(),
+            3,
+            "selected==false reload must keep Inactive slice [User, Discovery, Assistant(c)] intact before PushToolResult: {conv_before_tool_result:?}"
+        );
+        assert!(matches!(conv_before_tool_result[0], ConversationItem::User(_)));
+        assert!(matches!(
+            conv_before_tool_result[1],
+            ConversationItem::Discovery { .. }
+        ));
+        let assistant_before = conv_before_tool_result[2].clone();
+        assert!(matches!(
+            &assistant_before,
+            ConversationItem::Assistant(a)
+                if a.tool_calls.iter().any(|c| c.id.as_ref() == "c_inact_sel")
+        ));
+        if answered {
+            handle.push_tool_result(ConversationItem::tool_result("c_inact_sel", "real ok"));
+            handle.get_conversation().await;
+        }
+        // Now start a Selected turn (`register_native_history_owner` -> `reconcile_rejected_primary_slices_from_disk(true)`).
+        let run_active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let _owner = handle
+            .register_native_history_owner(
+                "mock".into(),
+                "fleet-f2-selected-next".into(),
+                kpb_domain(&test_config()),
+                NativeProjectionOwner::OwningPrimary,
+                run_active,
+            )
+            .await
+            .unwrap();
+        // 2. First Selected plan after Selected registration MUST succeed (no InvalidHistory).
+        let plan = fleet_finding2_selected_plan(&handle).await;
+        assert!(
+            plan.is_ok(),
+            "answered={answered}: first Selected plan after Selected registration must succeed: {plan:?}"
+        );
+        let conv = handle.get_conversation().await;
+        if answered {
+            assert_eq!(
+                conv.len(),
+                3,
+                "Selected turn must strip only unlinked Discovery and preserve [User, Assistant(c), ToolResult(c)]: {conv:?}"
+            );
+            assert!(
+                !conv
+                    .iter()
+                    .any(|item| matches!(item, ConversationItem::Discovery { .. })),
+                "no unlinked Discovery may remain after Selected registration: {conv:?}"
+            );
+            assert!(matches!(conv[0], ConversationItem::User(_)));
+            assert_eq!(
+                serde_json::to_value(&conv[1]).unwrap(),
+                serde_json::to_value(&assistant_before).unwrap(),
+                "Assistant item (all blocks/content/tool_calls) must be preserved completely untouched"
+            );
+            assert!(matches!(
+                &conv[2],
+                ConversationItem::ToolResult(r)
+                    if r.tool_call_id == "c_inact_sel" && r.repair.is_none()
+            ));
+            assert_eq!(disk.history.lock().unwrap().len(), 3);
+        } else {
+            assert_eq!(
+                conv.len(),
+                1,
+                "Selected turn must roll back unanswered Inactive slice: {conv:?}"
+            );
+        }
+        token.cancel();
+        worker.abort();
+
+        // 3. For answered = true, rebuild a fresh actor from the same disk (restart):
+        //    idempotent 0-write boot + first Selected plan Ok + CompactionInstall::Installed.
+        if answered {
+            let gen_before_restart = kpih_stored_generation(&disk);
+            let log_before_restart = disk.log.lock().unwrap().clone();
+            let restarted_history = disk.history.lock().unwrap().clone();
+            let (_control2, handle2, token2, worker2) = fleet_fifo_spawn_with_history(
+                restarted_history.clone(),
+                &disk,
+                crate::actor::NativeTimeouts::PRODUCTION,
+            );
+            let plan_after_restart = fleet_finding2_selected_plan(&handle2).await;
+            assert!(
+                plan_after_restart.is_ok(),
+                "first Selected plan after restart must succeed: {plan_after_restart:?}"
+            );
+            assert_eq!(
+                kpih_stored_generation(&disk),
+                gen_before_restart,
+                "restart after answered-slice Discovery strip must be an idempotent 0-write boot (same generation)"
+            );
+            assert_eq!(
+                *disk.log.lock().unwrap(),
+                log_before_restart,
+                "restart after answered-slice Discovery strip must perform zero disk writes"
+            );
+            let conv2 = handle2.get_conversation().await;
+            assert_eq!(conv2.len(), 3);
+            assert_eq!(
+                serde_json::to_value(&conv2[1]).unwrap(),
+                serde_json::to_value(&assistant_before).unwrap(),
+            );
+            assert!(matches!(
+                &conv2[2],
+                ConversationItem::ToolResult(r)
+                    if r.tool_call_id == "c_inact_sel" && r.repair.is_none()
+            ));
+            let snapshot = crate::CompactionSnapshot::of(&conv2);
+            assert_eq!(
+                handle2
+                    .install_compaction(
+                        vec![ConversationItem::user(
+                            "[compacted after answered rejected slice]"
+                        )],
+                        snapshot,
+                    )
+                    .await,
+                crate::CompactionInstall::Installed,
+                "compaction must succeed cleanly after answered-slice recovery and restart"
+            );
+            token2.cancel();
+            worker2.abort();
+        }
+    }
+}
+
+/// Edge-case regression: an answered Rejected slice (with multiple `Discovery` items plus text and
+/// `tool_use` `Assistant` items and a real `ToolResult`) followed by a LATER committed primary
+/// (`active.view_links` pointing past the answered slice). Stripping ONLY the earlier unlinked
+/// `Discovery` items via `IntegrityRepair` must keep all `Assistant` items untouched + real
+/// `ToolResult`, cleanly shift the later committed primary's `active.view_links`, and allow
+/// Selected planning + restart idempotence.
+#[tokio::test]
+async fn fleet_finding2_answered_rejected_slice_before_committed_primary_shifts_view_links() {
+    use crate::persistence::native::NativePrimaryDecision;
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+
+    let disk = KpbDisk::default();
+    let (control, handle, token, worker) = fleet_fifo_spawn(
+        &disk,
+        crate::actor::NativeTimeouts {
+            primary_write: KPIH_SHORT_LIMIT,
+            reload_read: KPIH_SHORT_LIMIT,
+            ..crate::actor::NativeTimeouts::PRODUCTION
+        },
+    );
+    handle.push_user_message(ConversationItem::user("turn 1 answered rejected"));
+    let attempt1 = s3l_attempt(
+        S3lProfile::Observed,
+        1,
+        "tool_use",
+        vec![
+            s3l_json!({"type":"server_tool_use","id":"srv_shift_1","name":"tool_search_tool_regex","input":{"query":"lookup"}}),
+            s3l_json!({"type":"tool_search_tool_result","tool_use_id":"srv_shift_1","content":{"type":"tool_search_tool_search_result","tool_references":[]}}),
+            s3l_json!({"type":"text","text":"calling lookup"}),
+            s3l_json!({"type":"tool_use","id":"c_shift_1","name":"alpha__lookup","input":{}}),
+        ],
+    );
+    let items1 = s3l_output_items(&attempt1);
+    let lease1 = handle
+        .begin_native_primary_capture("mock".into(), "fleet-f2-shift-1".into(), 1, None)
+        .await
+        .unwrap();
+    handle
+        .append_native_evidence(
+            "fleet-f2-shift-1".into(),
+            lease1.clone(),
+            NativeEvidenceEvent::Attempt(attempt1),
+        )
+        .await
+        .unwrap();
+    for item in &items1 {
+        handle.push_model_output(item.clone());
+    }
+    handle
+        .append_native_evidence(
+            "fleet-f2-shift-1".into(),
+            lease1.clone(),
+            NativeEvidenceEvent::End,
+        )
+        .await
+        .unwrap();
+    let conv_after_turn1 = handle.get_conversation().await;
+    let assistant_text_before = conv_after_turn1[3].clone();
+    let assistant_call_before = conv_after_turn1[4].clone();
+    assert!(matches!(assistant_text_before, ConversationItem::Assistant(_)));
+    assert!(matches!(assistant_call_before, ConversationItem::Assistant(_)));
+    // Primary 1 commit times out and aborts -> Pending on disk, unsettled_primary_commit staged.
+    let (entered, release) = control.arm_native_write();
+    assert_eq!(
+        handle
+            .resolve_native_primary(lease1, NativePrimaryDecision::Committed)
+            .await
+            .err(),
+        Some(NativeUnavailable::Indeterminate)
+    );
+    entered.await.unwrap();
+    release.send(FleetGateAction::Abort).unwrap();
+    // Inactive row answers c_shift_1 with real ToolResult.
+    handle.push_tool_result(ConversationItem::tool_result("c_shift_1", "real shift ok"));
+    handle.get_conversation().await;
+    // Turn 2 commits a second primary AFTER the answered Rejected slice.
+    handle.push_user_message(ConversationItem::user("turn 2 committed after"));
+    let lease2 = fleet_commit_capture_turn(&handle, "fleet-f2-shift-2", 2, "shift2").await;
+    handle
+        .resolve_native_primary(lease2, NativePrimaryDecision::Committed)
+        .await
+        .unwrap();
+    handle.get_conversation().await;
+    let primary2_old_link_indices: Vec<Option<u64>> = handle
+        .read_native_history()
+        .await
+        .unwrap()
+        .checkpoint
+        .unwrap()
+        .active
+        .view_links
+        .iter()
+        .map(|link| link.view_item)
+        .collect();
+    assert!(!primary2_old_link_indices.is_empty());
+    token.cancel();
+    worker.abort();
+
+    // Restart: boot reconciles Primary 1 (strips ONLY its 2 unlinked Discovery items, shifts Primary 2's view_links down by 2).
+    let restarted_history = disk.history.lock().unwrap().clone();
+    let (_control2, handle2, token2, worker2) = fleet_fifo_spawn_with_history(
+        restarted_history,
+        &disk,
+        crate::actor::NativeTimeouts::PRODUCTION,
+    );
+    let plan = fleet_finding2_selected_plan(&handle2).await;
+    assert!(
+        plan.is_ok(),
+        "Selected plan after stripping answered Rejected Discovery before committed Primary 2 must succeed: {plan:?}"
+    );
+    let conv2 = handle2.get_conversation().await;
+    // Expected: [User1, AssistantText1, AssistantCall1, ToolResult(c_shift_1), User2, ...Primary2]
+    assert_eq!(
+        serde_json::to_value(&conv2[1]).unwrap(),
+        serde_json::to_value(&assistant_text_before).unwrap(),
+        "Assistant text item must be completely untouched"
+    );
+    assert_eq!(
+        serde_json::to_value(&conv2[2]).unwrap(),
+        serde_json::to_value(&assistant_call_before).unwrap(),
+        "Assistant tool_use item must be completely untouched"
+    );
+    assert!(matches!(
+        &conv2[3],
+        ConversationItem::ToolResult(r) if r.tool_call_id == "c_shift_1" && r.repair.is_none()
+    ));
+    let read2 = handle2.read_native_history().await.unwrap();
+    let ckpt2 = read2.checkpoint.unwrap();
+    let primary2_new_link_indices: Vec<Option<u64>> = ckpt2
+        .active
+        .view_links
+        .iter()
+        .map(|link| link.view_item)
+        .collect();
+    let expected_shifted: Vec<Option<u64>> = primary2_old_link_indices
+        .iter()
+        .map(|idx| idx.map(|i| i - 2))
+        .collect();
+    assert_eq!(
+        primary2_new_link_indices, expected_shifted,
+        "Primary 2's active.view_links must shift cleanly down by 2"
+    );
+    token2.cancel();
+    worker2.abort();
+
+    // Second restart must be a 0-write no-op.
+    let gen_before = kpih_stored_generation(&disk);
+    let log_before = disk.log.lock().unwrap().clone();
+    let history2 = disk.history.lock().unwrap().clone();
+    let (_control3, handle3, token3, worker3) = fleet_fifo_spawn_with_history(
+        history2,
+        &disk,
+        crate::actor::NativeTimeouts::PRODUCTION,
+    );
+    assert!(fleet_finding2_selected_plan(&handle3).await.is_ok());
+    assert_eq!(kpih_stored_generation(&disk), gen_before);
+    assert_eq!(*disk.log.lock().unwrap(), log_before);
+    token3.cancel();
+    worker3.abort();
+}
+
+/// Adversarial regression for Finding 4 (two-pending-group chain):
+/// Request 1 (`response = 0`) commits a genuine unclosed `LivePending` group `g1` + `tool_use(c1)`
+/// + `ToolResult(c1)`, and Request 2 (`response = 1`) opens a second unclosed `LivePending` group
+/// `g2` + `tool_use(c2)` that crashes before commit and rolls back on restart.
+/// - Before `g1` is cancelled, `g1` remains `LivePending` and Selected planning MUST still refuse
+///   with `Err(Incomplete)` (proving Finding 4 did not weaken genuine `Incomplete` guards).
+/// - Once `g1` is cancelled (`AbandonedPending` + `Cancelled` terminal + `c1` `Unavailable`) and
+///   `User2` is pushed, BOTH `g1` and `g2` omit cleanly (`OmitSendOnly`).
+#[tokio::test]
+async fn fleet_finding2_restart_two_pending_groups_preserves_live_incomplete_and_omits_after_cancel()
+{
+    use crate::persistence::native::NativePrimaryDecision;
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    use xai_grok_sampling_types::conversation::projection::NativeHistoryAction;
+
+    // Part (a): Request 1 has genuine LivePending g1 + committed real ToolResult(c1);
+    // Request 2 has unclosed LivePending g2 that crashes and rolls back -> must still refuse Err(Incomplete).
+    {
+        let disk = KpbDisk::default();
+        let (control, handle, token, worker) = fleet_fifo_spawn(
+            &disk,
+            crate::actor::NativeTimeouts {
+                primary_write: KPIH_SHORT_LIMIT,
+                reload_read: KPIH_SHORT_LIMIT,
+                ..crate::actor::NativeTimeouts::PRODUCTION
+            },
+        );
+        handle.push_user_message(ConversationItem::user("turn 1 two pending groups"));
+        let lease1 =
+            fleet_finding2_capture_with_client_tool(&handle, "fleet-f2-2pg-req1", 1, "c1_2pg")
+                .await;
+        handle
+            .resolve_native_primary(lease1, NativePrimaryDecision::Committed)
+            .await
+            .unwrap();
+        handle.push_tool_result(ConversationItem::tool_result("c1_2pg", "real c1 output"));
+        handle.get_conversation().await;
+        assert_eq!(disk.history.lock().unwrap().len(), 4);
+
+        // Request 2: unclosed LivePending g2 crashes before commit.
+        let lease2 =
+            fleet_finding2_capture_with_client_tool(&handle, "fleet-f2-2pg-req2", 1, "c2_2pg")
+                .await;
+        let (entered, release) = control.arm_native_write();
+        assert_eq!(
+            handle
+                .resolve_native_primary(lease2, NativePrimaryDecision::Committed)
+                .await
+                .err(),
+            Some(NativeUnavailable::Indeterminate)
+        );
+        entered.await.unwrap();
+        release.send(FleetGateAction::Abort).unwrap();
+        token.cancel();
+        worker.abort();
+
+        let restarted_history = disk.history.lock().unwrap().clone();
+        let (_control2, handle2, token2, worker2) = fleet_fifo_spawn_with_history(
+            restarted_history,
+            &disk,
+            crate::actor::NativeTimeouts::PRODUCTION,
+        );
+        let conv_after_boot = handle2.get_conversation().await;
+        assert_eq!(
+            conv_after_boot.len(),
+            4,
+            "Request 2 slice must roll back, leaving Request 1 + ToolResult(c1): {conv_after_boot:?}"
+        );
+        // g1 is STILL LivePending -> Selected planning MUST still refuse Err(Incomplete)!
+        let plan_live = fleet_finding2_selected_plan(&handle2).await;
+        assert_eq!(
+            plan_live.err().as_deref(),
+            Some("core:Incomplete"),
+            "genuine LivePending g1 must still refuse Err(Incomplete) after g2 rollback"
+        );
+        token2.cancel();
+        worker2.abort();
+    }
+
+    // Part (b): Request 1 has LivePending g1 + dangling tool_use(c1), cancelled by User2 prompt
+    // (`g1` becomes AbandonedPending + Cancelled terminal + `c1` Unavailable, leaving
+    // `[User1, Discovery(srv1), Assistant(c1), SynthToolResult(c1), User2]`), AND Request 2 opens
+    // a second unclosed LivePending group `g2` + `tool_use(c2)` that crashes and rolls back on
+    // restart -> BOTH `g1` (via cancelled-results tail) and `g2` (via earlier-response results
+    // tail) omit cleanly (`OmitSendOnly`).
+    {
+        let disk = KpbDisk::default();
+        let (control, handle, token, worker) = fleet_fifo_spawn(
+            &disk,
+            crate::actor::NativeTimeouts {
+                primary_write: KPIH_SHORT_LIMIT,
+                reload_read: KPIH_SHORT_LIMIT,
+                ..crate::actor::NativeTimeouts::PRODUCTION
+            },
+        );
+        handle.push_user_message(ConversationItem::user("turn 1 two pending groups cancel"));
+        let lease1 =
+            fleet_finding2_capture_with_client_tool(&handle, "fleet-f2-2pgc-req1", 1, "c1_2pgc")
+                .await;
+        handle
+            .resolve_native_primary(lease1, NativePrimaryDecision::Committed)
+            .await
+            .unwrap();
+        // User2 prompt-cancels Request 1's dangling tool_use(c1_2pgc) and transitions g1 to
+        // AbandonedPending + Cancelled terminal + c1_2pgc Unavailable.
+        handle
+            .push_user_message_and_ack(ConversationItem::user("cancel req1 and follow up"))
+            .await;
+        assert_eq!(
+            handle.get_conversation().await.len(),
+            5,
+            "precondition: [User1, Discovery(srv1), Assistant(c1), SynthToolResult(c1), User2]"
+        );
+
+        // Request 2 opens an unclosed LivePending group g2 and crashes before commit.
+        let lease2 =
+            fleet_finding2_capture_with_client_tool(&handle, "fleet-f2-2pgc-req2", 2, "c2_2pgc")
+                .await;
+        let (entered, release) = control.arm_native_write();
+        assert_eq!(
+            handle
+                .resolve_native_primary(lease2, NativePrimaryDecision::Committed)
+                .await
+                .err(),
+            Some(NativeUnavailable::Indeterminate)
+        );
+        entered.await.unwrap();
+        release.send(FleetGateAction::Abort).unwrap();
+        token.cancel();
+        worker.abort();
+
+        // On restart: C4 rejects Request 2 -> AbandonedPending + terminal, rollback removes
+        // Request 2's slice + orphan SynthToolResult(c2_2pgc), leaving
+        // `[User1, Discovery(srv1), Assistant(c1_2pgc), SynthToolResult(c1_2pgc), User2]`.
+        let restarted_history = disk.history.lock().unwrap().clone();
+        let (_control2, handle2, token2, worker2) = fleet_fifo_spawn_with_history(
+            restarted_history,
+            &disk,
+            crate::actor::NativeTimeouts::PRODUCTION,
+        );
+        let conv_after_boot = handle2.get_conversation().await;
+        assert_eq!(
+            conv_after_boot.len(),
+            5,
+            "Request 2 slice must roll back, leaving cancelled Request 1 + User2: {conv_after_boot:?}"
+        );
+        let plan_cancelled = fleet_finding2_selected_plan(&handle2).await;
+        assert!(
+            plan_cancelled.is_ok(),
+            "after cancelling g1 + rolling back g2, both groups must omit cleanly: {plan_cancelled:?}"
+        );
+        let (actions, _) = plan_cancelled.unwrap();
+        assert_eq!(
+            actions,
+            vec![
+                NativeHistoryAction::OmitSendOnly,
+                NativeHistoryAction::OmitSendOnly
+            ],
+            "both g1 and g2 must OmitSendOnly: {actions:?}"
+        );
+        token2.cancel();
+        worker2.abort();
+    }
+}
+
+/// Regression: reusing a `tool_call_id` from an earlier answered turn must NOT falsely mark a
+/// later UNANSWERED Rejected slice as answered (neither in-process nor on restart), and an
+/// earlier kept `Assistant` with the same `tool_call_id` must NOT block cleanup of a later
+/// removed Rejected slice's orphan load-synthesized `ToolResult`.
+#[tokio::test]
+async fn fleet_finding2_reused_tool_call_id_unanswered_rejected_slice_rolls_back_cleanly() {
+        use crate::persistence::native::NativePrimaryDecision;
+        use xai_grok_sampling_types::conversation::native_search_history::*;
+
+        // Subcase A (in-process): Turn 1 has Assistant("c_dup") + real ToolResult("c_dup").
+        // Turn 2 (Rejected, UNANSWERED) reuses "c_dup" with NO ToolResult after it.
+        // Selected registration must roll back Turn 2's ENTIRE [Discovery, Assistant("c_dup")].
+        {
+            let disk = KpbDisk::default();
+            let (control, handle, token, worker) = fleet_fifo_spawn(
+                &disk,
+                crate::actor::NativeTimeouts {
+                    primary_write: KPIH_SHORT_LIMIT,
+                    reload_read: KPIH_SHORT_LIMIT,
+                    ..crate::actor::NativeTimeouts::PRODUCTION
+                },
+            );
+            handle.push_user_message(ConversationItem::user("turn 1 answered c_dup"));
+            handle.push_model_output(ConversationItem::assistant_tool_calls(vec![
+                xai_grok_sampling_types::conversation::ToolCall {
+                    namespace: None,
+                    id: "c_dup".into(),
+                    name: "alpha__lookup".into(),
+                    arguments: "{}".into(),
+                },
+            ]));
+            handle.push_tool_result(ConversationItem::tool_result("c_dup", "turn 1 real result"));
+            handle.push_user_message(ConversationItem::user("turn 2 unanswered c_dup"));
+            let lease2 = fleet_finding2_capture_with_client_tool(
+                &handle,
+                "fleet-f2-reused-id-inproc",
+                2,
+                "c_dup",
+            )
+            .await;
+            let (entered, release) = control.arm_native_write();
+            assert_eq!(
+                handle
+                    .resolve_native_primary(lease2, NativePrimaryDecision::Committed)
+                    .await
+                    .err(),
+                Some(NativeUnavailable::Indeterminate)
+            );
+            entered.await.unwrap();
+            release.send(FleetGateAction::Abort).unwrap();
+            assert!(handle.read_native_history().await.is_ok());
+            assert_eq!(n17p_resolutions(&disk), vec!["Rejected".to_string()]);
+
+            let run_active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let _owner = handle
+                .register_native_history_owner(
+                    "mock".into(),
+                    "fleet-f2-reused-id-sel".into(),
+                    kpb_domain(&test_config()),
+                    NativeProjectionOwner::OwningPrimary,
+                    run_active,
+                )
+                .await
+                .unwrap();
+            let conv = handle.get_conversation().await;
+            assert_eq!(
+                conv.len(),
+                4,
+                "in-process Selected recovery must roll back unanswered Turn 2 [Discovery, Assistant(c_dup)] completely, leaving [User1, Assistant1, ToolResult1, User2]: {conv:?}"
+            );
+            assert!(matches!(conv[0], ConversationItem::User(_)));
+            assert!(matches!(conv[1], ConversationItem::Assistant(_)));
+            assert!(matches!(
+                &conv[2],
+                ConversationItem::ToolResult(r) if r.tool_call_id == "c_dup" && r.repair.is_none()
+            ));
+            assert!(matches!(conv[3], ConversationItem::User(_)));
+            assert!(
+                fleet_finding2_selected_plan(&handle).await.is_ok(),
+                "Selected plan after rolling back unanswered reused-id slice must succeed"
+            );
+            token.cancel();
+            worker.abort();
+        }
+
+        // Subcase B (restart): same setup, crash without answering Turn 2. On restart,
+        // `ChatState::new` synthesizes a cancelled ToolResult("c_dup") for Turn 2. Boot recovery
+        // must remove Turn 2's [Discovery, Assistant("c_dup")] AND its orphan synthesized
+        // ToolResult("c_dup"), while preserving Turn 1's Assistant("c_dup") + real ToolResult("c_dup").
+        {
+            let disk = KpbDisk::default();
+            let (control, handle, token, worker) = fleet_fifo_spawn(
+                &disk,
+                crate::actor::NativeTimeouts {
+                    primary_write: KPIH_SHORT_LIMIT,
+                    reload_read: KPIH_SHORT_LIMIT,
+                    ..crate::actor::NativeTimeouts::PRODUCTION
+                },
+            );
+            handle.push_user_message(ConversationItem::user("turn 1 answered c_dup restart"));
+            handle.push_model_output(ConversationItem::assistant_tool_calls(vec![
+                xai_grok_sampling_types::conversation::ToolCall {
+                    namespace: None,
+                    id: "c_dup".into(),
+                    name: "alpha__lookup".into(),
+                    arguments: "{}".into(),
+                },
+            ]));
+            handle.push_tool_result(ConversationItem::tool_result("c_dup", "turn 1 real result"));
+            handle.push_user_message(ConversationItem::user("turn 2 unanswered c_dup restart"));
+            let lease2 = fleet_finding2_capture_with_client_tool(
+                &handle,
+                "fleet-f2-reused-id-restart",
+                2,
+                "c_dup",
+            )
+            .await;
+            let (entered, release) = control.arm_native_write();
+            assert_eq!(
+                handle
+                    .resolve_native_primary(lease2, NativePrimaryDecision::Committed)
+                    .await
+                    .err(),
+                Some(NativeUnavailable::Indeterminate)
+            );
+            entered.await.unwrap();
+            release.send(FleetGateAction::Abort).unwrap();
+            handle.get_conversation().await;
+            token.cancel();
+            worker.abort();
+
+            let restarted_history = disk.history.lock().unwrap().clone();
+            let (_control2, handle2, token2, worker2) = fleet_fifo_spawn_with_history(
+                restarted_history,
+                &disk,
+                crate::actor::NativeTimeouts::PRODUCTION,
+            );
+            let conv2 = handle2.get_conversation().await;
+            assert_eq!(
+                conv2.len(),
+                4,
+                "restart recovery must remove unanswered Turn 2 [Discovery, Assistant(c_dup)] AND its orphan synthesized ToolResult(c_dup), keeping Turn 1 intact: {conv2:?}"
+            );
+            assert!(matches!(conv2[0], ConversationItem::User(_)));
+            assert!(matches!(conv2[1], ConversationItem::Assistant(_)));
+            assert!(matches!(
+                &conv2[2],
+                ConversationItem::ToolResult(r) if r.tool_call_id == "c_dup" && r.repair.is_none()
+            ));
+            assert!(matches!(conv2[3], ConversationItem::User(_)));
+            assert!(
+                fleet_finding2_selected_plan(&handle2).await.is_ok(),
+                "Selected plan after restart recovery of unanswered reused-id slice must succeed"
+            );
+            token2.cancel();
+            worker2.abort();
+        }
+    }
+
+    /// Regression: an answered Rejected slice containing a `Reasoning` sibling (carrying opaque
+    /// thinking/signature bytes) + `Discovery` + multi-call `Assistant(c1, c2)` where `c1` has a
+    /// real `ToolResult` and `c2` was dangling at crash (load-synthesized on restart). Recovery
+    /// must strip ONLY `Discovery`, keep `Reasoning` + `Assistant(c1, c2)` byte-for-byte
+    /// untouched, preserve BOTH `ToolResult(c1)` (real) and `ToolResult(c2)` (load-synthesized),
+    /// allow Selected planning to succeed, and boot idempotently with 0 writes on second restart.
+    #[tokio::test]
+    async fn fleet_finding2_answered_rejected_slice_preserves_reasoning_and_partial_second_call() {
+        use crate::persistence::native::{NativePrimaryDecision, history_boundary};
+        use xai_grok_sampling_types::conversation::native_search_history::*;
+
+        let disk = KpbDisk::default();
+        let (control, handle, token, worker) = fleet_fifo_spawn(
+            &disk,
+            crate::actor::NativeTimeouts {
+                primary_write: KPIH_SHORT_LIMIT,
+                reload_read: KPIH_SHORT_LIMIT,
+                ..crate::actor::NativeTimeouts::PRODUCTION
+            },
+        );
+        handle.push_user_message(ConversationItem::user("turn 1 partial multi-call"));
+        let reasoning_item = ConversationItem::Reasoning(
+            xai_grok_sampling_types::rs::ReasoningItem {
+                id: Some("rs_partial_1".to_string()),
+                summary: vec![xai_grok_sampling_types::rs::SummaryPart::SummaryText(
+                    xai_grok_sampling_types::rs::SummaryTextContent {
+                        text: "thinking summary".to_string(),
+                    },
+                )],
+                content: None,
+                encrypted_content: Some("opaque-redacted-thinking-payload".to_string()),
+                status: None,
+            }
+            .into(),
+        );
+        let discovery_raw = s3l_json!({
+            "type": "server_tool_use",
+            "id": "srv_partial_1",
+            "name": "tool_search_tool_regex",
+            "input": {"query": "lookup"}
+        });
+        let discovery_result_raw = s3l_json!({
+            "type": "tool_search_tool_result",
+            "tool_use_id": "srv_partial_1",
+            "content": {"type": "tool_search_tool_search_result", "tool_references": []}
+        });
+        let discovery_call_item = ConversationItem::Discovery {
+            item: S3lItem::from_wire(discovery_raw.clone()).unwrap(),
+        };
+        let discovery_result_item = ConversationItem::Discovery {
+            item: S3lItem::from_wire(discovery_result_raw.clone()).unwrap(),
+        };
+        let assistant_item = ConversationItem::assistant_tool_calls(vec![
+            xai_grok_sampling_types::conversation::ToolCall {
+                namespace: None,
+                id: "c_partial_1".into(),
+                name: "alpha__lookup".into(),
+                arguments: "{}".into(),
+            },
+            xai_grok_sampling_types::conversation::ToolCall {
+                namespace: None,
+                id: "c_partial_2".into(),
+                name: "beta__fetch".into(),
+                arguments: "{}".into(),
+            },
+        ]);
+        let ordinary_items = vec![
+            reasoning_item.clone(),
+            discovery_call_item.clone(),
+            discovery_result_item.clone(),
+            assistant_item.clone(),
+        ];
+        let mut attempt = s3l_attempt(
+            S3lProfile::Observed,
+            1,
+            "tool_use",
+            vec![
+                s3l_json!({"type":"text","text":"placeholder"}),
+                discovery_raw,
+                discovery_result_raw,
+                s3l_json!({"type":"tool_use","id":"c_partial_1","name":"alpha__lookup","input":{}}),
+                s3l_json!({"type":"tool_use","id":"c_partial_2","name":"beta__fetch","input":{}}),
+            ],
+        );
+        let attempt_mut = std::sync::Arc::make_mut(&mut attempt);
+        attempt_mut.blocks[0].raw =
+            s3l_json!({"type":"thinking","thinking":"step by step","signature":"sig_1"}).to_string();
+        attempt_mut.view_digests = ordinary_items
+            .iter()
+            .map(|item| history_boundary(std::slice::from_ref(item)).unwrap().digest)
+            .collect();
+        attempt_mut.view_roles = vec![
+            Some((0, "Reasoning".into())),
+            Some((1, "Discovery".into())),
+            Some((2, "Discovery".into())),
+            Some((3, "Client".into())),
+            Some((3, "Client".into())),
+        ];
+        let lease = handle
+            .begin_native_primary_capture("mock".into(), "fleet-f2-partial".into(), 1, None)
+            .await
+            .unwrap();
+        handle
+            .append_native_evidence(
+                "fleet-f2-partial".into(),
+                lease.clone(),
+                NativeEvidenceEvent::Attempt(attempt),
+            )
+            .await
+            .unwrap();
+        for item in &ordinary_items {
+            handle.push_model_output(item.clone());
+        }
+        handle
+            .append_native_evidence(
+                "fleet-f2-partial".into(),
+                lease.clone(),
+                NativeEvidenceEvent::End,
+            )
+            .await
+            .unwrap();
+        let (entered, release) = control.arm_native_write();
+        assert_eq!(
+            handle
+                .resolve_native_primary(lease, NativePrimaryDecision::Committed)
+                .await
+                .err(),
+            Some(NativeUnavailable::Indeterminate)
+        );
+        entered.await.unwrap();
+        release.send(FleetGateAction::Abort).unwrap();
+        // Only c_partial_1 finishes before crash; c_partial_2 is still dangling on disk.
+        handle.push_tool_result(ConversationItem::tool_result(
+            "c_partial_1",
+            "real result for c1",
+        ));
+        handle.get_conversation().await;
+        token.cancel();
+        worker.abort();
+
+        // Restart: ChatState::new synthesizes ToolResult(c_partial_2); boot recovery strips ONLY
+        // the 2 unlinked Discovery items and preserves Reasoning + Assistant(c1, c2) + both ToolResults.
+        let restarted_history = disk.history.lock().unwrap().clone();
+        let (_control2, handle2, token2, worker2) = fleet_fifo_spawn_with_history(
+            restarted_history,
+            &disk,
+            crate::actor::NativeTimeouts::PRODUCTION,
+        );
+        let plan = fleet_finding2_selected_plan(&handle2).await;
+        assert!(
+            plan.is_ok(),
+            "Selected plan after partial multi-call answered Rejected recovery must succeed: {plan:?}"
+        );
+        let conv2 = handle2.get_conversation().await;
+        assert_eq!(
+            conv2.len(),
+            5,
+            "expected [User, Reasoning, Assistant(c1, c2), ToolResult(c1), ToolResult(c2)]: {conv2:?}"
+        );
+        assert!(
+            !conv2
+                .iter()
+                .any(|item| matches!(item, ConversationItem::Discovery { .. })),
+            "unlinked Discovery items must be stripped: {conv2:?}"
+        );
+        assert_eq!(
+            serde_json::to_value(&conv2[1]).unwrap(),
+            serde_json::to_value(&reasoning_item).unwrap(),
+            "Reasoning item must survive byte-for-byte untouched"
+        );
+        assert_eq!(
+            serde_json::to_value(&conv2[2]).unwrap(),
+            serde_json::to_value(&assistant_item).unwrap(),
+            "Assistant(c1, c2) item must survive byte-for-byte untouched"
+        );
+        assert!(
+            conv2.iter().any(|item| matches!(
+                item,
+                ConversationItem::ToolResult(r) if r.tool_call_id == "c_partial_1" && r.repair.is_none()
+            )),
+            "real ToolResult(c_partial_1) must be preserved: {conv2:?}"
+        );
+        assert!(
+            conv2.iter().any(|item| matches!(
+                item,
+                ConversationItem::ToolResult(r) if r.tool_call_id == "c_partial_2"
+            )),
+            "load-synthesized ToolResult(c_partial_2) must NOT be stripped (would dangle c2): {conv2:?}"
+        );
+        token2.cancel();
+        worker2.abort();
+
+        // Second restart must be a 0-write no-op.
+        let gen_before = kpih_stored_generation(&disk);
+        let writes_before = disk.log.lock().unwrap().len();
+        let restarted_history2 = disk.history.lock().unwrap().clone();
+        let (_control3, handle3, token3, worker3) = fleet_fifo_spawn_with_history(
+            restarted_history2,
+            &disk,
+            crate::actor::NativeTimeouts::PRODUCTION,
+        );
+        assert!(fleet_finding2_selected_plan(&handle3).await.is_ok());
+        assert_eq!(kpih_stored_generation(&disk), gen_before);
+        assert_eq!(disk.log.lock().unwrap().len(), writes_before);
+        token3.cancel();
+        worker3.abort();
+    }
+
+    /// Regression for position-agnostic `load_synthesized_tool_call_ids`:
+    /// When a later turn reuses `tool_call_id` `"c_dup"` and crashes dangling (so `ChatState::new`
+    /// synthesizes a stamped `ToolResult("c_dup", repair: Some(UserCancelled))` for Turn 2):
+    /// 1. An earlier **answered Rejected slice** using `"c_dup"` with a REAL `ToolResult("c_dup")`
+    ///    (`repair: None`) must NOT be misclassified as synthetic and deleted on restart.
+    /// 2. An earlier **committed** primary using `"c_dup"` with a REAL `ToolResult("c_dup")`
+    ///    (`repair: None`) must NOT retain `"c_dup"` in `load_repaired` after Turn 2's rollback
+    ///    (which would falsely cancel Turn 1's committed primary and stamp Turn 1's real
+    ///    `ToolResult("c_dup")` as `UserCancelled`).
+    #[tokio::test]
+    async fn fleet_finding2_reused_tool_call_id_answered_rejected_slice_survives_later_dangling_restart() {
+        use crate::persistence::native::NativePrimaryDecision;
+        use xai_grok_sampling_types::conversation::native_search_history::*;
+
+        // Subcase 1: Turn 1 answered Rejected slice ("c_dup") + Turn 2 unanswered Rejected slice ("c_dup").
+        {
+            let disk = KpbDisk::default();
+            let (control, handle, token, worker) = fleet_fifo_spawn(
+                &disk,
+                crate::actor::NativeTimeouts {
+                    primary_write: KPIH_SHORT_LIMIT,
+                    reload_read: KPIH_SHORT_LIMIT,
+                    ..crate::actor::NativeTimeouts::PRODUCTION
+                },
+            );
+            handle.push_user_message(ConversationItem::user("turn 1 answered rejected c_dup"));
+            let lease1 = fleet_finding2_capture_with_client_tool(
+                &handle,
+                "fleet-f2-reused-t1-ans-rej",
+                1,
+                "c_dup",
+            )
+            .await;
+            let (entered1, release1) = control.arm_native_write();
+            assert_eq!(
+                handle
+                    .resolve_native_primary(lease1, NativePrimaryDecision::Committed)
+                    .await
+                    .err(),
+                Some(NativeUnavailable::Indeterminate)
+            );
+            entered1.await.unwrap();
+            release1.send(FleetGateAction::Abort).unwrap();
+            // Turn 1's tool executes and pushes its REAL ToolResult("c_dup").
+            handle.push_tool_result(ConversationItem::tool_result("c_dup", "turn 1 REAL output"));
+            let conv_t1 = handle.get_conversation().await;
+            let turn1_assistant = conv_t1
+                .iter()
+                .find(|item| matches!(item, ConversationItem::Assistant(_)))
+                .cloned()
+                .expect("Turn 1 Assistant must exist");
+
+            // Turn 2 reuses "c_dup" in an UNANSWERED Rejected slice, then crashes before ToolResult.
+            handle.push_user_message(ConversationItem::user("turn 2 unanswered rejected c_dup"));
+            let lease2 = fleet_finding2_capture_with_client_tool(
+                &handle,
+                "fleet-f2-reused-t2-unans-rej",
+                2,
+                "c_dup",
+            )
+            .await;
+            let (entered2, release2) = control.arm_native_write();
+            assert_eq!(
+                handle
+                    .resolve_native_primary(lease2, NativePrimaryDecision::Committed)
+                    .await
+                    .err(),
+                Some(NativeUnavailable::Indeterminate)
+            );
+            entered2.await.unwrap();
+            release2.send(FleetGateAction::Abort).unwrap();
+            handle.get_conversation().await;
+            token.cancel();
+            worker.abort();
+
+            let restarted_history = disk.history.lock().unwrap().clone();
+            let (_control2, handle2, token2, worker2) = fleet_fifo_spawn_with_history(
+                restarted_history,
+                &disk,
+                crate::actor::NativeTimeouts::PRODUCTION,
+            );
+            let conv2 = handle2.get_conversation().await;
+            assert_eq!(
+                conv2.len(),
+                4,
+                "Turn 1 answered Rejected slice must keep [User1, Assistant1(c_dup), REAL ToolResult1(c_dup)] and Turn 2 unanswered slice must be rolled back, leaving [User1, Assistant1, ToolResult1, User2]: {conv2:?}"
+            );
+            assert!(
+                !conv2
+                    .iter()
+                    .any(|item| matches!(item, ConversationItem::Discovery { .. })),
+                "all unlinked Discovery items must be stripped: {conv2:?}"
+            );
+            assert_eq!(
+                serde_json::to_value(&conv2[1]).unwrap(),
+                serde_json::to_value(&turn1_assistant).unwrap(),
+                "Turn 1 Assistant(c_dup) must survive untouched"
+            );
+            assert!(
+                matches!(
+                    &conv2[2],
+                    ConversationItem::ToolResult(r)
+                        if r.tool_call_id == "c_dup" && r.repair.is_none()
+                ),
+                "Turn 1 REAL ToolResult(c_dup) must survive with repair == None: {conv2:?}"
+            );
+            assert!(
+                fleet_finding2_selected_plan(&handle2).await.is_ok(),
+                "Selected plan after restart must succeed"
+            );
+            token2.cancel();
+            worker2.abort();
+        }
+
+        // Subcase 2: Turn 1 COMMITTED primary ("c_dup") + REAL ToolResult("c_dup"),
+        // Turn 2 unanswered Rejected slice reusing "c_dup". After restart rolls back Turn 2,
+        // Turn 1's REAL ToolResult("c_dup") must NOT be stamped UserCancelled and Turn 1's
+        // committed primary must NOT be falsely cancelled by `apply_native_load_cancels`.
+        {
+            let disk = KpbDisk::default();
+            let (control, handle, token, worker) = fleet_fifo_spawn(
+                &disk,
+                crate::actor::NativeTimeouts {
+                    primary_write: KPIH_SHORT_LIMIT,
+                    reload_read: KPIH_SHORT_LIMIT,
+                    ..crate::actor::NativeTimeouts::PRODUCTION
+                },
+            );
+            handle.push_user_message(ConversationItem::user("turn 1 committed c_dup"));
+            let lease1 = fleet_finding2_capture_with_client_tool(
+                &handle,
+                "fleet-f2-reused-t1-committed",
+                1,
+                "c_dup",
+            )
+            .await;
+            handle
+                .resolve_native_primary(lease1, NativePrimaryDecision::Committed)
+                .await
+                .unwrap();
+            handle.push_tool_result(ConversationItem::tool_result(
+                "c_dup",
+                "turn 1 committed REAL output",
+            ));
+
+            handle.push_user_message(ConversationItem::user("turn 2 unanswered rejected c_dup"));
+            let lease2 = fleet_finding2_capture_with_client_tool(
+                &handle,
+                "fleet-f2-reused-t2-unans-after-comm",
+                2,
+                "c_dup",
+            )
+            .await;
+            let (entered2, release2) = control.arm_native_write();
+            assert_eq!(
+                handle
+                    .resolve_native_primary(lease2, NativePrimaryDecision::Committed)
+                    .await
+                    .err(),
+                Some(NativeUnavailable::Indeterminate)
+            );
+            entered2.await.unwrap();
+            release2.send(FleetGateAction::Abort).unwrap();
+            handle.get_conversation().await;
+            token.cancel();
+            worker.abort();
+
+            let restarted_history = disk.history.lock().unwrap().clone();
+            let (_control2, handle2, token2, worker2) = fleet_fifo_spawn_with_history(
+                restarted_history,
+                &disk,
+                crate::actor::NativeTimeouts::PRODUCTION,
+            );
+            let conv2 = handle2.get_conversation().await;
+            assert_eq!(
+                conv2.len(),
+                5,
+                "expected [User1, Discovery1, Assistant1(c_dup), REAL ToolResult1(c_dup), User2]: {conv2:?}"
+            );
+            assert!(
+                matches!(
+                    &conv2[3],
+                    ConversationItem::ToolResult(r)
+                        if r.tool_call_id == "c_dup" && r.repair.is_none()
+                ),
+                "Turn 1 REAL ToolResult(c_dup) must NOT be stamped UserCancelled after Turn 2 rollback: {conv2:?}"
+            );
+            let stored = disk
+                .read_checkpoint()
+                .expect("checkpoint must exist");
+            assert!(
+                !stored
+                    .ledger
+                    .lifecycle
+                    .terminal
+                    .contains_key("fleet-f2-reused-t1-committed:1"),
+                "Turn 1 committed primary must NOT be falsely cancelled by apply_native_load_cancels: {:?}",
+                stored.ledger.lifecycle.terminal
+            );
+            token2.cancel();
+            worker2.abort();
+        }
+    }

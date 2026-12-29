@@ -535,6 +535,12 @@ impl SessionActor {
                     Ok(Ok(_)) => {}
                     Ok(Err(reason)) => {
                         lease.unavailable(reason);
+                        if !matches!(
+                            reason,
+                            NativeUnavailable::StaleHistory | NativeUnavailable::Cancelled
+                        ) {
+                            self.pin_native_hold_for_owning_turn().await;
+                        }
                         tracing::warn!(?reason, "passive native evidence was not acknowledged");
                     }
                     Err(_) => {

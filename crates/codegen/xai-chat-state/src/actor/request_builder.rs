@@ -49,6 +49,7 @@ impl ChatStateActor {
             let injected = inject_memory_reminder(&mut self.state.conversation, reminder);
             if injected {
                 self.state.native.loaded_pin = None; // kp-wedge item 1: a whole-file write
+                self.state.native.load_disk_baseline = None;
                 self.persistence.replace_history(&self.state.conversation);
                 memory_reminder = None;
             }
