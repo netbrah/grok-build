@@ -704,6 +704,21 @@ pub(super) async fn run_session(
                                 })),
                             );
                         }
+                        Some(xai_chat_state::ChatStateEvent::NativeHistoryRefused {
+                            site,
+                            branch,
+                            reason,
+                        }) => {
+                            xai_grok_telemetry::unified_log::warn(
+                                "shell.native_history.refused",
+                                Some(session.session_info.id.0.as_ref()),
+                                Some(serde_json::json!({
+                                    "site": site,
+                                    "branch": branch,
+                                    "reason": reason.map(|r| format!("{r:?}")),
+                                })),
+                            );
+                        }
                         None => {
                             // Actor shut down; no more events
                         }

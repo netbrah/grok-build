@@ -367,10 +367,22 @@ impl SessionActor {
             let read = match read {
                 Ok(read) => read,
                 Err(reason) => {
+                    xai_grok_telemetry::unified_log::warn(
+                        "shell.native_history.read_refused",
+                        Some(self.session_info.id.0.as_ref()),
+                        Some(serde_json::json!({
+                            "site": "tool_calls_handoff",
+                            "branch": "read_native_history",
+                            "reason": format!("{reason:?}"),
+                            "unavailable_epoch": unavailable_epoch,
+                        })),
+                    );
                     self.pin_native_hold_for_owning_turn().await;
                     return Err(crate::sampling::error::local_error(
                         "native_history_read_refused",
-                        format!("native history read refused: {reason:?}"),
+                        format!(
+                            "native history read refused: {reason:?}; run /compact to resync native history from disk without starting a new session"
+                        ),
                     ));
                 }
             };

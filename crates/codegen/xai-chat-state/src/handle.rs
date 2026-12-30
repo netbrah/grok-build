@@ -1225,6 +1225,24 @@ impl ChatStateHandle {
             xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Persistence,
         ))
     }
+
+    /// Explicit recovery after a manual `/compact` committed cleanly to disk: re-verifies disk
+    /// through the FIFO persistence channel and clears a latched `unavailable` state only when
+    /// lineage, monotonic generation, checkpoint validation, and history matching all pass.
+    pub async fn recover_native_history_after_manual_compact(
+        &self,
+    ) -> Result<
+        Option<xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable>,
+        xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+    > {
+        self.query("RecoverNativeHistoryAfterManualCompact", |reply| {
+            ChatStateCommand::RecoverNativeHistoryAfterManualCompact { reply }
+        })
+        .await
+        .unwrap_or(Err(
+            xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Persistence,
+        ))
+    }
     pub async fn read_native_history(
         &self,
     ) -> Result<

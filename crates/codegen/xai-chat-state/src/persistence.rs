@@ -301,6 +301,49 @@ pub mod native {
         /// when bootstrap mutated disk, preserving load-time-only in-memory repairs from
         /// `ChatState::new` on normal resumed sessions.
         pub rejected_primary_slice_reconciled: bool,
+        /// Set to `true` when `reconcile_rejected_primary_slices_from_disk` deferred a partly
+        /// answered rejected primary slice because a sibling tool call had no `ToolResult` yet.
+        /// Cleared once resolved (repaired with a stamped synthetic result and stripped) before
+        /// the next `Selected` plan (`bound_build` or `project_native_switch_history`).
+        pub deferred_dangling_rejected_slice: bool,
+        /// Turn/response cause tracking for `Content`-class native-history latches so manual
+        /// `/compact` recovery clears a content latch only when every latched response/turn is
+        /// proven absent from both the post-compaction conversation and retained native checkpoint
+        /// sources. Cleared whenever `unavailable` clears.
+        pub content_latch: NativeContentLatchState,
+    }
+
+    /// Concrete response/turn cause recorded when a `Content`-class native-history latch is raised.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(crate) struct NativeContentLatchCause {
+        /// Producing request id of the latched capture lease (`lease.request()`).
+        pub request: String,
+        /// Ordinal of the latched capture lease (`lease.ordinal()`).
+        pub lease: u64,
+        /// Turn number of the latched capture lease (`lease.turn()`).
+        pub turn: u64,
+        /// Per-item digests (`history_boundary(&[item]).digest`) of the latched response's
+        /// ordinary `ConversationItem`s (`attempt.view_digests`). Must be non-empty to prove
+        /// absence from the post-compaction conversation image.
+        pub item_digests: std::collections::BTreeSet<String>,
+        /// Any tool or discovery call ids observed in the latched attempt's blocks.
+        pub call_ids: std::collections::BTreeSet<String>,
+    }
+
+    /// Monotonic latch-cause state for `Content`-class native-history failures (`None` < `Causes` < `Unknown`).
+    #[derive(Debug, Clone, Default, PartialEq, Eq)]
+    pub(crate) enum NativeContentLatchState {
+        /// No `Content`-class latch has been recorded since the last clear.
+        #[default]
+        None,
+        /// One or more `Content`-class latches were raised with concrete turn/response causes.
+        /// Manual `/compact` recovery may clear only when every recorded cause is proven absent
+        /// from the post-compaction conversation and from all retained native checkpoint sources.
+        Causes(Vec<NativeContentLatchCause>),
+        /// At least one `Content`-class latch was raised without a provably removable turn/response
+        /// cause (e.g., `Capacity`, `UnsupportedVersion`, direct latch with no cause, or empty
+        /// response item digests). Manual `/compact` recovery must fail closed.
+        Unknown,
     }
 
     /// Result of settling a `Committed` primary resolution behind the FIFO barrier.

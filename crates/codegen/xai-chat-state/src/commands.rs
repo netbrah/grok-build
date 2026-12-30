@@ -703,6 +703,22 @@ pub enum ChatStateCommand {
             >,
         >,
     },
+    /// Explicit user-initiated recovery after a manual `/compact` committed cleanly to disk.
+    /// Re-reads disk through the FIFO persistence channel, enforces C5 lineage + monotonic
+    /// generation + `validate()` + `matches_history()`, and only then clears a latched
+    /// `unavailable` state. Returns `Ok(Some(previous_reason))` when a latch was cleared,
+    /// `Ok(None)` when native history was already available, or `Err(reason)` if disk
+    /// verification refused to clear it.
+    RecoverNativeHistoryAfterManualCompact {
+        reply: oneshot::Sender<
+            Result<
+                Option<
+                    xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+                >,
+                xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+            >,
+        >,
+    },
     /// True while a capture lease still holds attempt evidence that has not been
     /// written into the native checkpoint.
     NativeSourceUnretained { reply: oneshot::Sender<bool> },

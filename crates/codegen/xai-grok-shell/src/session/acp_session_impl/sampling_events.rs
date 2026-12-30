@@ -542,6 +542,15 @@ impl SessionActor {
                             self.pin_native_hold_for_owning_turn().await;
                         }
                         tracing::warn!(?reason, "passive native evidence was not acknowledged");
+                        xai_grok_telemetry::unified_log::warn(
+                            "shell.native_history.refused",
+                            Some(self.session_info.id.0.as_ref()),
+                            Some(serde_json::json!({
+                                "site": "shell_capture_wait",
+                                "branch": "evidence_refused",
+                                "reason": format!("{reason:?}"),
+                            })),
+                        );
                     }
                     Err(_) => {
                         lease.unavailable(NativeUnavailable::Indeterminate);

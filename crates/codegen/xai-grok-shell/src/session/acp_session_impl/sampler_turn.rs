@@ -3492,6 +3492,15 @@ impl SessionActor {
                     self.pin_native_hold_for_owning_turn().await;
                 }
                 tracing::warn!(?reason, "native primary resolution unavailable");
+                xai_grok_telemetry::unified_log::warn(
+                    "shell.native_history.refused",
+                    Some(self.session_info.id.0.as_ref()),
+                    Some(serde_json::json!({
+                        "site": "shell_primary_wait",
+                        "branch": "resolve_refused",
+                        "reason": format!("{reason:?}"),
+                    })),
+                );
                 Err(reason)
             }
             Err(_) => {
