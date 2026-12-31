@@ -2087,6 +2087,128 @@ impl StorageAdapter for JsonlStorageAdapter {
         .map_err(native_storage_join("read_native_history"))?
     }
 
+    async fn read_native_content_latch(
+        &self,
+        info: &Info,
+    ) -> Result<
+        Option<xai_chat_state::persistence::native::NativePersistedContentLatch>,
+        xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+    > {
+        use xai_grok_sampling_types::conversation::native_search_history::*;
+        let adapter = self.clone();
+        let info = info.clone();
+        tokio::task::spawn_blocking(move || {
+            let session = adapter.session_dir(&info);
+            match std::fs::symlink_metadata(&session) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
+                Ok(_) => return Err(NativeUnavailable::InvalidReference),
+                Err(error) => return Err(native_io_error(error)),
+            }
+            let chat = adapter.chat_file(&info);
+            let _locks = HistoryIoLocks::acquire(
+                &chat,
+                "read",
+                Some(std::time::Instant::now() + std::time::Duration::from_millis(1000)),
+            )
+            .map_err(native_io_error)?;
+            let path = session.join("native_content_latch.json");
+            match std::fs::symlink_metadata(&path) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {}
+                Ok(_) => return Err(NativeUnavailable::InvalidReference),
+                Err(error) => return Err(native_io_error(error)),
+            }
+            let bytes = crate::session::workflow::store::read_bounded_nofollow(
+                &path,
+                NATIVE_CONTROL_BYTES,
+            )
+            .map_err(|_| NativeUnavailable::InvalidReference)?;
+            let latch: xai_chat_state::persistence::native::NativePersistedContentLatch =
+                serde_json::from_slice(&bytes).map_err(|_| NativeUnavailable::InvalidReference)?;
+            Ok(Some(latch))
+        })
+        .await
+        .map_err(native_storage_join("read_native_content_latch"))?
+    }
+
+    async fn persist_native_content_latch(
+        &self,
+        info: &Info,
+        latch: Option<xai_chat_state::persistence::native::NativePersistedContentLatch>,
+    ) -> Result<(), xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable>
+    {
+        use xai_grok_sampling_types::conversation::native_search_history::*;
+        let adapter = self.clone();
+        let info = info.clone();
+        tokio::task::spawn_blocking(move || {
+            let session = adapter.session_dir(&info);
+            let chat = adapter.chat_file(&info);
+            if latch.is_some() {
+                super::create_dir_all_durable(&session, |dir| {
+                    std::fs::create_dir_all(dir)
+                })
+                .map_err(native_io_error)?;
+            } else if !session.exists() {
+                return Ok(());
+            }
+            let _locks = HistoryIoLocks::acquire(
+                &chat,
+                "write",
+                Some(std::time::Instant::now() + std::time::Duration::from_millis(1000)),
+            )
+            .map_err(native_io_error)?;
+            let path = session.join("native_content_latch.json");
+            match std::fs::symlink_metadata(&path) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {}
+                Ok(_) => return Err(NativeUnavailable::InvalidReference),
+                Err(error) => return Err(native_io_error(error)),
+            }
+            match latch {
+                Some(latch) => {
+                    let bytes = serde_json::to_vec(&latch)
+                        .map_err(|_| NativeUnavailable::InvalidReference)?;
+                    if bytes.len() as u64 > NATIVE_CONTROL_BYTES {
+                        return Err(NativeUnavailable::Capacity);
+                    }
+                    let tmp = session.join(format!(
+                        ".native-content-latch-{}.tmp",
+                        uuid::Uuid::new_v4().simple()
+                    ));
+                    let write_result = (|| -> io::Result<()> {
+                        let mut options = OpenOptions::new();
+                        options.write(true).create_new(true);
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::OpenOptionsExt;
+                            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+                        }
+                        let mut file = options.open(&tmp)?;
+                        file.write_all(&bytes)?;
+                        super::sync_file_durable(&file)?;
+                        std::fs::rename(&tmp, &path)?;
+                        super::sync_dir_durable(&session)
+                    })();
+                    if let Err(error) = write_result {
+                        let _ = std::fs::remove_file(&tmp);
+                        return Err(native_io_error(error));
+                    }
+                    Ok(())
+                }
+                None => {
+                    match std::fs::remove_file(&path) {
+                        Ok(()) => super::sync_dir_durable(&session).map_err(native_io_error),
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                        Err(error) => Err(native_io_error(error)),
+                    }
+                }
+            }
+        })
+        .await
+        .map_err(native_storage_join("persist_native_content_latch"))?
+    }
+
     async fn persist_native_projection_and_ack(
         &self,
         info: &Info,

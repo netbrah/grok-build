@@ -135,13 +135,42 @@ pub trait ChatPersistence: Send + 'static {
     > {
         self.persist_native_generation_and_ack(write)
     }
+
+    /// Read any durably persisted native content-latch metadata for this session (`Ok(None)` when
+    /// absent, e.g. clean or older sessions). Default returns `Ok(None)` for in-memory/mock
+    /// persistence implementations without durable latch storage.
+    fn read_native_content_latch(
+        &mut self,
+    ) -> oneshot::Receiver<
+        Result<
+            Option<native::NativePersistedContentLatch>,
+            xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+        >,
+    > {
+        let (tx, rx) = oneshot::channel();
+        let _ = tx.send(Ok(None));
+        rx
+    }
+
+    /// Durably persist (`Some`) or remove (`None`) the session's native content-latch metadata.
+    /// Default is a no-op ack for backends without durable latch storage.
+    fn persist_native_content_latch_and_ack(
+        &mut self,
+        _latch: Option<native::NativePersistedContentLatch>,
+    ) -> oneshot::Receiver<
+        Result<(), xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable>,
+    > {
+        let (tx, rx) = oneshot::channel();
+        let _ = tx.send(Ok(()));
+        rx
+    }
 }
 /// Host-only native generations; ordinary chat snapshots do not carry this authority.
 pub mod native {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::sync::Arc;
 
-    use serde::Serialize;
+    use serde::{Deserialize, Serialize};
     use sha2::{Digest, Sha256};
     use xai_grok_sampling_types::ConversationItem;
     use xai_grok_sampling_types::conversation::native_search_history::*;
@@ -306,16 +335,35 @@ pub mod native {
         /// Cleared once resolved (repaired with a stamped synthetic result and stripped) before
         /// the next `Selected` plan (`bound_build` or `project_native_switch_history`).
         pub deferred_dangling_rejected_slice: bool,
-        /// Turn/response cause tracking for `Content`-class native-history latches so manual
-        /// `/compact` recovery clears a content latch only when every latched response/turn is
-        /// proven absent from both the post-compaction conversation and retained native checkpoint
-        /// sources. Cleared whenever `unavailable` clears.
+        /// Turn/response cause tracking for `Content`-class native-history latches (and N2
+        /// relation-masked `capture_build` latches whose response content was never checked) so
+        /// manual `/compact` recovery clears only when every latched response/turn is proven absent
+        /// from both the post-compaction conversation and retained native checkpoint sources.
+        /// Cleared whenever `unavailable` clears.
         pub content_latch: NativeContentLatchState,
+        /// Per-lease snapshot of SHA-256 `history_boundary` digests of `CodexRawInput` items that
+        /// were already present in `conversation` BEFORE `begin_native_capture` issued the lease.
+        pub lease_prior_codex_digests: BTreeMap<u64, BTreeSet<String>>,
+        /// Per-cause `(request, lease, turn)` -> SHA-256 `history_boundary` digests of
+        /// `CodexRawInput` items proven to predate that latched turn. Any cause absent from this
+        /// map defaults to an empty set (fail closed on any `CodexRawInput`). Cleared whenever
+        /// `content_latch` clears or promotes to `Unknown`.
+        pub content_latch_prior_codex_digests: BTreeMap<(String, u64, u64), BTreeSet<String>>,
+        /// True while the current in-memory content latch has unpersisted changes that must be
+        /// flushed durably via `persist_native_content_latch_and_ack`.
+        pub persisted_content_latch_dirty: bool,
+        /// True when a durable content-latch record is known (or suspected) to exist on disk so
+        /// manual recovery removes it before clearing the in-memory latch.
+        pub persisted_content_latch_present: bool,
     }
 
-    /// Concrete response/turn cause recorded when a `Content`-class native-history latch is raised.
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    pub(crate) struct NativeContentLatchCause {
+    pub const NATIVE_CONTENT_LATCH_SCHEMA_VERSION: u32 = 1;
+
+    /// Concrete response/turn cause recorded when a `Content`-class (or N2 unchecked-response)
+    /// native-history latch is raised. Metadata only: ids and SHA-256 digests.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct NativeContentLatchCause {
         /// Producing request id of the latched capture lease (`lease.request()`).
         pub request: String,
         /// Ordinal of the latched capture lease (`lease.ordinal()`).
@@ -330,20 +378,58 @@ pub mod native {
         pub call_ids: std::collections::BTreeSet<String>,
     }
 
-    /// Monotonic latch-cause state for `Content`-class native-history failures (`None` < `Causes` < `Unknown`).
-    #[derive(Debug, Clone, Default, PartialEq, Eq)]
-    pub(crate) enum NativeContentLatchState {
-        /// No `Content`-class latch has been recorded since the last clear.
+    /// Monotonic latch-cause state for `Content`-class (and N2 unchecked-response) native-history
+    /// failures (`None` < `Causes` < `Unknown`).
+    #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum NativeContentLatchState {
+        /// No content-checked latch cause has been recorded since the last clear.
         #[default]
         None,
-        /// One or more `Content`-class latches were raised with concrete turn/response causes.
+        /// One or more latches were raised with concrete turn/response causes.
         /// Manual `/compact` recovery may clear only when every recorded cause is proven absent
         /// from the post-compaction conversation and from all retained native checkpoint sources.
         Causes(Vec<NativeContentLatchCause>),
-        /// At least one `Content`-class latch was raised without a provably removable turn/response
-        /// cause (e.g., `Capacity`, `UnsupportedVersion`, direct latch with no cause, or empty
-        /// response item digests). Manual `/compact` recovery must fail closed.
+        /// At least one latch was raised without a provably removable turn/response cause (e.g.,
+        /// `Capacity`, `UnsupportedVersion`, direct latch with no cause, empty response item
+        /// digests, or in-place mutation). Manual `/compact` recovery must fail closed.
         Unknown,
+        /// Persisted wire-only form for a clearable `Indeterminate` latch carrying concrete
+        /// unchecked-response causes (G3-L2). Never stored in `NativeActorState.content_latch`
+        /// (which restores `Causes` with `unavailable_clearable = true` only when the persisted
+        /// reason is `Indeterminate` and no known-bad state is already active).
+        ClearableCauses(Vec<NativeContentLatchCause>),
+        /// Persisted wire-only form for a clearable `Indeterminate` latch whose unchecked-response
+        /// cause could not be built (G3-L2). Never stored in `NativeActorState.content_latch`
+        /// (which restores `Unknown` with `unavailable_clearable = true` only when the persisted
+        /// reason is `Indeterminate` and no known-bad state is already active).
+        ClearableUnknown,
+    }
+
+    /// Persisted pre-latch `CodexRawInput` digest witness for one cause `(request, lease, turn)`.
+    /// Metadata only: ids and SHA-256 hex digests.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct NativePersistedPriorCodexDigests {
+        pub request: String,
+        pub lease: u64,
+        pub turn: u64,
+        pub digests: std::collections::BTreeSet<String>,
+    }
+
+    /// Durable sidecar record for N1: ensures content latches (and N2 relation-masked unchecked
+    /// response latches) survive process restart and in-process reload. Metadata only: schema
+    /// version, lineage id, reason enum name, cause digests/call ids, and prior `CodexRawInput`
+    /// digests.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct NativePersistedContentLatch {
+        pub schema_version: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub lineage: Option<String>,
+        pub reason: NativeUnavailable,
+        pub state: NativeContentLatchState,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub prior_codex_digests: Vec<NativePersistedPriorCodexDigests>,
     }
 
     /// Result of settling a `Committed` primary resolution behind the FIFO barrier.

@@ -6188,3 +6188,563 @@ fn finding2_review5_selected_stale_durable_retry_succeeds_with_stricter_reload()
         });
     });
 }
+
+/// Formal N1 end-to-end real-disk test (`MCR2_scope_restart` counterexample):
+/// 1. Latch a `Content`-class failure (`Fidelity`) from a refused `capture_build` while the bad
+///    response is retained in `chat_history.jsonl`.
+/// 2. Drop and rebuild `ChatStateActor` + `SessionPersistence` from the SAME session directory on
+///    real `JsonlStorageAdapter` (simulating a full process restart).
+///    - Assert the content latch is STILL in force (`read_native_history` returns `Err(Fidelity)`).
+///    - Assert manual `/compact` keeping the bad response in the recent tail STILL refuses recovery
+///      with `Err(Fidelity)`.
+///    - Assert an in-process `reload_native_history_from_disk()` also preserves the content latch.
+/// 3. Compact the bad response away completely -> manual `/compact` recovery clears the latch both
+///    in memory and on disk.
+/// 4. Restart again from the same session directory -> assert the latch stays CLEAR after restart.
+#[test]
+fn finding2_gaps3_n1_content_latch_survives_real_disk_restart_and_reload() {
+    use xai_chat_state::persistence::native::history_boundary;
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+
+    xai_grok_telemetry::unified_log::redirect_to_temp_for_tests();
+    crate::session::acp_session::switch_projection::ROW_SELECTOR_OPT_IN.sync_scope((), move || {
+        super::length_salvage_tests::block_on_session(move || {
+            super::length_salvage_tests::current_thread_local(async move {
+                let directory = tempfile::tempdir().unwrap();
+                let session_id = format!("finding2-n1-{}", uuid::Uuid::new_v4());
+                let info = crate::session::info::Info {
+                    id: acp::SessionId::new(session_id.clone()),
+                    cwd: "/tmp".into(),
+                };
+                let sampler_cfg = xai_grok_sampler::SamplerConfig {
+                    base_url: "http://127.0.0.1:1".into(),
+                    model: "test".into(),
+                    api_key: Some("test-key".into()),
+                    api_backend: xai_grok_sampler::ApiBackend::Messages,
+                    max_completion_tokens: Some(4096),
+                    max_retries: Some(0),
+                    ..Default::default()
+                };
+                let sampling_cfg = xai_grok_sampling_types::SamplingConfig {
+                    base_url: "http://127.0.0.1:1".into(),
+                    model: "test".into(),
+                    api_backend: xai_grok_sampling_types::ApiBackend::Messages,
+                    context_window: std::num::NonZeroU64::new(128_000).unwrap(),
+                    ..Default::default()
+                };
+                let u_bad = ConversationItem::user("n1 turn with bad capture");
+                let a_bad = ConversationItem::assistant("n1 bad response retained on disk");
+
+                // --- Process 1: latch Fidelity on capture_build and retain a_bad on disk ---
+                {
+                    let persistence = crate::session::persistence::new_with_explicit_dir(
+                        &info,
+                        directory.path().to_path_buf(),
+                        acp::ModelId::new("test"),
+                        xai_grok_sampler::SamplingClient::new(sampler_cfg.clone()).unwrap(),
+                        "test".into(),
+                        crate::session::persistence::ExplicitSessionOpen::New {
+                            identity: None,
+                            next_trace_turn: None,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                    let chat_persistence =
+                        crate::session::chat_persistence::ChannelChatPersistence::from_handle(
+                            &persistence,
+                        );
+                    let (event_tx, _event_rx) = tokio::sync::mpsc::unbounded_channel();
+                    let cancel = tokio_util::sync::CancellationToken::new();
+                    let handle = xai_chat_state::ChatStateActor::spawn(
+                        vec![],
+                        sampling_cfg.clone(),
+                        Box::new(chat_persistence),
+                        event_tx,
+                        cancel.clone(),
+                    );
+                    handle.push_user_message(u_bad.clone());
+                    let lease = handle
+                        .begin_native_primary_capture(
+                            session_id.clone(),
+                            "n1-req-bad".into(),
+                            1,
+                            None,
+                        )
+                        .await
+                        .expect("begin_native_primary_capture");
+                    let bad_attempt = NativeAttemptEvidence {
+                        attempt: 1,
+                        admitted: true,
+                        response_started: true,
+                        provider_response_id: Some(serde_json::json!("resp-n1-bad")),
+                        source_stop_reason: Some("end_turn".into()),
+                        stream_complete: true,
+                        status: NativeResponseStatus::Accepted,
+                        blocks: vec![NativeCapturedBlock {
+                            wire_index: 0,
+                            arrival_ordinal: 0,
+                            raw: "{invalid-json-n1".into(),
+                            state: NativeBlockState::ClosedFaithful,
+                            partial_json: None,
+                        }],
+                        usage: Default::default(),
+                        messages_metadata: NativeMessagesCapture::allocation_probe(
+                            &Default::default(),
+                            Some("end_turn"),
+                            NativeResponseStatus::Accepted,
+                        ),
+                        latency_ms: Some(1),
+                        http_dispatches: 1,
+                        observed_bytes: 16,
+                        failed_block: None,
+                        view_roles: vec![None],
+                        view_digests: vec![
+                            history_boundary(std::slice::from_ref(&a_bad))
+                                .unwrap()
+                                .digest,
+                        ],
+                    };
+                    let err = handle
+                        .append_native_evidence(
+                            lease.request().to_owned(),
+                            lease.clone(),
+                            NativeEvidenceEvent::Attempt(Arc::new(bad_attempt)),
+                        )
+                        .await
+                        .expect_err("malformed block must refuse capture_build with Fidelity");
+                    assert_eq!(err, NativeUnavailable::Fidelity);
+                    handle
+                        .append_native_evidence(
+                            lease.request().to_owned(),
+                            lease.clone(),
+                            NativeEvidenceEvent::End,
+                        )
+                        .await
+                        .unwrap();
+                    handle.push_model_output(a_bad.clone());
+                    // Synchronize ChatStateActor before flushing SessionPersistence so
+                    // `PersistMessage(a_bad)` is guaranteed enqueued ahead of `FlushAndAck`.
+                    let _ = handle.get_conversation().await;
+                    let (flush_tx, flush_rx) = tokio::sync::oneshot::channel();
+                    persistence
+                        .tx
+                        .send(PersistenceMsg::FlushAndAck {
+                            respond_to: flush_tx,
+                        })
+                        .unwrap();
+                    flush_rx.await.unwrap().unwrap();
+                    cancel.cancel();
+                    drop(handle);
+                    drop(persistence);
+                }
+
+                // --- Process 2 (restart from same session dir): latch MUST survive ---
+                {
+                    let loaded_history =
+                        xai_chat_state::persistence::native::strict_history_jsonl(
+                            &std::fs::read(directory.path().join("chat_history.jsonl")).unwrap(),
+                        )
+                        .unwrap();
+                    assert!(
+                        loaded_history.len() >= 2,
+                        "restarted session must load u_bad + a_bad from disk"
+                    );
+                    let persistence = crate::session::persistence::new_with_explicit_dir(
+                        &info,
+                        directory.path().to_path_buf(),
+                        acp::ModelId::new("test"),
+                        xai_grok_sampler::SamplingClient::new(sampler_cfg.clone()).unwrap(),
+                        "test".into(),
+                        crate::session::persistence::ExplicitSessionOpen::Wake,
+                    )
+                    .await
+                    .unwrap();
+                    let chat_persistence =
+                        crate::session::chat_persistence::ChannelChatPersistence::from_handle(
+                            &persistence,
+                        );
+                    let (event_tx, _event_rx) = tokio::sync::mpsc::unbounded_channel();
+                    let cancel = tokio_util::sync::CancellationToken::new();
+                    let handle = xai_chat_state::ChatStateActor::spawn(
+                        loaded_history,
+                        sampling_cfg.clone(),
+                        Box::new(chat_persistence),
+                        event_tx,
+                        cancel.clone(),
+                    );
+
+                    // Content latch MUST still be in force immediately after restart.
+                    let read_after_restart = handle.read_native_history().await;
+                    assert_eq!(
+                        read_after_restart.err(),
+                        Some(NativeUnavailable::Fidelity),
+                        "N1: content latch MUST survive process restart"
+                    );
+
+                    // In-process reload from disk MUST NOT clear the content latch.
+                    let _ = handle.reload_native_history_from_disk().await;
+                    assert_eq!(
+                        handle.read_native_history().await.err(),
+                        Some(NativeUnavailable::Fidelity),
+                        "N1: in-process reload_native_history_from_disk MUST preserve content latch"
+                    );
+
+                    // Manual /compact that still retains `a_bad` MUST NOT clear after restart.
+                    assert!(
+                        handle
+                            .replace_conversation_guarded_acked(vec![
+                                ConversationItem::user("[compacted keeping bad]"),
+                                a_bad.clone(),
+                            ])
+                            .await
+                    );
+                    let rec_retained = handle.recover_native_history_after_manual_compact().await;
+                    assert_eq!(
+                        rec_retained,
+                        Err(NativeUnavailable::Fidelity),
+                        "N1: manual compact recovery MUST refuse after restart while cause is retained"
+                    );
+
+                    // Compact `a_bad` away completely -> recovery clears memory + disk latch.
+                    assert!(
+                        handle
+                            .replace_conversation_guarded_acked(vec![ConversationItem::user(
+                                "[compacted away bad]",
+                            )])
+                            .await
+                    );
+                    let rec_cleared = handle.recover_native_history_after_manual_compact().await;
+                    assert_eq!(
+                        rec_cleared,
+                        Ok(Some(NativeUnavailable::Fidelity)),
+                        "N1: manual compact recovery MUST clear once cause is compacted away"
+                    );
+                    assert!(
+                        handle.read_native_history().await.is_ok(),
+                        "N1: native history must be available after verified clear"
+                    );
+
+                    let (flush_tx, flush_rx) = tokio::sync::oneshot::channel();
+                    persistence
+                        .tx
+                        .send(PersistenceMsg::FlushAndAck {
+                            respond_to: flush_tx,
+                        })
+                        .unwrap();
+                    flush_rx.await.unwrap().unwrap();
+                    cancel.cancel();
+                    drop(handle);
+                    drop(persistence);
+                }
+
+                // --- Process 3 (restart after cause was compacted away and cleared): MUST be clear ---
+                {
+                    let loaded_history =
+                        xai_chat_state::persistence::native::strict_history_jsonl(
+                            &std::fs::read(directory.path().join("chat_history.jsonl")).unwrap(),
+                        )
+                        .unwrap();
+                    let persistence = crate::session::persistence::new_with_explicit_dir(
+                        &info,
+                        directory.path().to_path_buf(),
+                        acp::ModelId::new("test"),
+                        xai_grok_sampler::SamplingClient::new(sampler_cfg.clone()).unwrap(),
+                        "test".into(),
+                        crate::session::persistence::ExplicitSessionOpen::Wake,
+                    )
+                    .await
+                    .unwrap();
+                    let chat_persistence =
+                        crate::session::chat_persistence::ChannelChatPersistence::from_handle(
+                            &persistence,
+                        );
+                    let (event_tx, _event_rx) = tokio::sync::mpsc::unbounded_channel();
+                    let cancel = tokio_util::sync::CancellationToken::new();
+                    let handle = xai_chat_state::ChatStateActor::spawn(
+                        loaded_history,
+                        sampling_cfg.clone(),
+                        Box::new(chat_persistence),
+                        event_tx,
+                        cancel.clone(),
+                    );
+                    assert!(
+                        handle.read_native_history().await.is_ok(),
+                        "N1: restart after cause compacted away and cleared MUST come back clear"
+                    );
+                    cancel.cancel();
+                    drop(handle);
+                    drop(persistence);
+                }
+            });
+        });
+    });
+}
+
+/// Adversarial review N1 storage tests:
+/// (1) `read_native_content_latch` on a brand-new session whose `session_dir` does not exist yet
+///     must return `Ok(None)` (not `Err(Persistence)` from `HistoryIoLocks::acquire`).
+/// (2) `copy_session_data` on a session carrying `native_content_latch.json` must preserve the
+///     content latch in the child session (re-stamped to child lineage on verbatim copy, and
+///     promoted to `Unknown` on in-place transformed copies like `strip_reasoning`).
+#[test]
+fn finding2_gaps3_review_n1_missing_session_dir_read_and_copy_preserves_latch() {
+    use crate::session::storage::{CopySessionOptions, StorageAdapter};
+    use xai_chat_state::persistence::native::{
+        NATIVE_CONTENT_LATCH_SCHEMA_VERSION, NativeContentLatchCause, NativeContentLatchState,
+        NativePersistedContentLatch, history_boundary,
+    };
+    use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
+
+    super::length_salvage_tests::block_on_session(move || {
+        super::length_salvage_tests::current_thread_local(async move {
+            let root = tempfile::tempdir().unwrap();
+            let adapter =
+                crate::session::storage::jsonl::JsonlStorageAdapter::with_root(
+                    root.path().to_path_buf(),
+                );
+
+            // (1) Missing session_dir -> read_native_content_latch returns Ok(None).
+            let missing_info = crate::session::info::Info {
+                id: acp::SessionId::new(format!("missing-dir-{}", uuid::Uuid::new_v4())),
+                cwd: "/tmp".into(),
+            };
+            let res = adapter.read_native_content_latch(&missing_info).await;
+            assert_eq!(
+                res,
+                Ok(None),
+                "N1 review: read_native_content_latch on missing session_dir must return Ok(None)"
+            );
+
+            // (2) Source session with a persisted content latch (no native_history/ dir yet).
+            let src_id = format!("copy-src-{}", uuid::Uuid::new_v4());
+            let src_info = crate::session::info::Info {
+                id: acp::SessionId::new(src_id.clone()),
+                cwd: "/tmp".into(),
+            };
+            let a_bad = ConversationItem::assistant("bad response in source session");
+            let u_bad = ConversationItem::user("user turn");
+            adapter
+                .init_session(&src_info, crate::session::persistence::default_model_id())
+                .await
+                .unwrap();
+            adapter
+                .replace_chat_history(&src_info, &[u_bad.clone(), a_bad.clone()])
+                .await
+                .unwrap();
+            let cause = NativeContentLatchCause {
+                request: "req-copy-bad".into(),
+                lease: 1,
+                turn: 1,
+                item_digests: [history_boundary(std::slice::from_ref(&a_bad))
+                    .unwrap()
+                    .digest]
+                .into_iter()
+                .collect(),
+                call_ids: Default::default(),
+            };
+            let latch = NativePersistedContentLatch {
+                schema_version: NATIVE_CONTENT_LATCH_SCHEMA_VERSION,
+                lineage: Some(src_id.clone()),
+                reason: NativeUnavailable::Fidelity,
+                state: NativeContentLatchState::Causes(vec![cause.clone()]),
+                prior_codex_digests: Vec::new(),
+            };
+            adapter
+                .persist_native_content_latch(&src_info, Some(latch))
+                .await
+                .unwrap();
+
+            // (2a) Verbatim copy -> child inherits latch re-stamped with child lineage and Causes.
+            let dst_id = format!("copy-dst-verbatim-{}", uuid::Uuid::new_v4());
+            let dst_info = crate::session::info::Info {
+                id: acp::SessionId::new(dst_id.clone()),
+                cwd: "/tmp".into(),
+            };
+            adapter
+                .copy_session_data(&src_info, &dst_info, CopySessionOptions::default())
+                .await
+                .unwrap();
+            let child_latch = adapter
+                .read_native_content_latch(&dst_info)
+                .await
+                .unwrap()
+                .expect("N1 review: verbatim copy MUST preserve native_content_latch.json");
+            assert_eq!(child_latch.lineage.as_deref(), Some(dst_id.as_str()));
+            assert_eq!(child_latch.reason, NativeUnavailable::Fidelity);
+            assert_eq!(
+                child_latch.state,
+                NativeContentLatchState::Causes(vec![cause])
+            );
+
+            // (2b) Transformed copy (`strip_reasoning = true`) -> child inherits latch promoted to Unknown.
+            let dst2_id = format!("copy-dst-strip-{}", uuid::Uuid::new_v4());
+            let dst2_info = crate::session::info::Info {
+                id: acp::SessionId::new(dst2_id.clone()),
+                cwd: "/tmp".into(),
+            };
+            let mut opts = CopySessionOptions::default();
+            opts.strip_reasoning = true;
+            adapter
+                .copy_session_data(&src_info, &dst2_info, opts)
+                .await
+                .unwrap();
+            let child2_latch = adapter
+                .read_native_content_latch(&dst2_info)
+                .await
+                .unwrap()
+                .expect("N1 review: transformed copy MUST preserve native_content_latch.json");
+            assert_eq!(child2_latch.lineage.as_deref(), Some(dst2_id.as_str()));
+            assert_eq!(child2_latch.reason, NativeUnavailable::Fidelity);
+            assert_eq!(child2_latch.state, NativeContentLatchState::Unknown);
+        });
+    });
+}
+
+/// Review gaps4 JSONL + copy round-trip test:
+/// Verifies `JsonlStorageAdapter` persists, reads back, and removes `ClearableCauses` /
+/// `ClearableUnknown` sidecars on real files, and `copy_session_data` strips clearability to
+/// non-clearable `Unknown` on in-place transformed copies (`strip_reasoning = true`).
+#[test]
+fn finding2_gaps4_review_clearable_sidecar_jsonl_roundtrip_remove_and_copy_strips_clearability() {
+    use crate::session::storage::{CopySessionOptions, StorageAdapter};
+    use xai_chat_state::persistence::native::{
+        NATIVE_CONTENT_LATCH_SCHEMA_VERSION, NativeContentLatchCause, NativeContentLatchState,
+        NativePersistedContentLatch, NativePersistedPriorCodexDigests, history_boundary,
+    };
+    use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
+
+    super::length_salvage_tests::block_on_session(move || {
+        super::length_salvage_tests::current_thread_local(async move {
+            let root = tempfile::tempdir().unwrap();
+            let adapter =
+                crate::session::storage::jsonl::JsonlStorageAdapter::with_root(
+                    root.path().to_path_buf(),
+                );
+
+            let src_id = format!("gaps4-src-{}", uuid::Uuid::new_v4());
+            let src_info = crate::session::info::Info {
+                id: acp::SessionId::new(src_id.clone()),
+                cwd: "/tmp".into(),
+            };
+            let u_msg = ConversationItem::user("gaps4 clearable roundtrip");
+            let a_msg = ConversationItem::assistant("gaps4 unchecked response");
+            adapter
+                .init_session(&src_info, crate::session::persistence::default_model_id())
+                .await
+                .unwrap();
+            adapter
+                .replace_chat_history(&src_info, &[u_msg, a_msg.clone()])
+                .await
+                .unwrap();
+
+            let cause = NativeContentLatchCause {
+                request: "req-gaps4-clearable".into(),
+                lease: 1,
+                turn: 1,
+                item_digests: [history_boundary(std::slice::from_ref(&a_msg))
+                    .unwrap()
+                    .digest]
+                .into_iter()
+                .collect(),
+                call_ids: Default::default(),
+            };
+            let clearable_causes = NativePersistedContentLatch {
+                schema_version: NATIVE_CONTENT_LATCH_SCHEMA_VERSION,
+                lineage: Some(src_id.clone()),
+                reason: NativeUnavailable::Indeterminate,
+                state: NativeContentLatchState::ClearableCauses(vec![cause.clone()]),
+                prior_codex_digests: vec![NativePersistedPriorCodexDigests {
+                    request: "req-gaps4-clearable".into(),
+                    lease: 1,
+                    turn: 1,
+                    digests: ["prior-codex-1".to_owned()].into_iter().collect(),
+                }],
+            };
+
+            // Persist + read back ClearableCauses on real JSONL files.
+            adapter
+                .persist_native_content_latch(&src_info, Some(clearable_causes.clone()))
+                .await
+                .unwrap();
+            let loaded = adapter
+                .read_native_content_latch(&src_info)
+                .await
+                .unwrap()
+                .expect("ClearableCauses sidecar must round-trip on JSONL");
+            assert_eq!(loaded, clearable_causes);
+
+            // Verbatim copy preserves ClearableCauses with child lineage.
+            let dst_id = format!("gaps4-dst-verbatim-{}", uuid::Uuid::new_v4());
+            let dst_info = crate::session::info::Info {
+                id: acp::SessionId::new(dst_id.clone()),
+                cwd: "/tmp".into(),
+            };
+            adapter
+                .copy_session_data(&src_info, &dst_info, CopySessionOptions::default())
+                .await
+                .unwrap();
+            let child_verbatim = adapter
+                .read_native_content_latch(&dst_info)
+                .await
+                .unwrap()
+                .expect("verbatim copy must preserve ClearableCauses");
+            assert_eq!(child_verbatim.lineage.as_deref(), Some(dst_id.as_str()));
+            assert_eq!(child_verbatim.reason, NativeUnavailable::Indeterminate);
+            assert_eq!(
+                child_verbatim.state,
+                NativeContentLatchState::ClearableCauses(vec![cause])
+            );
+
+            // Transformed copy (`strip_reasoning = true`) strips clearability -> non-clearable Unknown.
+            let dst_tx_id = format!("gaps4-dst-transform-{}", uuid::Uuid::new_v4());
+            let dst_tx_info = crate::session::info::Info {
+                id: acp::SessionId::new(dst_tx_id.clone()),
+                cwd: "/tmp".into(),
+            };
+            let mut opts = CopySessionOptions::default();
+            opts.strip_reasoning = true;
+            adapter
+                .copy_session_data(&src_info, &dst_tx_info, opts)
+                .await
+                .unwrap();
+            let child_transformed = adapter
+                .read_native_content_latch(&dst_tx_info)
+                .await
+                .unwrap()
+                .expect("transformed copy must persist non-clearable Unknown");
+            assert_eq!(
+                child_transformed.lineage.as_deref(),
+                Some(dst_tx_id.as_str())
+            );
+            assert_eq!(child_transformed.reason, NativeUnavailable::Indeterminate);
+            assert_eq!(child_transformed.state, NativeContentLatchState::Unknown);
+            assert!(child_transformed.prior_codex_digests.is_empty());
+
+            // Persist ClearableUnknown, verify round-trip, then remove with None.
+            let clearable_unknown = NativePersistedContentLatch {
+                schema_version: NATIVE_CONTENT_LATCH_SCHEMA_VERSION,
+                lineage: Some(src_id.clone()),
+                reason: NativeUnavailable::Indeterminate,
+                state: NativeContentLatchState::ClearableUnknown,
+                prior_codex_digests: Vec::new(),
+            };
+            adapter
+                .persist_native_content_latch(&src_info, Some(clearable_unknown.clone()))
+                .await
+                .unwrap();
+            assert_eq!(
+                adapter.read_native_content_latch(&src_info).await.unwrap(),
+                Some(clearable_unknown)
+            );
+            adapter
+                .persist_native_content_latch(&src_info, None)
+                .await
+                .unwrap();
+            assert_eq!(
+                adapter.read_native_content_latch(&src_info).await.unwrap(),
+                None
+            );
+        });
+    });
+}

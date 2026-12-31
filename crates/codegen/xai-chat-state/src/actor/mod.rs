@@ -861,17 +861,22 @@ impl ChatStateActor {
                         adopted.extend_from_slice(&later);
                         self.state.native.timed_out_rewrite = None;
                         self.state.native.reload_after_reject = false;
-                        let cleared_unavailable = self.state.native.unavailable_clearable;
-                        if cleared_unavailable {
-                            self.state.native.unavailable = None;
-                            self.state.native.unavailable_clearable = false;
-                            self.state.native.content_latch =
-                                crate::persistence::native::NativeContentLatchState::None;
-                            self.state.native.last_timeout_site = None;
-                        }
-                        if matches!(pending.intent.kind, "image_strip" | "switch_projection") {
+                        let latch_loaded = self
+                            .load_persisted_native_content_latch("reload_read")
+                            .await
+                            .is_ok();
+                        let cleared_unavailable = self
+                            .try_auto_clear_unavailable("reload_reconcile", latch_loaded)
+                            .await;
+                        if matches!(
+                            pending.intent.kind,
+                            "image_strip" | "switch_projection" | "model_bound_strip"
+                        ) {
                             self.invalidate_content_latch_digests_on_inplace_mutation();
                         }
+                        let _ = self
+                            .persist_native_content_latch_if_needed("reload_reconcile")
+                            .await;
                         self.install_rewritten_conversation(
                             adopted,
                             pending.intent.compaction,
@@ -983,29 +988,37 @@ impl ChatStateActor {
                             adopted.extend_from_slice(&later);
                             self.state.native.timed_out_rewrite = None;
                             self.state.native.reload_after_reject = false;
-                            let mut cleared_unavailable = false;
-                            if let Some(auth_lineage) = non_compound_authority_lineage {
+                            if let Some(auth_lineage) = non_compound_authority_lineage.as_ref() {
+                                self.state.native.lineage.get_or_insert(auth_lineage.clone());
+                            }
+                            let latch_loaded = self
+                                .load_persisted_native_content_latch("reload_read")
+                                .await
+                                .is_ok();
+                            let cleared_unavailable = if non_compound_authority_lineage.is_some() {
                                 // Disk holds a C5-validated stale legacy head that no longer
                                 // describes chat: keep native closed as known-bad (preserving any
                                 // earlier known-bad reason) while allowing plain rewrites.
-                                self.state.native.lineage.get_or_insert(auth_lineage);
                                 self.record_native_refusal(
                                     "reload_reconcile",
                                     "landed_plain_stale_legacy_head",
                                     Some(NativeUnavailable::StaleHistory),
                                 );
                                 self.fail_native_known_bad(NativeUnavailable::StaleHistory, false);
-                            } else if self.state.native.unavailable_clearable {
-                                self.state.native.unavailable = None;
-                                self.state.native.unavailable_clearable = false;
-                                self.state.native.content_latch =
-                                    crate::persistence::native::NativeContentLatchState::None;
-                                self.state.native.last_timeout_site = None;
-                                cleared_unavailable = true;
-                            }
-                            if matches!(pending.intent.kind, "image_strip" | "switch_projection") {
+                                false
+                            } else {
+                                self.try_auto_clear_unavailable("reload_reconcile", latch_loaded)
+                                    .await
+                            };
+                            if matches!(
+                                pending.intent.kind,
+                                "image_strip" | "switch_projection" | "model_bound_strip"
+                            ) {
                                 self.invalidate_content_latch_digests_on_inplace_mutation();
                             }
+                            let _ = self
+                                .persist_native_content_latch_if_needed("reload_reconcile")
+                                .await;
                             self.install_rewritten_conversation(
                                 adopted,
                                 pending.intent.compaction,
@@ -1048,11 +1061,10 @@ impl ChatStateActor {
                 // (while foreign-lineage, compound, regressed, or diverged disks stay failed closed).
                 let mut latched_legacy = false;
                 if reason == NativeUnavailable::StaleHistory {
-                    if let Some(auth_lineage) = verified_plain_not_landed_legacy_lineage {
-                        self.state.native.lineage.get_or_insert(auth_lineage);
-                        self.fail_native_known_bad(NativeUnavailable::StaleHistory, false);
-                        self.state.native.reload_after_reject = false;
-                        latched_legacy = true;
+                    let legacy_lineage = if let Some(auth_lineage) =
+                        verified_plain_not_landed_legacy_lineage
+                    {
+                        Some(auth_lineage)
                     } else if let Ok(Ok(Ok(reconcile))) = tokio::time::timeout(
                         self.native_timeouts().reload_read,
                         self.persistence.read_native_reconcile(),
@@ -1068,10 +1080,30 @@ impl ChatStateActor {
                         && reconcile.chat.len() as u64 == expected_before.byte_len
                         && digest(&reconcile.chat) == expected_before.raw_digest
                     {
+                        Some(auth_lineage)
+                    } else {
+                        None
+                    };
+                    if let Some(auth_lineage) = legacy_lineage {
                         self.state.native.lineage.get_or_insert(auth_lineage);
                         self.fail_native_known_bad(NativeUnavailable::StaleHistory, false);
-                        self.state.native.reload_after_reject = false;
-                        latched_legacy = true;
+                        // Formal G3-a: re-read any persisted content latch before clearing
+                        // `reload_after_reject` so a boot sidecar read failure can never let
+                        // manual `/compact` clear while a persisted cause is still retained.
+                        // Keep `reload_after_reject` armed on transient/clearable sidecar I/O
+                        // errors; permanent corrupt/unsupported sidecars already latched `Unknown`
+                        // fail-closed and may clear `reload_after_reject` (matching Branch B).
+                        let sidecar_outcome = self
+                            .load_persisted_native_content_latch("reload_read")
+                            .await;
+                        if !matches!(sidecar_outcome, Err(err) if Self::is_clearable_io_reason(err))
+                        {
+                            self.state.native.reload_after_reject = false;
+                            latched_legacy = true;
+                        }
+                        let _ = self
+                            .persist_native_content_latch_if_needed("reload_read")
+                            .await;
                     }
                 }
                 self.record_native_refusal(
@@ -1149,15 +1181,49 @@ impl ChatStateActor {
         self.install_native_checkpoint(read.checkpoint);
         self.raise_native_generation_floors();
         self.state.native.reload_after_reject = false;
-        let cleared_unavailable = self.state.native.unavailable_clearable;
-        if cleared_unavailable {
-            self.state.native.unavailable = None;
-            self.state.native.unavailable_clearable = false;
-            self.state.native.content_latch =
-                crate::persistence::native::NativeContentLatchState::None;
-            self.state.native.last_timeout_site = None;
-        }
+        let latch_loaded = self
+            .load_persisted_native_content_latch("reload_read")
+            .await
+            .is_ok();
+        let cleared_unavailable = self
+            .try_auto_clear_unavailable("reload_read", latch_loaded)
+            .await;
+        let _ = self
+            .persist_native_content_latch_if_needed("reload_read")
+            .await;
         self.finish_native_reload_post_steps(cleared_unavailable).await;
+    }
+
+    /// Formal G3-L2 condition (b): automatically clear a clearable `Indeterminate` latch only
+    /// after durably removing any persisted sidecar (fail-closed: if sidecar removal fails or
+    /// times out, leave memory latched and re-arm `reload_after_reject` so a later reload retries).
+    async fn try_auto_clear_unavailable(&mut self, site: &'static str, latch_loaded: bool) -> bool {
+        use crate::persistence::native::NativeContentLatchState;
+        if !latch_loaded
+            || !self.state.native.unavailable_clearable
+            || !self
+                .state
+                .native
+                .unavailable
+                .is_some_and(Self::is_clearable_io_reason)
+        {
+            return false;
+        }
+        let needs_sidecar_clear = self.state.native.persisted_content_latch_present
+            || self.state.native.persisted_content_latch_dirty
+            || !matches!(self.state.native.content_latch, NativeContentLatchState::None);
+        if needs_sidecar_clear && self.clear_persisted_native_content_latch(site).await.is_err() {
+            self.state.native.reload_after_reject = true;
+            return false;
+        }
+        self.state.native.unavailable = None;
+        self.state.native.unavailable_clearable = false;
+        self.state.native.content_latch = NativeContentLatchState::None;
+        self.state.native.content_latch_prior_codex_digests.clear();
+        self.state.native.last_timeout_site = None;
+        self.state.native.persisted_content_latch_dirty = false;
+        self.state.native.persisted_content_latch_present = false;
+        true
     }
 
     async fn finish_native_reload_post_steps(&mut self, cleared_unavailable: bool) {
@@ -2175,6 +2241,9 @@ impl ChatStateActor {
                 let _ = reply.send(state::estimate_messages_tokens(&self.state.conversation));
             }
         }
+        let _ = self
+            .persist_native_content_latch_if_needed("handle_command")
+            .await;
     }
 }
 
@@ -2392,10 +2461,17 @@ impl ChatStateActor {
                 self.state.native.lineage = Some(read.lineage);
                 self.install_native_checkpoint(Some(checkpoint));
                 self.raise_native_generation_floors();
+                self.load_persisted_native_content_latch("reload_disk").await?;
+                let _ = self
+                    .persist_native_content_latch_if_needed("reload_disk")
+                    .await;
                 self.reconcile_rejected_primary_slices_from_disk(false).await;
                 Ok(true)
             }
-            None => Ok(false),
+            None => {
+                self.load_persisted_native_content_latch("reload_disk").await?;
+                Ok(false)
+            }
         }
     }
 
@@ -2468,21 +2544,32 @@ impl ChatStateActor {
         let mut live_digests = std::collections::HashSet::with_capacity(self.state.conversation.len());
         let mut live_call_ids = std::collections::HashSet::new();
         for item in &self.state.conversation {
+            let Ok(boundary) = history_boundary(std::slice::from_ref(item)) else {
+                return Err("cause_unknown");
+            };
             if let ConversationItem::BackendToolCall(backend) = item
                 && matches!(
                     &backend.kind,
                     xai_grok_sampling_types::BackendToolKind::CodexRawInput(_)
                 )
             {
-                // Remote v2 compaction (`codex_compact_output_to_conversation_items`) wraps ALL
-                // retained provider items (`message`, `agent_message`, `compaction`,
-                // `context_compaction`) in opaque `CodexRawInput` JSON whose digest cannot match
-                // ordinary `ConversationItem` digests. Fail closed.
-                return Err("cause_unknown");
+                // Formal Ruling 3 narrowing: remote v2 compaction wraps retained provider items in
+                // opaque `CodexRawInput` JSON. Permit a `CodexRawInput` item ONLY when its exact
+                // `history_boundary` digest was recorded as already present in `conversation`
+                // BEFORE EVERY active latched cause's capture lease began (`begin_native_capture`).
+                // Any `CodexRawInput` added at or after a latched turn, mutated, or whose order
+                // relative to any cause cannot be proven fails closed (`cause_unknown`).
+                let proven_prior_to_all = causes.iter().all(|cause| {
+                    self.state
+                        .native
+                        .content_latch_prior_codex_digests
+                        .get(&(cause.request.clone(), cause.lease, cause.turn))
+                        .is_some_and(|prior| prior.contains(&boundary.digest))
+                });
+                if !proven_prior_to_all {
+                    return Err("cause_unknown");
+                }
             }
-            let Ok(boundary) = history_boundary(std::slice::from_ref(item)) else {
-                return Err("cause_unknown");
-            };
             live_digests.insert(boundary.digest);
             match item {
                 ConversationItem::Discovery { item } => {
@@ -2746,6 +2833,11 @@ impl ChatStateActor {
             self.state.native.unavailable = Some(NativeUnavailable::Capacity);
             self.state.native.unavailable_clearable = false;
             self.state.native.content_latch = NativeContentLatchState::Unknown;
+            self.state.native.content_latch_prior_codex_digests.clear();
+            self.state.native.persisted_content_latch_dirty = true;
+            let _ = self
+                .persist_native_content_latch_if_needed("manual_compact_recover")
+                .await;
             self.record_native_refusal(
                 "manual_compact_recover",
                 "generation_floor_overflow",
@@ -2753,9 +2845,14 @@ impl ChatStateActor {
             );
             return Err(NativeUnavailable::Capacity);
         }
+        if needs_content_check || self.state.native.persisted_content_latch_present {
+            self.clear_persisted_native_content_latch("manual_compact_recover")
+                .await?;
+        }
         self.state.native.unavailable = None;
         self.state.native.unavailable_clearable = false;
         self.state.native.content_latch = NativeContentLatchState::None;
+        self.state.native.content_latch_prior_codex_digests.clear();
         self.state.native.last_timeout_site = None;
         self.finish_native_reload_post_steps(true).await;
         Ok(Some(previous))

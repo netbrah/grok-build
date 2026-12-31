@@ -1544,6 +1544,23 @@ pub trait StorageAdapter: Send + Sync {
         xai_chat_state::persistence::native::NativeRead,
         xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
     >;
+    async fn read_native_content_latch(
+        &self,
+        _info: &Info,
+    ) -> Result<
+        Option<xai_chat_state::persistence::native::NativePersistedContentLatch>,
+        xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+    > {
+        Err(xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Persistence)
+    }
+    async fn persist_native_content_latch(
+        &self,
+        _info: &Info,
+        _latch: Option<xai_chat_state::persistence::native::NativePersistedContentLatch>,
+    ) -> Result<(), xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable>
+    {
+        Err(xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Persistence)
+    }
     async fn read_native_reconcile(
         &self,
         _info: &Info,

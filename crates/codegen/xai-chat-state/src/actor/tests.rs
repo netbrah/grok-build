@@ -31653,3 +31653,3569 @@ async fn fleet_finding2_reused_tool_call_id_unanswered_rejected_slice_rolls_back
             worker.abort();
         }
     }
+
+    /// Formal N2 regression (`MCR2_scope_mask` counterexample):
+    /// When `append_with_publication` fails a relation check (`matches_history`, `validate`, or
+    /// lineage) BEFORE checking the response's content:
+    /// (A) While the unchecked response remains retained in the recent window, manual `/compact`
+    ///     recovery MUST NOT clear the `DiskRelation` latch (emits `cause_retained`, metadata only).
+    /// (B) Once the unchecked response is compacted away, recovery clears as a disk-class failure.
+    /// (C) If no concrete cause can be built for the unchecked response (empty `view_digests`),
+    ///     recovery fails closed with `cause_unknown`.
+    /// (D) A `DiskRelation` latch whose response WAS content-checked and passed (e.g. `capture_write`
+    ///     fails with `Persistence`) STILL clears on a verified compaction even while the checked
+    ///     response stays retained.
+    #[tokio::test]
+    async fn fleet_finding2_gaps3_n2_masked_relation_latch_blocks_until_compacted_and_checked_disk_clears()
+    {
+        use crate::events::ChatStateEvent;
+        use crate::persistence::native::{NativePrimaryDecision, history_boundary};
+        use xai_grok_sampling_types::conversation::native_search_history::*;
+
+        // (A) + (B): relation check (`matches_history`) masks bad response content at capture_build.
+        {
+            let disk = KpbDisk::default();
+            let (_control, persistence, worker) = FleetFifoControl::new(disk.clone());
+            let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+            let (_cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+            let config = kpih_messages_config();
+            let mut actor = ChatStateActor {
+                state: super::state::ChatState::new(Vec::new(), config),
+                pruning_config: Default::default(),
+                persistence: Box::new(persistence),
+                cmd_rx,
+                event_tx,
+                cancellation_token: tokio_util::sync::CancellationToken::new(),
+                native_build_sequence: 0,
+                actor_nonce: 1,
+                native_timeouts: crate::actor::NativeTimeouts::PRODUCTION,
+                hosted_mcp_drop_ledger: crate::HostedMcpDropLedger::default(),
+            };
+            actor.bootstrap_native_history().await;
+
+            // Turn 1: clean accepted capture committed to disk (gen 1 + gen 2).
+            let u1 = ConversationItem::user("n2 turn 1 clean");
+            let a1 = ConversationItem::assistant("n2 turn 1 clean assistant");
+            actor.push_user_message(u1.clone());
+            let lease1 = actor
+                .begin_native_capture(
+                    "mock".into(),
+                    "fleet-n2-t1".into(),
+                    1,
+                    None,
+                    crate::persistence::native::NativePrimaryPublication::Deferred,
+                )
+                .unwrap();
+            let mut att1 = (*s3l_attempt(
+                S3lProfile::Observed,
+                1,
+                "end_turn",
+                vec![s3l_json!({"type": "text", "text": "n2 turn 1 clean assistant"})],
+            ))
+            .clone();
+            att1.view_digests = vec![history_boundary(std::slice::from_ref(&a1)).unwrap().digest];
+            actor
+                .append_native_evidence(
+                    lease1.request().to_owned(),
+                    lease1.clone(),
+                    NativeEvidenceEvent::Attempt(std::sync::Arc::new(att1)),
+                )
+                .await
+                .unwrap();
+            actor.push_model_output(a1.clone());
+            actor
+                .resolve_native_primary(lease1.clone(), NativePrimaryDecision::Committed)
+                .await
+                .unwrap();
+            actor
+                .append_native_evidence(
+                    lease1.request().to_owned(),
+                    lease1.clone(),
+                    NativeEvidenceEvent::End,
+                )
+                .await
+                .unwrap();
+
+            // Turn 2: begin capture cleanly, then cause `previous.matches_history(&items)` to fail
+            // BEFORE content validation runs in `append_with_publication`.
+            let u2 = ConversationItem::user("n2 turn 2 masked");
+            let a2_unchecked = ConversationItem::assistant("n2 turn 2 unchecked bad response");
+            actor.push_user_message(u2.clone());
+            let lease2 = actor
+                .begin_native_capture(
+                    "mock".into(),
+                    "fleet-n2-t2".into(),
+                    2,
+                    None,
+                    crate::persistence::native::NativePrimaryPublication::Deferred,
+                )
+                .unwrap();
+            let mut bad_attempt = (*s3l_attempt(
+                S3lProfile::Observed,
+                1,
+                "end_turn",
+                vec![s3l_json!({"type": "text", "text": "n2 turn 2 unchecked bad response"})],
+            ))
+            .clone();
+            bad_attempt.view_digests = vec![
+                history_boundary(std::slice::from_ref(&a2_unchecked))
+                    .unwrap()
+                    .digest,
+            ];
+            // Malformed content that WOULD fail Fidelity if content checks ran.
+            bad_attempt.blocks[0].raw = "{masked-invalid-json".into();
+
+            // Perturb history prefix in memory so `previous.matches_history` fails first with
+            // `StaleHistory` (DiskRelation), masking the content check.
+            let saved_u1 = actor.state.conversation[0].clone();
+            actor.state.conversation[0] = ConversationItem::user("n2 perturbed prefix");
+            let err = actor
+                .append_native_evidence(
+                    lease2.request().to_owned(),
+                    lease2.clone(),
+                    NativeEvidenceEvent::Attempt(std::sync::Arc::new(bad_attempt)),
+                )
+                .await
+                .expect_err("relation failure must refuse capture_build");
+            assert_eq!(
+                err,
+                NativeUnavailable::StaleHistory,
+                "N2 option (b): keep DiskRelation classification on relation-masked capture_build"
+            );
+            assert_eq!(
+                actor.state.native.unavailable,
+                Some(NativeUnavailable::StaleHistory)
+            );
+            actor
+                .append_native_evidence(
+                    lease2.request().to_owned(),
+                    lease2.clone(),
+                    NativeEvidenceEvent::End,
+                )
+                .await
+                .unwrap();
+
+            // Restore prefix so disk == memory again, and retain `a2_unchecked` in recent window.
+            actor.state.conversation[0] = saved_u1;
+            actor.push_model_output(a2_unchecked.clone());
+            while event_rx.try_recv().is_ok() {}
+
+            // Manual compact keeping `a2_unchecked` in recent window.
+            actor.replace_conversation(
+                vec![
+                    ConversationItem::user("[compacted n2 turn 1]"),
+                    u2.clone(),
+                    a2_unchecked.clone(),
+                ],
+                true,
+            );
+            actor
+                .settle_native_rewrite_detailed()
+                .await
+                .expect("compaction keeping unchecked response settles cleanly");
+
+            // (A) Recover MUST NOT clear while `a2_unchecked` is retained.
+            let rec_err = actor
+                .recover_native_history_after_manual_compact()
+                .await
+                .expect_err("N2: relation-masked latch MUST NOT clear while unchecked response is retained");
+            assert_eq!(rec_err, NativeUnavailable::StaleHistory);
+            assert_eq!(
+                actor.state.native.unavailable,
+                Some(NativeUnavailable::StaleHistory)
+            );
+            let mut saw_cause_retained = false;
+            while let Ok(ev) = event_rx.try_recv() {
+                if matches!(
+                    ev,
+                    ChatStateEvent::NativeHistoryRefused {
+                        site: "manual_compact_recover",
+                        branch: "cause_retained",
+                        reason: Some(NativeUnavailable::StaleHistory),
+                    }
+                ) {
+                    saw_cause_retained = true;
+                }
+            }
+            assert!(
+                saw_cause_retained,
+                "N2: refusal while unchecked response is retained must emit cause_retained"
+            );
+
+            // (B) Now compact `a2_unchecked` away completely -> Recover clears as DiskRelation.
+            actor.replace_conversation(
+                vec![ConversationItem::user("[compacted n2 all away]")],
+                true,
+            );
+            actor
+                .settle_native_rewrite_detailed()
+                .await
+                .expect("compaction dropping unchecked response settles cleanly");
+            let cleared = actor
+                .recover_native_history_after_manual_compact()
+                .await
+                .expect("N2: masked latch MUST clear once unchecked response is compacted away");
+            assert_eq!(cleared, Some(NativeUnavailable::StaleHistory));
+            assert_eq!(actor.state.native.unavailable, None);
+            worker.abort();
+        }
+
+        // (C) Masked relation failure with unbuildable cause (empty view_digests) -> fails closed
+        //     with `cause_unknown`.
+        {
+            let disk = KpbDisk::default();
+            let (_control, persistence, worker) = FleetFifoControl::new(disk.clone());
+            let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+            let (_cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+            let config = kpih_messages_config();
+            let mut actor = ChatStateActor {
+                state: super::state::ChatState::new(Vec::new(), config),
+                pruning_config: Default::default(),
+                persistence: Box::new(persistence),
+                cmd_rx,
+                event_tx,
+                cancellation_token: tokio_util::sync::CancellationToken::new(),
+                native_build_sequence: 0,
+                actor_nonce: 1,
+                native_timeouts: crate::actor::NativeTimeouts::PRODUCTION,
+                hosted_mcp_drop_ledger: crate::HostedMcpDropLedger::default(),
+            };
+            actor.bootstrap_native_history().await;
+
+            // Establish gen 1 so `previous.matches_history` runs on turn 2.
+            actor.push_user_message(ConversationItem::user("n2c turn 1"));
+            let a1 = ConversationItem::assistant("n2c turn 1 assistant");
+            let lease1 = actor
+                .begin_native_capture(
+                    "mock".into(),
+                    "fleet-n2c-t1".into(),
+                    1,
+                    None,
+                    crate::persistence::native::NativePrimaryPublication::Deferred,
+                )
+                .unwrap();
+            let mut att1 = (*s3l_attempt(
+                S3lProfile::Observed,
+                1,
+                "end_turn",
+                vec![s3l_json!({"type": "text", "text": "n2c turn 1 assistant"})],
+            ))
+            .clone();
+            att1.view_digests = vec![history_boundary(std::slice::from_ref(&a1)).unwrap().digest];
+            actor
+                .append_native_evidence(
+                    lease1.request().to_owned(),
+                    lease1.clone(),
+                    NativeEvidenceEvent::Attempt(std::sync::Arc::new(att1)),
+                )
+                .await
+                .unwrap();
+            actor.push_model_output(a1);
+            actor
+                .resolve_native_primary(lease1.clone(), NativePrimaryDecision::Committed)
+                .await
+                .unwrap();
+            actor
+                .append_native_evidence(
+                    lease1.request().to_owned(),
+                    lease1.clone(),
+                    NativeEvidenceEvent::End,
+                )
+                .await
+                .unwrap();
+
+            actor.push_user_message(ConversationItem::user("n2c turn 2"));
+            let lease2 = actor
+                .begin_native_capture(
+                    "mock".into(),
+                    "fleet-n2c-t2".into(),
+                    2,
+                    None,
+                    crate::persistence::native::NativePrimaryPublication::Deferred,
+                )
+                .unwrap();
+            let mut empty_digest_attempt = (*s3l_attempt(
+                S3lProfile::Observed,
+                1,
+                "end_turn",
+                vec![s3l_json!({"type": "text", "text": "n2c empty digests"})],
+            ))
+            .clone();
+            empty_digest_attempt.view_digests.clear();
+            let saved_u1 = actor.state.conversation[0].clone();
+            actor.state.conversation[0] = ConversationItem::user("n2c perturbed");
+            assert_eq!(
+                actor
+                    .append_native_evidence(
+                        lease2.request().to_owned(),
+                        lease2.clone(),
+                        NativeEvidenceEvent::Attempt(std::sync::Arc::new(empty_digest_attempt)),
+                    )
+                    .await,
+                Err(NativeUnavailable::StaleHistory)
+            );
+            actor
+                .append_native_evidence(
+                    lease2.request().to_owned(),
+                    lease2.clone(),
+                    NativeEvidenceEvent::End,
+                )
+                .await
+                .unwrap();
+            actor.state.conversation[0] = saved_u1;
+            while event_rx.try_recv().is_ok() {}
+            actor.replace_conversation(vec![ConversationItem::user("[compacted n2c]")], true);
+            actor.settle_native_rewrite_detailed().await.unwrap();
+            assert_eq!(
+                actor.recover_native_history_after_manual_compact().await,
+                Err(NativeUnavailable::StaleHistory)
+            );
+            let mut saw_cause_unknown = false;
+            while let Ok(ev) = event_rx.try_recv() {
+                if matches!(
+                    ev,
+                    ChatStateEvent::NativeHistoryRefused {
+                        site: "manual_compact_recover",
+                        branch: "cause_unknown",
+                        reason: Some(NativeUnavailable::StaleHistory),
+                    }
+                ) {
+                    saw_cause_unknown = true;
+                }
+            }
+            assert!(
+                saw_cause_unknown,
+                "N2: masked relation latch with unbuildable cause must fail closed with cause_unknown"
+            );
+            worker.abort();
+        }
+
+        // (D) Disk-class latch whose response WAS content-checked and passed (`capture_write`
+        //     fails with `Persistence`) STILL clears on verified compaction while retained.
+        {
+            let disk = KpbDisk::default();
+            let (control, persistence, worker) = FleetFifoControl::new(disk.clone());
+            let (event_tx, _event_rx) = mpsc::unbounded_channel();
+            let (_cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+            let config = kpih_messages_config();
+            let mut actor = ChatStateActor {
+                state: super::state::ChatState::new(Vec::new(), config),
+                pruning_config: Default::default(),
+                persistence: Box::new(persistence),
+                cmd_rx,
+                event_tx,
+                cancellation_token: tokio_util::sync::CancellationToken::new(),
+                native_build_sequence: 0,
+                actor_nonce: 1,
+                native_timeouts: crate::actor::NativeTimeouts::PRODUCTION,
+                hosted_mcp_drop_ledger: crate::HostedMcpDropLedger::default(),
+            };
+            actor.bootstrap_native_history().await;
+
+            let u1 = ConversationItem::user("n2d turn 1 checked");
+            let a1_checked = ConversationItem::assistant("n2d turn 1 checked ok");
+            actor.push_user_message(u1.clone());
+            let lease1 = actor
+                .begin_native_capture(
+                    "mock".into(),
+                    "fleet-n2d-t1".into(),
+                    1,
+                    None,
+                    crate::persistence::native::NativePrimaryPublication::Deferred,
+                )
+                .unwrap();
+            let mut att1 = (*s3l_attempt(
+                S3lProfile::Observed,
+                1,
+                "end_turn",
+                vec![s3l_json!({"type": "text", "text": "n2d turn 1 checked ok"})],
+            ))
+            .clone();
+            att1.view_digests = vec![
+                history_boundary(std::slice::from_ref(&a1_checked))
+                    .unwrap()
+                    .digest,
+            ];
+            let (entered, release) = control.arm_native_write();
+            let append_fut = actor.append_native_evidence(
+                lease1.request().to_owned(),
+                lease1.clone(),
+                NativeEvidenceEvent::Attempt(std::sync::Arc::new(att1)),
+            );
+            let fail_write = async move {
+                let _ = entered.await;
+                let _ = release.send(FleetGateAction::FailWith(NativeUnavailable::Persistence));
+            };
+            let (append_res, ()) = tokio::join!(append_fut, fail_write);
+            assert_eq!(append_res, Err(NativeUnavailable::Persistence));
+            actor
+                .append_native_evidence(
+                    lease1.request().to_owned(),
+                    lease1.clone(),
+                    NativeEvidenceEvent::End,
+                )
+                .await
+                .unwrap();
+            actor.reload_after_reject_timeout().await;
+            assert_eq!(
+                actor.state.native.unavailable,
+                Some(NativeUnavailable::Persistence)
+            );
+            // Retain the content-checked response in recent window and compact cleanly.
+            actor.push_model_output(a1_checked.clone());
+            actor.replace_conversation(
+                vec![ConversationItem::user("[compacted n2d]"), a1_checked],
+                true,
+            );
+            actor.settle_native_rewrite_detailed().await.unwrap();
+            let cleared = actor
+                .recover_native_history_after_manual_compact()
+                .await
+                .expect("N2: disk-class latch with content-checked response MUST still clear");
+            assert_eq!(cleared, Some(NativeUnavailable::Persistence));
+            assert_eq!(actor.state.native.unavailable, None);
+            worker.abort();
+        }
+    }
+
+    /// Formal Ruling 3 narrowing test (`CodexRawInput`):
+    /// (A) A `CodexRawInput` item that existed BEFORE the latched turn's capture lease began,
+    ///     with the latched cause compacted away -> manual `/compact` recovery SUCCEEDS.
+    /// (B) A `CodexRawInput` item added AT or AFTER the latching turn, with the cause otherwise
+    ///     gone -> recovery STILL refuses with `cause_unknown`.
+    /// (C) A `CodexRawInput` item whose order relative to the latch cannot be established (cause
+    ///     recorded without a lease prior-codex snapshot) -> STILL refuses with `cause_unknown`.
+    #[tokio::test]
+    async fn fleet_finding2_gaps3_codex_raw_input_narrowing_prior_vs_post_and_unknown_order() {
+        use crate::events::ChatStateEvent;
+        use crate::persistence::native::{NativeContentLatchCause, history_boundary};
+        use xai_grok_sampling_types::conversation::native_search_history::*;
+
+        let make_codex_raw = |id: &str, kind: &str, payload: &str| {
+            ConversationItem::BackendToolCall(xai_grok_sampling_types::BackendToolCallItem {
+                kind: xai_grok_sampling_types::BackendToolKind::CodexRawInput(
+                    xai_grok_sampling_types::CodexRawInputItem {
+                        id: id.into(),
+                        raw: s3l_json!({
+                            "type": kind,
+                            "encrypted_content": payload,
+                        }),
+                        cross_provider_fallback: None,
+                        mint_tag: None,
+                    },
+                ),
+            })
+        };
+
+        // (A) Pre-latch CodexRawInput retained, latched turn compacted away -> clear SUCCEEDS.
+        {
+            let disk = KpbDisk::default();
+            let (_control, persistence, worker) = FleetFifoControl::new(disk.clone());
+            let (event_tx, _event_rx) = mpsc::unbounded_channel();
+            let (_cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+            let config = kpih_messages_config();
+            let mut actor = ChatStateActor {
+                state: super::state::ChatState::new(Vec::new(), config),
+                pruning_config: Default::default(),
+                persistence: Box::new(persistence),
+                cmd_rx,
+                event_tx,
+                cancellation_token: tokio_util::sync::CancellationToken::new(),
+                native_build_sequence: 0,
+                actor_nonce: 1,
+                native_timeouts: crate::actor::NativeTimeouts::PRODUCTION,
+                hosted_mcp_drop_ledger: crate::HostedMcpDropLedger::default(),
+            };
+            actor.bootstrap_native_history().await;
+
+            // Earlier remote v2 compaction placed opaque CodexRawInput items BEFORE the latched turn.
+            let prior_compaction = make_codex_raw("cmp_prior_1", "compaction", "prior-blob-1");
+            let prior_msg = make_codex_raw("msg_prior_1", "message", "prior-msg-1");
+            actor.replace_conversation(
+                vec![
+                    ConversationItem::user("earlier turn"),
+                    prior_compaction.clone(),
+                    prior_msg.clone(),
+                ],
+                true,
+            );
+            actor.settle_native_rewrite_detailed().await.unwrap();
+
+            // Latched turn begins AFTER the prior CodexRawInput items are already in history.
+            actor.push_user_message(ConversationItem::user("turn after prior codex raw"));
+            let a_bad = ConversationItem::assistant("bad response after prior codex raw");
+            let lease = actor
+                .begin_native_capture(
+                    "mock".into(),
+                    "fleet-r3-prior-ok".into(),
+                    2,
+                    None,
+                    crate::persistence::native::NativePrimaryPublication::Deferred,
+                )
+                .unwrap();
+            let mut bad_attempt = (*s3l_attempt(
+                S3lProfile::Observed,
+                1,
+                "end_turn",
+                vec![s3l_json!({"type": "text", "text": "bad response after prior codex raw"})],
+            ))
+            .clone();
+            bad_attempt.view_digests = vec![
+                history_boundary(std::slice::from_ref(&a_bad))
+                    .unwrap()
+                    .digest,
+            ];
+            bad_attempt.blocks[0].raw = "{invalid-json-prior".into();
+            assert_eq!(
+                actor
+                    .append_native_evidence(
+                        lease.request().to_owned(),
+                        lease.clone(),
+                        NativeEvidenceEvent::Attempt(std::sync::Arc::new(bad_attempt)),
+                    )
+                    .await,
+                Err(NativeUnavailable::Fidelity)
+            );
+            actor
+                .append_native_evidence(
+                    lease.request().to_owned(),
+                    lease.clone(),
+                    NativeEvidenceEvent::End,
+                )
+                .await
+                .unwrap();
+            actor.push_model_output(a_bad);
+
+            // Compact away the latched turn while retaining ONLY the pre-latch CodexRawInput items.
+            actor.replace_conversation(
+                vec![
+                    ConversationItem::user("[compacted away latched turn]"),
+                    prior_compaction,
+                    prior_msg,
+                ],
+                true,
+            );
+            actor.settle_native_rewrite_detailed().await.unwrap();
+            let cleared = actor
+                .recover_native_history_after_manual_compact()
+                .await
+                .expect("Ruling 3: pre-latch CodexRawInput MUST NOT block clearing once cause is gone");
+            assert_eq!(cleared, Some(NativeUnavailable::Fidelity));
+            assert_eq!(actor.state.native.unavailable, None);
+            worker.abort();
+        }
+
+        // (B) CodexRawInput added AT/AFTER the latching turn -> STILL refuses with cause_unknown.
+        {
+            let disk = KpbDisk::default();
+            let (_control, persistence, worker) = FleetFifoControl::new(disk.clone());
+            let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+            let (_cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+            let config = kpih_messages_config();
+            let mut actor = ChatStateActor {
+                state: super::state::ChatState::new(Vec::new(), config),
+                pruning_config: Default::default(),
+                persistence: Box::new(persistence),
+                cmd_rx,
+                event_tx,
+                cancellation_token: tokio_util::sync::CancellationToken::new(),
+                native_build_sequence: 0,
+                actor_nonce: 1,
+                native_timeouts: crate::actor::NativeTimeouts::PRODUCTION,
+                hosted_mcp_drop_ledger: crate::HostedMcpDropLedger::default(),
+            };
+            actor.bootstrap_native_history().await;
+
+            let prior_compaction = make_codex_raw("cmp_prior_2", "compaction", "prior-blob-2");
+            actor.replace_conversation(
+                vec![ConversationItem::user("earlier"), prior_compaction.clone()],
+                true,
+            );
+            actor.settle_native_rewrite_detailed().await.unwrap();
+
+            actor.push_user_message(ConversationItem::user("latched turn"));
+            let a_bad = ConversationItem::assistant("bad response post codex raw");
+            let lease = actor
+                .begin_native_capture(
+                    "mock".into(),
+                    "fleet-r3-post-refuse".into(),
+                    2,
+                    None,
+                    crate::persistence::native::NativePrimaryPublication::Deferred,
+                )
+                .unwrap();
+            let mut bad_attempt = (*s3l_attempt(
+                S3lProfile::Observed,
+                1,
+                "end_turn",
+                vec![s3l_json!({"type": "text", "text": "bad response post codex raw"})],
+            ))
+            .clone();
+            bad_attempt.view_digests = vec![
+                history_boundary(std::slice::from_ref(&a_bad))
+                    .unwrap()
+                    .digest,
+            ];
+            bad_attempt.blocks[0].raw = "{invalid-json-post".into();
+            assert_eq!(
+                actor
+                    .append_native_evidence(
+                        lease.request().to_owned(),
+                        lease.clone(),
+                        NativeEvidenceEvent::Attempt(std::sync::Arc::new(bad_attempt)),
+                    )
+                    .await,
+                Err(NativeUnavailable::Fidelity)
+            );
+            actor
+                .append_native_evidence(
+                    lease.request().to_owned(),
+                    lease.clone(),
+                    NativeEvidenceEvent::End,
+                )
+                .await
+                .unwrap();
+            actor.push_model_output(a_bad);
+            while event_rx.try_recv().is_ok() {}
+
+            // Post-latch remote v2 compaction adds a NEW CodexRawInput item.
+            let post_compaction = make_codex_raw("cmp_post_1", "compaction", "post-blob-1");
+            actor.replace_conversation(
+                vec![
+                    ConversationItem::user("[compacted post]"),
+                    prior_compaction,
+                    post_compaction,
+                ],
+                true,
+            );
+            actor.settle_native_rewrite_detailed().await.unwrap();
+            let err = actor
+                .recover_native_history_after_manual_compact()
+                .await
+                .expect_err("Ruling 3: post-latch CodexRawInput MUST still refuse with cause_unknown");
+            assert_eq!(err, NativeUnavailable::Fidelity);
+            let mut saw_unknown = false;
+            while let Ok(ev) = event_rx.try_recv() {
+                if matches!(
+                    ev,
+                    ChatStateEvent::NativeHistoryRefused {
+                        site: "manual_compact_recover",
+                        branch: "cause_unknown",
+                        reason: Some(NativeUnavailable::Fidelity),
+                    }
+                ) {
+                    saw_unknown = true;
+                }
+            }
+            assert!(
+                saw_unknown,
+                "Ruling 3: post-latch CodexRawInput refusal must emit cause_unknown"
+            );
+            worker.abort();
+        }
+
+        // (C) Unknown ordering (cause recorded without a prior-codex snapshot) -> STILL refuses
+        //     with cause_unknown.
+        {
+            let disk = KpbDisk::default();
+            let (_control, persistence, worker) = FleetFifoControl::new(disk.clone());
+            let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+            let (_cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+            let config = kpih_messages_config();
+            let mut actor = ChatStateActor {
+                state: super::state::ChatState::new(Vec::new(), config),
+                pruning_config: Default::default(),
+                persistence: Box::new(persistence),
+                cmd_rx,
+                event_tx,
+                cancellation_token: tokio_util::sync::CancellationToken::new(),
+                native_build_sequence: 0,
+                actor_nonce: 1,
+                native_timeouts: crate::actor::NativeTimeouts::PRODUCTION,
+                hosted_mcp_drop_ledger: crate::HostedMcpDropLedger::default(),
+            };
+            actor.bootstrap_native_history().await;
+
+            let unproved_codex = make_codex_raw("cmp_unproved", "compaction", "unproved-blob");
+            actor.replace_conversation(
+                vec![ConversationItem::user("u"), unproved_codex.clone()],
+                true,
+            );
+            actor.settle_native_rewrite_detailed().await.unwrap();
+
+            let a_gone = ConversationItem::assistant("already compacted away");
+            let cause = NativeContentLatchCause {
+                request: "req-no-snapshot".into(),
+                lease: 99,
+                turn: 5,
+                item_digests: [history_boundary(std::slice::from_ref(&a_gone))
+                    .unwrap()
+                    .digest]
+                .into_iter()
+                .collect(),
+                call_ids: Default::default(),
+            };
+            actor.fail_native_known_bad_with_cause(NativeUnavailable::Fidelity, false, Some(cause));
+            while event_rx.try_recv().is_ok() {}
+            let err = actor
+                .recover_native_history_after_manual_compact()
+                .await
+                .expect_err("Ruling 3: unprovable CodexRawInput order MUST fail closed");
+            assert_eq!(err, NativeUnavailable::Fidelity);
+            let mut saw_unknown = false;
+            while let Ok(ev) = event_rx.try_recv() {
+                if matches!(
+                    ev,
+                    ChatStateEvent::NativeHistoryRefused {
+                        site: "manual_compact_recover",
+                        branch: "cause_unknown",
+                        reason: Some(NativeUnavailable::Fidelity),
+                    }
+                ) {
+                    saw_unknown = true;
+                }
+            }
+            assert!(
+                saw_unknown,
+                "Ruling 3: unprovable CodexRawInput order refusal must emit cause_unknown"
+            );
+            worker.abort();
+        }
+    }
+
+    /// Formal N1 comprehensive actor-level test (`MCR2_scope_restart` + in-process reload):
+    /// Exercises durable persistence of content latches across:
+    /// (1) Restart (`bootstrap_native_history` on a fresh actor) with retained `Fidelity` cause ->
+    ///     stays latched, blocks manual `/compact` while retained, clears once compacted away.
+    /// (2) Restart after cause was compacted away & recovered -> boots clear.
+    /// (3) Restart after cause was compacted away WITHOUT recovering -> boots latched, then clears
+    ///     on the next verified manual `/compact`.
+    /// (4) Restart with an N2 masked relation latch (`StaleHistory` + unchecked response) ->
+    ///     survives restart and blocks until unchecked response is gone.
+    /// (5) In-process `reload_native_history_from_disk` and `reload_after_reject_timeout` ->
+    ///     never clear a persisted content latch (even when `unavailable_clearable == true`).
+    /// (6) Corrupt / unsupported persisted latch record -> fails closed as `Unknown`.
+    #[tokio::test]
+    async fn fleet_finding2_gaps3_n1_content_latch_restart_reload_and_edges() {
+        use crate::persistence::ChatPersistence;
+        use crate::persistence::native::{
+            NATIVE_CONTENT_LATCH_SCHEMA_VERSION, NativeContentLatchState,
+            NativePersistedContentLatch, history_boundary,
+        };
+        use xai_grok_sampling_types::conversation::native_search_history::*;
+
+        type LatchSlot = std::sync::Arc<
+            std::sync::Mutex<Result<Option<NativePersistedContentLatch>, NativeUnavailable>>,
+        >;
+
+        struct Gaps3LatchPersistence {
+            inner: FleetFifoPersistence,
+            latch_disk: LatchSlot,
+        }
+
+        impl ChatPersistence for Gaps3LatchPersistence {
+            fn persist_message(&mut self, item: &ConversationItem) {
+                self.inner.persist_message(item);
+            }
+            fn persist_working_directory_switch_and_ack(
+                &mut self,
+                item: &ConversationItem,
+            ) -> tokio::sync::oneshot::Receiver<Result<StrictAppendAck, crate::StrictAppendError>>
+            {
+                self.inner.persist_working_directory_switch_and_ack(item)
+            }
+            fn replace_history(&mut self, items: &[ConversationItem]) {
+                self.inner.replace_history(items);
+            }
+            fn replace_history_for_strip_and_ack(
+                &mut self,
+                items: &[ConversationItem],
+            ) -> tokio::sync::oneshot::Receiver<std::io::Result<()>> {
+                self.inner.replace_history_for_strip_and_ack(items)
+            }
+            fn flush(&mut self) {
+                self.inner.flush();
+            }
+            fn acked_history_rewrites(&self) -> bool {
+                self.inner.acked_history_rewrites()
+            }
+            fn read_native_history(
+                &mut self,
+            ) -> tokio::sync::oneshot::Receiver<
+                Result<crate::persistence::native::NativeRead, NativeUnavailable>,
+            > {
+                self.inner.read_native_history()
+            }
+            fn read_native_reconcile(
+                &mut self,
+            ) -> tokio::sync::oneshot::Receiver<
+                Result<crate::persistence::native::NativeReconcileRead, NativeUnavailable>,
+            > {
+                self.inner.read_native_reconcile()
+            }
+            fn persist_native_generation_and_ack(
+                &mut self,
+                write: crate::persistence::native::NativeWrite,
+            ) -> tokio::sync::oneshot::Receiver<
+                Result<crate::persistence::native::NativeAppendAck, NativeUnavailable>,
+            > {
+                self.inner.persist_native_generation_and_ack(write)
+            }
+            fn persist_native_checkpoint_and_ack(
+                &mut self,
+                write: crate::persistence::native::NativeWrite,
+                pending: crate::persistence::native::NativePendingProtection,
+            ) -> tokio::sync::oneshot::Receiver<
+                Result<crate::persistence::native::NativeAppendAck, NativeUnavailable>,
+            > {
+                self.inner.persist_native_checkpoint_and_ack(write, pending)
+            }
+            fn persist_native_rewrite_and_ack(
+                &mut self,
+                rewrite: crate::persistence::native::NativeHistoryRewrite,
+            ) -> tokio::sync::oneshot::Receiver<Result<(), NativeUnavailable>> {
+                self.inner.persist_native_rewrite_and_ack(rewrite)
+            }
+            fn read_native_content_latch(
+                &mut self,
+            ) -> tokio::sync::oneshot::Receiver<
+                Result<Option<NativePersistedContentLatch>, NativeUnavailable>,
+            > {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                let _ = tx.send(self.latch_disk.lock().unwrap().clone());
+                rx
+            }
+            fn persist_native_content_latch_and_ack(
+                &mut self,
+                latch: Option<NativePersistedContentLatch>,
+            ) -> tokio::sync::oneshot::Receiver<Result<(), NativeUnavailable>> {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                *self.latch_disk.lock().unwrap() = Ok(latch);
+                let _ = tx.send(Ok(()));
+                rx
+            }
+        }
+
+        let spawn_actor = |disk: KpbDisk,
+                           latch_disk: LatchSlot,
+                           initial_history: Vec<ConversationItem>| {
+            let (control, inner, worker) = FleetFifoControl::new(disk);
+            let persistence = Gaps3LatchPersistence { inner, latch_disk };
+            let (event_tx, event_rx) = mpsc::unbounded_channel();
+            let (_cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+            let actor = ChatStateActor {
+                state: super::state::ChatState::new(initial_history, kpih_messages_config()),
+                pruning_config: Default::default(),
+                persistence: Box::new(persistence),
+                cmd_rx,
+                event_tx,
+                cancellation_token: tokio_util::sync::CancellationToken::new(),
+                native_build_sequence: 0,
+                actor_nonce: 1,
+                native_timeouts: crate::actor::NativeTimeouts::PRODUCTION,
+                hosted_mcp_drop_ledger: crate::HostedMcpDropLedger::default(),
+            };
+            (actor, control, event_rx, worker)
+        };
+
+        // (1) + (2): Restart with retained Fidelity cause + restart after compacted & recovered.
+        {
+            let disk = KpbDisk::default();
+            let latch_disk: LatchSlot = std::sync::Arc::new(std::sync::Mutex::new(Ok(None)));
+            let u_bad = ConversationItem::user("n1 actor bad turn");
+            let a_bad = ConversationItem::assistant("n1 actor bad response");
+
+            // Actor 1: latch Fidelity on capture_build, push a_bad to disk, drop actor.
+            {
+                let (mut actor, _control, _ev, worker) =
+                    spawn_actor(disk.clone(), latch_disk.clone(), Vec::new());
+                actor.bootstrap_native_history().await;
+                actor.push_user_message(u_bad.clone());
+                let lease = actor
+                    .begin_native_capture(
+                        "mock".into(),
+                        "fleet-n1-req1".into(),
+                        1,
+                        None,
+                        crate::persistence::native::NativePrimaryPublication::Deferred,
+                    )
+                    .unwrap();
+                let mut bad_attempt = (*s3l_attempt(
+                    S3lProfile::Observed,
+                    1,
+                    "end_turn",
+                    vec![s3l_json!({"type": "text", "text": "n1 actor bad response"})],
+                ))
+                .clone();
+                bad_attempt.view_digests = vec![
+                    history_boundary(std::slice::from_ref(&a_bad))
+                        .unwrap()
+                        .digest,
+                ];
+                bad_attempt.blocks[0].raw = "{invalid-json-n1-actor".into();
+                assert_eq!(
+                    actor
+                        .append_native_evidence(
+                            lease.request().to_owned(),
+                            lease.clone(),
+                            NativeEvidenceEvent::Attempt(std::sync::Arc::new(bad_attempt)),
+                        )
+                        .await,
+                    Err(NativeUnavailable::Fidelity)
+                );
+                actor
+                    .append_native_evidence(
+                        lease.request().to_owned(),
+                        lease.clone(),
+                        NativeEvidenceEvent::End,
+                    )
+                    .await
+                    .unwrap();
+                actor.push_model_output(a_bad.clone());
+                // Ensure FIFO worker processed PersistMessage writes before drop.
+                actor.settle_native_rewrite_detailed().await.ok();
+                assert!(
+                    latch_disk.lock().unwrap().as_ref().unwrap().is_some(),
+                    "N1: content latch MUST be persisted durably at capture_build latch time"
+                );
+                worker.abort();
+            }
+
+            // Actor 2 (restart): rebuild from the same disk history & latch sidecar.
+            let persisted_history = disk.history.lock().unwrap().clone();
+            {
+                let (mut actor, _control, _ev, worker) =
+                    spawn_actor(disk.clone(), latch_disk.clone(), persisted_history);
+                actor.bootstrap_native_history().await;
+                assert_eq!(
+                    actor.state.native.unavailable,
+                    Some(NativeUnavailable::Fidelity),
+                    "N1: restarted actor MUST restore Fidelity content latch"
+                );
+                assert!(!actor.state.native.unavailable_clearable);
+                assert_eq!(
+                    actor.read_native_history_result().err(),
+                    Some(NativeUnavailable::Fidelity)
+                );
+                // Manual /compact while a_bad is still retained -> MUST refuse.
+                actor.replace_conversation(
+                    vec![ConversationItem::user("[compacted keep bad]"), a_bad.clone()],
+                    true,
+                );
+                actor.settle_native_rewrite_detailed().await.unwrap();
+                assert_eq!(
+                    actor.recover_native_history_after_manual_compact().await,
+                    Err(NativeUnavailable::Fidelity)
+                );
+                // In-process reload MUST keep the latch intact.
+                let _ = actor.reload_native_history_from_disk().await;
+                assert_eq!(
+                    actor.state.native.unavailable,
+                    Some(NativeUnavailable::Fidelity)
+                );
+                // Compact a_bad away -> recover clears both memory and durable latch.
+                actor.replace_conversation(
+                    vec![ConversationItem::user("[compacted all away]")],
+                    true,
+                );
+                actor.settle_native_rewrite_detailed().await.unwrap();
+                assert_eq!(
+                    actor.recover_native_history_after_manual_compact().await,
+                    Ok(Some(NativeUnavailable::Fidelity))
+                );
+                assert_eq!(actor.state.native.unavailable, None);
+                assert!(
+                    latch_disk.lock().unwrap().as_ref().unwrap().is_none(),
+                    "N1: manual compact clear MUST remove durable content latch"
+                );
+                worker.abort();
+            }
+
+            // Actor 3 (restart after compacted away & recovered): boots clear.
+            let persisted_history = disk.history.lock().unwrap().clone();
+            {
+                let (mut actor, _control, _ev, worker) =
+                    spawn_actor(disk.clone(), latch_disk.clone(), persisted_history);
+                actor.bootstrap_native_history().await;
+                assert_eq!(actor.state.native.unavailable, None);
+                assert!(actor.read_native_history_result().is_ok());
+                worker.abort();
+            }
+        }
+
+        // (3): Cause compacted away BEFORE restart without running recover -> boots latched,
+        //      then clears cleanly on the next verified manual `/compact`.
+        {
+            let disk = KpbDisk::default();
+            let latch_disk: LatchSlot = std::sync::Arc::new(std::sync::Mutex::new(Ok(None)));
+            let a_bad = ConversationItem::assistant("n1 compact before restart");
+            {
+                let (mut actor, _control, _ev, worker) =
+                    spawn_actor(disk.clone(), latch_disk.clone(), Vec::new());
+                actor.bootstrap_native_history().await;
+                actor.push_user_message(ConversationItem::user("u"));
+                let lease = actor
+                    .begin_native_capture(
+                        "mock".into(),
+                        "fleet-n1-req3".into(),
+                        1,
+                        None,
+                        crate::persistence::native::NativePrimaryPublication::Deferred,
+                    )
+                    .unwrap();
+                let mut bad_attempt = (*s3l_attempt(
+                    S3lProfile::Observed,
+                    1,
+                    "end_turn",
+                    vec![s3l_json!({"type": "text", "text": "n1 compact before restart"})],
+                ))
+                .clone();
+                bad_attempt.view_digests = vec![
+                    history_boundary(std::slice::from_ref(&a_bad))
+                        .unwrap()
+                        .digest,
+                ];
+                bad_attempt.blocks[0].raw = "{invalid-json-n1-3".into();
+                assert_eq!(
+                    actor
+                        .append_native_evidence(
+                            lease.request().to_owned(),
+                            lease.clone(),
+                            NativeEvidenceEvent::Attempt(std::sync::Arc::new(bad_attempt)),
+                        )
+                        .await,
+                    Err(NativeUnavailable::Fidelity)
+                );
+                actor
+                    .append_native_evidence(
+                        lease.request().to_owned(),
+                        lease.clone(),
+                        NativeEvidenceEvent::End,
+                    )
+                    .await
+                    .unwrap();
+                actor.push_model_output(a_bad);
+                // Compact away BEFORE restart, WITHOUT calling recover.
+                actor.replace_conversation(
+                    vec![ConversationItem::user("[compacted pre-restart]")],
+                    true,
+                );
+                actor.settle_native_rewrite_detailed().await.unwrap();
+                worker.abort();
+            }
+            let persisted_history = disk.history.lock().unwrap().clone();
+            {
+                let (mut actor, _control, _ev, worker) =
+                    spawn_actor(disk.clone(), latch_disk.clone(), persisted_history);
+                actor.bootstrap_native_history().await;
+                assert_eq!(
+                    actor.state.native.unavailable,
+                    Some(NativeUnavailable::Fidelity)
+                );
+                // Next verified manual `/compact` recovery sees cause is absent and clears!
+                assert_eq!(
+                    actor.recover_native_history_after_manual_compact().await,
+                    Ok(Some(NativeUnavailable::Fidelity))
+                );
+                assert_eq!(actor.state.native.unavailable, None);
+                worker.abort();
+            }
+        }
+
+        // (5) In-process `reload_after_reject_timeout` with clearable `Indeterminate` MUST adopt
+        //     a persisted content latch on disk and NEVER clear it automatically.
+        {
+            let disk = KpbDisk::default();
+            let a_bad = ConversationItem::assistant("n1 in-process reload bad");
+            let persisted = NativePersistedContentLatch {
+                schema_version: NATIVE_CONTENT_LATCH_SCHEMA_VERSION,
+                lineage: Some("mock".into()),
+                reason: NativeUnavailable::InvalidReference,
+                state: NativeContentLatchState::Causes(vec![
+                    crate::persistence::native::NativeContentLatchCause {
+                        request: "fleet-n1-reload".into(),
+                        lease: 1,
+                        turn: 1,
+                        item_digests: [history_boundary(std::slice::from_ref(&a_bad))
+                            .unwrap()
+                            .digest]
+                        .into_iter()
+                        .collect(),
+                        call_ids: Default::default(),
+                    },
+                ]),
+                prior_codex_digests: Vec::new(),
+            };
+            let latch_disk: LatchSlot =
+                std::sync::Arc::new(std::sync::Mutex::new(Ok(Some(persisted))));
+            let (mut actor, _control, _ev, worker) =
+                spawn_actor(disk.clone(), latch_disk.clone(), vec![a_bad]);
+            actor.state.native.lineage = Some("mock".into());
+            actor.fail_native_io(NativeUnavailable::Indeterminate, true);
+            assert!(actor.state.native.unavailable_clearable);
+            actor.reload_after_reject_timeout().await;
+            assert_eq!(
+                actor.state.native.unavailable,
+                Some(NativeUnavailable::InvalidReference),
+                "N1: reload_after_reject_timeout MUST adopt persisted content latch and not auto-clear"
+            );
+            assert!(!actor.state.native.unavailable_clearable);
+            worker.abort();
+        }
+
+        // (6) Corrupt / unsupported persisted latch fails closed as `Unknown` on restart.
+        {
+            let disk = KpbDisk::default();
+            let bad_version = NativePersistedContentLatch {
+                schema_version: NATIVE_CONTENT_LATCH_SCHEMA_VERSION + 99,
+                lineage: Some("mock".into()),
+                reason: NativeUnavailable::Fidelity,
+                state: NativeContentLatchState::Unknown,
+                prior_codex_digests: Vec::new(),
+            };
+            let latch_disk: LatchSlot =
+                std::sync::Arc::new(std::sync::Mutex::new(Ok(Some(bad_version))));
+            let (mut actor, _control, _ev, worker) =
+                spawn_actor(disk.clone(), latch_disk.clone(), Vec::new());
+            actor.bootstrap_native_history().await;
+            assert_eq!(
+                actor.state.native.unavailable,
+                Some(NativeUnavailable::UnsupportedVersion)
+            );
+            assert_eq!(
+                actor.state.native.content_latch,
+                NativeContentLatchState::Unknown
+            );
+            worker.abort();
+        }
+        {
+            let disk = KpbDisk::default();
+            let latch_disk: LatchSlot = std::sync::Arc::new(std::sync::Mutex::new(Err(
+                NativeUnavailable::InvalidReference,
+            )));
+            let (mut actor, _control, _ev, worker) =
+                spawn_actor(disk.clone(), latch_disk.clone(), Vec::new());
+            actor.bootstrap_native_history().await;
+            assert_eq!(
+                actor.state.native.unavailable,
+                Some(NativeUnavailable::InvalidReference)
+            );
+            assert_eq!(
+                actor.state.native.content_latch,
+                NativeContentLatchState::Unknown
+            );
+            worker.abort();
+        }
+    }
+
+    /// Adversarial review N2 test: a pre-issued capture lease that receives an admitted response
+    /// while a `DiskRelation` latch (`Persistence`, `content_latch == None`) is already active
+    /// refuses before `append_with_publication` ever checks response content. That unchecked
+    /// response MUST still be recorded as a content cause so manual `/compact` cannot clear while
+    /// it remains retained, and clears once compacted away.
+    #[tokio::test]
+    async fn fleet_finding2_gaps3_review_n2_pre_issued_lease_under_disk_latch_blocks_until_compacted()
+    {
+        use crate::events::ChatStateEvent;
+        use crate::persistence::native::history_boundary;
+        use xai_grok_sampling_types::conversation::native_search_history::*;
+
+        let disk = KpbDisk::default();
+        let (_control, persistence, worker) = FleetFifoControl::new(disk.clone());
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        let (_cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let mut actor = ChatStateActor {
+            state: super::state::ChatState::new(Vec::new(), kpih_messages_config()),
+            pruning_config: Default::default(),
+            persistence: Box::new(persistence),
+            cmd_rx,
+            event_tx,
+            cancellation_token: tokio_util::sync::CancellationToken::new(),
+            native_build_sequence: 0,
+            actor_nonce: 1,
+            native_timeouts: crate::actor::NativeTimeouts::PRODUCTION,
+            hosted_mcp_drop_ledger: crate::HostedMcpDropLedger::default(),
+        };
+        actor.bootstrap_native_history().await;
+
+        let u1 = ConversationItem::user("pre-issued lease user turn");
+        let a1_unchecked = ConversationItem::assistant("pre-issued lease unchecked response");
+        actor.push_user_message(u1.clone());
+        let lease = actor
+            .begin_native_capture(
+                "mock".into(),
+                "fleet-n2-pre-issued".into(),
+                1,
+                None,
+                crate::persistence::native::NativePrimaryPublication::Deferred,
+            )
+            .unwrap();
+
+        // While the lease is open, a DiskRelation latch (`Persistence`, content_latch == None) fires.
+        actor.fail_native_known_bad(NativeUnavailable::Persistence, false);
+        assert_eq!(
+            actor.state.native.unavailable,
+            Some(NativeUnavailable::Persistence)
+        );
+        assert_eq!(
+            actor.state.native.content_latch,
+            crate::persistence::native::NativeContentLatchState::None
+        );
+
+        // Now the admitted response arrives for the pre-issued lease with malformed content.
+        let mut attempt = (*s3l_attempt(
+            S3lProfile::Observed,
+            1,
+            "end_turn",
+            vec![s3l_json!({"type": "text", "text": "pre-issued lease unchecked response"})],
+        ))
+        .clone();
+        attempt.blocks[0].raw = "{pre-issued-invalid-json".into();
+        attempt.view_digests = vec![
+            history_boundary(std::slice::from_ref(&a1_unchecked))
+                .unwrap()
+                .digest,
+        ];
+        let err = actor
+            .append_native_evidence(
+                lease.request().to_owned(),
+                lease.clone(),
+                NativeEvidenceEvent::Attempt(std::sync::Arc::new(attempt)),
+            )
+            .await
+            .expect_err("pre-issued lease under DiskRelation latch must refuse");
+        assert_eq!(err, NativeUnavailable::Persistence);
+        actor
+            .append_native_evidence(
+                lease.request().to_owned(),
+                lease.clone(),
+                NativeEvidenceEvent::End,
+            )
+            .await
+            .unwrap();
+        // Ordinary response items still enter history.
+        actor.push_model_output(a1_unchecked.clone());
+        while event_rx.try_recv().is_ok() {}
+
+        // Manual compact keeping `a1_unchecked` in recent window -> MUST NOT clear!
+        actor.replace_conversation(
+            vec![
+                ConversationItem::user("[compacted prefix]"),
+                u1.clone(),
+                a1_unchecked.clone(),
+            ],
+            true,
+        );
+        actor.settle_native_rewrite_detailed().await.unwrap();
+        let rec_err = actor
+            .recover_native_history_after_manual_compact()
+            .await
+            .expect_err(
+                "N2 review: pre-issued lease unchecked response MUST block clearing while retained",
+            );
+        assert_eq!(rec_err, NativeUnavailable::Persistence);
+        assert_eq!(
+            actor.state.native.unavailable,
+            Some(NativeUnavailable::Persistence)
+        );
+        let mut saw_retained = false;
+        while let Ok(ev) = event_rx.try_recv() {
+            if let ChatStateEvent::NativeHistoryRefused {
+                site: "manual_compact_recover",
+                branch: "cause_retained",
+                reason: Some(NativeUnavailable::Persistence),
+            } = ev
+            {
+                saw_retained = true;
+            }
+        }
+        assert!(
+            saw_retained,
+            "N2 review: refusal must emit cause_retained metadata event"
+        );
+
+        // Once `a1_unchecked` is compacted away, manual recovery clears cleanly.
+        actor.replace_conversation(vec![ConversationItem::user("[compacted all]")], true);
+        actor.settle_native_rewrite_detailed().await.unwrap();
+        let cleared = actor
+            .recover_native_history_after_manual_compact()
+            .await
+            .expect("N2 review: recovery must clear once unchecked response is compacted away");
+        assert_eq!(cleared, Some(NativeUnavailable::Persistence));
+        assert_eq!(actor.state.native.unavailable, None);
+        worker.abort();
+    }
+
+    /// Adversarial review N1 + Ruling 3 edge cases:
+    /// (1) Transient `Indeterminate` read error on `read_native_content_latch()` during
+    ///     `reload_after_reject_timeout` must NOT clobber `reload_after_reject = true`, must NOT
+    ///     clear `unavailable`, and must NOT permanently brick a clean session into `Unknown` once
+    ///     a subsequent reload reads `Ok(None)`.
+    /// (2) `persist_native_content_latch_if_needed` hitting `Err(Capacity)` must fail closed by
+    ///     promoting to `Unknown` and retrying durable persistence so restart stays latched.
+    /// (3) `persist_native_content_latch_and_ack(None)` failing during manual compact recovery must
+    ///     leave the in-memory latch set.
+    /// (4) `record_prior_codex_digests_for_cause` `None` is monotonic (cannot be widened by a later
+    ///     `Some`), duplicate persisted prior keys intersect, and empty `lineage: Some("")` fails
+    ///     closed as `Unknown`.
+    #[tokio::test]
+    async fn fleet_finding2_gaps3_review_n1_reload_timeout_capacity_clear_fail_and_prior_monotonic()
+    {
+        use crate::persistence::ChatPersistence;
+        use crate::persistence::native::{
+            NATIVE_CONTENT_LATCH_SCHEMA_VERSION, NativeContentLatchCause, NativeContentLatchState,
+            NativePersistedContentLatch, NativePersistedPriorCodexDigests, history_boundary,
+        };
+        use xai_grok_sampling_types::conversation::native_search_history::*;
+
+        struct ReviewLatchDisk {
+            read_result: Result<Option<NativePersistedContentLatch>, NativeUnavailable>,
+            write_err: Option<NativeUnavailable>,
+            clear_err: Option<NativeUnavailable>,
+            fail_capacity_once_for_causes: bool,
+            stored: Option<NativePersistedContentLatch>,
+        }
+
+        struct ReviewLatchPersistence {
+            inner: FleetFifoPersistence,
+            slot: std::sync::Arc<std::sync::Mutex<ReviewLatchDisk>>,
+        }
+
+        impl ChatPersistence for ReviewLatchPersistence {
+            fn persist_message(&mut self, item: &ConversationItem) {
+                self.inner.persist_message(item);
+            }
+            fn persist_working_directory_switch_and_ack(
+                &mut self,
+                item: &ConversationItem,
+            ) -> tokio::sync::oneshot::Receiver<Result<StrictAppendAck, crate::StrictAppendError>>
+            {
+                self.inner.persist_working_directory_switch_and_ack(item)
+            }
+            fn replace_history(&mut self, items: &[ConversationItem]) {
+                self.inner.replace_history(items);
+            }
+            fn replace_history_for_strip_and_ack(
+                &mut self,
+                items: &[ConversationItem],
+            ) -> tokio::sync::oneshot::Receiver<std::io::Result<()>> {
+                self.inner.replace_history_for_strip_and_ack(items)
+            }
+            fn flush(&mut self) {
+                self.inner.flush();
+            }
+            fn acked_history_rewrites(&self) -> bool {
+                self.inner.acked_history_rewrites()
+            }
+            fn read_native_history(
+                &mut self,
+            ) -> tokio::sync::oneshot::Receiver<
+                Result<crate::persistence::native::NativeRead, NativeUnavailable>,
+            > {
+                self.inner.read_native_history()
+            }
+            fn read_native_reconcile(
+                &mut self,
+            ) -> tokio::sync::oneshot::Receiver<
+                Result<crate::persistence::native::NativeReconcileRead, NativeUnavailable>,
+            > {
+                self.inner.read_native_reconcile()
+            }
+            fn persist_native_generation_and_ack(
+                &mut self,
+                write: crate::persistence::native::NativeWrite,
+            ) -> tokio::sync::oneshot::Receiver<
+                Result<crate::persistence::native::NativeAppendAck, NativeUnavailable>,
+            > {
+                self.inner.persist_native_generation_and_ack(write)
+            }
+            fn persist_native_checkpoint_and_ack(
+                &mut self,
+                write: crate::persistence::native::NativeWrite,
+                pending: crate::persistence::native::NativePendingProtection,
+            ) -> tokio::sync::oneshot::Receiver<
+                Result<crate::persistence::native::NativeAppendAck, NativeUnavailable>,
+            > {
+                self.inner.persist_native_checkpoint_and_ack(write, pending)
+            }
+            fn persist_native_projection_and_ack(
+                &mut self,
+                write: crate::persistence::native::NativeProjectionWrite,
+            ) -> tokio::sync::oneshot::Receiver<Result<NativeCompoundAck, NativeUnavailable>> {
+                self.inner.persist_native_projection_and_ack(write)
+            }
+            fn persist_native_rewrite_and_ack(
+                &mut self,
+                rewrite: crate::persistence::native::NativeHistoryRewrite,
+            ) -> tokio::sync::oneshot::Receiver<Result<(), NativeUnavailable>> {
+                self.inner.persist_native_rewrite_and_ack(rewrite)
+            }
+            fn read_native_content_latch(
+                &mut self,
+            ) -> tokio::sync::oneshot::Receiver<
+                Result<Option<NativePersistedContentLatch>, NativeUnavailable>,
+            > {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                let res = self.slot.lock().unwrap().read_result.clone();
+                let _ = tx.send(res);
+                rx
+            }
+            fn persist_native_content_latch_and_ack(
+                &mut self,
+                latch: Option<NativePersistedContentLatch>,
+            ) -> tokio::sync::oneshot::Receiver<Result<(), NativeUnavailable>> {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                let mut g = self.slot.lock().unwrap();
+                match latch {
+                    Some(l) => {
+                        if g.fail_capacity_once_for_causes
+                            && matches!(l.state, NativeContentLatchState::Causes(_))
+                        {
+                            let _ = tx.send(Err(NativeUnavailable::Capacity));
+                        } else if let Some(err) = g.write_err {
+                            let _ = tx.send(Err(err));
+                        } else {
+                            g.stored = Some(l.clone());
+                            g.read_result = Ok(Some(l));
+                            let _ = tx.send(Ok(()));
+                        }
+                    }
+                    None => {
+                        if let Some(err) = g.clear_err {
+                            let _ = tx.send(Err(err));
+                        } else {
+                            g.stored = None;
+                            g.read_result = Ok(None);
+                            let _ = tx.send(Ok(()));
+                        }
+                    }
+                }
+                rx
+            }
+        }
+
+        let make_actor = |disk: KpbDisk, slot: std::sync::Arc<std::sync::Mutex<ReviewLatchDisk>>| {
+            let (_control, inner, worker) = FleetFifoControl::new(disk);
+            let (event_tx, _event_rx) = mpsc::unbounded_channel();
+            let (_cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+            let actor = ChatStateActor {
+                state: super::state::ChatState::new(Vec::new(), kpih_messages_config()),
+                pruning_config: Default::default(),
+                persistence: Box::new(ReviewLatchPersistence { inner, slot }),
+                cmd_rx,
+                event_tx,
+                cancellation_token: tokio_util::sync::CancellationToken::new(),
+                native_build_sequence: 0,
+                actor_nonce: 1,
+                native_timeouts: crate::actor::NativeTimeouts::PRODUCTION,
+                hosted_mcp_drop_ledger: crate::HostedMcpDropLedger::default(),
+            };
+            (actor, worker)
+        };
+
+        // (1) Transient `Indeterminate` timeout reading content latch during `reload_after_reject_timeout`
+        //     must keep `reload_after_reject == true`, must NOT clear `unavailable`, and must recover
+        //     automatically once the next reload reads `Ok(None)`.
+        {
+            let disk = KpbDisk::default();
+            let slot = std::sync::Arc::new(std::sync::Mutex::new(ReviewLatchDisk {
+                read_result: Ok(None),
+                write_err: None,
+                clear_err: None,
+                fail_capacity_once_for_causes: false,
+                stored: None,
+            }));
+            let (mut actor, worker) = make_actor(disk, slot.clone());
+            actor.bootstrap_native_history().await;
+            assert_eq!(actor.state.native.unavailable, None);
+
+            // Simulate clearable Indeterminate latch + reload_after_reject, and make latch read fail transiently.
+            actor.fail_native_io(NativeUnavailable::Indeterminate, true);
+            slot.lock().unwrap().read_result = Err(NativeUnavailable::Indeterminate);
+
+            actor.reload_after_reject_timeout().await;
+            assert!(
+                actor.state.native.reload_after_reject,
+                "N1 review: transient Indeterminate latch read MUST keep reload_after_reject = true"
+            );
+            assert_eq!(
+                actor.state.native.unavailable,
+                Some(NativeUnavailable::Indeterminate),
+                "N1 review: transient Indeterminate latch read MUST NOT clear unavailable"
+            );
+            assert!(
+                actor.state.native.unavailable_clearable,
+                "N1 review: transient Indeterminate latch read must stay clearable on clean retry"
+            );
+            assert_eq!(
+                actor.state.native.content_latch,
+                NativeContentLatchState::None,
+                "N1 review: transient Indeterminate latch read must not permanently brick content_latch to Unknown"
+            );
+
+            // Next reload succeeds with Ok(None) -> automatic recovery clears Indeterminate cleanly.
+            slot.lock().unwrap().read_result = Ok(None);
+            actor.reload_after_reject_timeout().await;
+            assert!(!actor.state.native.reload_after_reject);
+            assert_eq!(actor.state.native.unavailable, None);
+            worker.abort();
+        }
+
+        // (2) `persist_native_content_latch_if_needed` hitting `Capacity` promotes to `Unknown`
+        //     and retries persisting durably so restart does not boot unlatched.
+        {
+            let disk = KpbDisk::default();
+            let slot = std::sync::Arc::new(std::sync::Mutex::new(ReviewLatchDisk {
+                read_result: Ok(None),
+                write_err: None,
+                clear_err: None,
+                fail_capacity_once_for_causes: true,
+                stored: None,
+            }));
+            let (mut actor, worker) = make_actor(disk, slot.clone());
+            actor.bootstrap_native_history().await;
+            let a = ConversationItem::assistant("oversized cause payload");
+            let cause = NativeContentLatchCause {
+                request: "req-cap".into(),
+                lease: 1,
+                turn: 1,
+                item_digests: [history_boundary(std::slice::from_ref(&a)).unwrap().digest]
+                    .into_iter()
+                    .collect(),
+                call_ids: Default::default(),
+            };
+            actor.fail_native_known_bad_with_cause(NativeUnavailable::Fidelity, false, Some(cause));
+            actor
+                .persist_native_content_latch_if_needed("test_cap")
+                .await;
+            assert_eq!(
+                actor.state.native.content_latch,
+                NativeContentLatchState::Unknown,
+                "N1 review: Capacity persist failure must promote content_latch to Unknown"
+            );
+            let stored = slot
+                .lock()
+                .unwrap()
+                .stored
+                .clone()
+                .expect("N1 review: Unknown fallback MUST be persisted durably on disk");
+            assert_eq!(stored.state, NativeContentLatchState::Unknown);
+            assert!(!actor.state.native.persisted_content_latch_dirty);
+            worker.abort();
+        }
+
+        // (3) Disk delete error during manual compact recovery leaves in-memory latch set.
+        {
+            let disk = KpbDisk::default();
+            let slot = std::sync::Arc::new(std::sync::Mutex::new(ReviewLatchDisk {
+                read_result: Ok(None),
+                write_err: None,
+                clear_err: Some(NativeUnavailable::Persistence),
+                fail_capacity_once_for_causes: false,
+                stored: None,
+            }));
+            let (mut actor, worker) = make_actor(disk, slot.clone());
+            actor.bootstrap_native_history().await;
+            let a = ConversationItem::assistant("compacted cause");
+            let cause = NativeContentLatchCause {
+                request: "req-clear-fail".into(),
+                lease: 1,
+                turn: 1,
+                item_digests: [history_boundary(std::slice::from_ref(&a)).unwrap().digest]
+                    .into_iter()
+                    .collect(),
+                call_ids: Default::default(),
+            };
+            actor.fail_native_known_bad_with_cause(NativeUnavailable::Fidelity, false, Some(cause));
+            actor
+                .persist_native_content_latch_if_needed("test_clear_fail")
+                .await;
+            actor.replace_conversation(vec![ConversationItem::user("[compacted]")], true);
+            actor.settle_native_rewrite_detailed().await.unwrap();
+            let err = actor
+                .recover_native_history_after_manual_compact()
+                .await
+                .expect_err("N1 review: disk clear failure MUST refuse recovery");
+            assert_eq!(err, NativeUnavailable::Persistence);
+            assert_eq!(
+                actor.state.native.unavailable,
+                Some(NativeUnavailable::Fidelity),
+                "N1 review: in-memory latch must stay set when disk clear fails"
+            );
+            worker.abort();
+        }
+
+        // (4) Prior codex monotonicity (`None` cannot be widened by `Some`), duplicate persisted
+        //     prior keys intersect, and empty `lineage: Some("")` fails closed as `Unknown`.
+        {
+            let disk = KpbDisk::default();
+            let slot = std::sync::Arc::new(std::sync::Mutex::new(ReviewLatchDisk {
+                read_result: Ok(None),
+                write_err: None,
+                clear_err: None,
+                fail_capacity_once_for_causes: false,
+                stored: None,
+            }));
+            let (mut actor, worker) = make_actor(disk.clone(), slot.clone());
+            actor.bootstrap_native_history().await;
+
+            let codex = ConversationItem::BackendToolCall(
+                xai_grok_sampling_types::BackendToolCallItem {
+                    kind: xai_grok_sampling_types::BackendToolKind::CodexRawInput(
+                        xai_grok_sampling_types::CodexRawInputItem {
+                            id: "cmp_mono".into(),
+                            raw: s3l_json!({"type": "compaction", "encrypted_content": "blob"}),
+                            cross_provider_fallback: None,
+                            mint_tag: None,
+                        },
+                    ),
+                },
+            );
+            let codex_digest = history_boundary(std::slice::from_ref(&codex))
+                .unwrap()
+                .digest;
+            let a = ConversationItem::assistant("mono cause");
+            let cause = NativeContentLatchCause {
+                request: "req-mono".into(),
+                lease: 1,
+                turn: 1,
+                item_digests: [history_boundary(std::slice::from_ref(&a)).unwrap().digest]
+                    .into_iter()
+                    .collect(),
+                call_ids: Default::default(),
+            };
+            // First record with `None` (unprovable order), then same key with `Some({codex_digest})`.
+            actor.fail_native_known_bad_with_options(
+                NativeUnavailable::Fidelity,
+                false,
+                Some(cause.clone()),
+                false,
+                None,
+                false,
+            );
+            actor.fail_native_known_bad_with_options(
+                NativeUnavailable::Fidelity,
+                false,
+                Some(cause.clone()),
+                false,
+                Some([codex_digest.clone()].into_iter().collect()),
+                false,
+            );
+            actor.state.conversation = vec![ConversationItem::user("u"), codex.clone()];
+            assert_eq!(
+                actor.check_content_latch_causes_cleared(None),
+                Err("cause_unknown"),
+                "Ruling 3 review: None prior set must stay monotonic and refuse widening to Some"
+            );
+            worker.abort();
+
+            // Duplicate persisted prior_codex_digests keys must intersect (not overwrite).
+            let dup_persisted = NativePersistedContentLatch {
+                schema_version: NATIVE_CONTENT_LATCH_SCHEMA_VERSION,
+                lineage: Some("mock".into()),
+                reason: NativeUnavailable::Fidelity,
+                state: NativeContentLatchState::Causes(vec![cause.clone()]),
+                prior_codex_digests: vec![
+                    NativePersistedPriorCodexDigests {
+                        request: "req-mono".into(),
+                        lease: 1,
+                        turn: 1,
+                        digests: Default::default(),
+                    },
+                    NativePersistedPriorCodexDigests {
+                        request: "req-mono".into(),
+                        lease: 1,
+                        turn: 1,
+                        digests: [codex_digest.clone()].into_iter().collect(),
+                    },
+                ],
+            };
+            slot.lock().unwrap().read_result = Ok(Some(dup_persisted));
+            let (mut actor2, worker2) = make_actor(disk.clone(), slot.clone());
+            actor2.bootstrap_native_history().await;
+            actor2.state.conversation = vec![ConversationItem::user("u"), codex];
+            assert_eq!(
+                actor2.check_content_latch_causes_cleared(None),
+                Err("cause_unknown"),
+                "Ruling 3 review: duplicate persisted prior_codex_digests must intersect, not overwrite"
+            );
+            worker2.abort();
+
+            // Empty persisted lineage `Some("")` must fail closed as `Unknown`.
+            let empty_lineage = NativePersistedContentLatch {
+                schema_version: NATIVE_CONTENT_LATCH_SCHEMA_VERSION,
+                lineage: Some(String::new()),
+                reason: NativeUnavailable::Fidelity,
+                state: NativeContentLatchState::Causes(vec![cause]),
+                prior_codex_digests: Vec::new(),
+            };
+            slot.lock().unwrap().read_result = Ok(Some(empty_lineage));
+            let (mut actor3, worker3) = make_actor(disk, slot);
+            actor3.bootstrap_native_history().await;
+            assert_eq!(
+                actor3.state.native.content_latch,
+                NativeContentLatchState::Unknown,
+                "N1 review: empty lineage Some(\"\") must fail closed as Unknown"
+            );
+            worker3.abort();
+        }
+    }
+
+    struct Gaps4LatchDisk {
+        read_err: Option<xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable>,
+        write_err: Option<xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable>,
+        clear_err: Option<xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable>,
+        stored: Option<crate::persistence::native::NativePersistedContentLatch>,
+        clear_calls: usize,
+    }
+
+    impl Default for Gaps4LatchDisk {
+        fn default() -> Self {
+            Self {
+                read_err: None,
+                write_err: None,
+                clear_err: None,
+                stored: None,
+                clear_calls: 0,
+            }
+        }
+    }
+
+    struct Gaps4LatchPersistence {
+        inner: FleetFifoPersistence,
+        latch: std::sync::Arc<std::sync::Mutex<Gaps4LatchDisk>>,
+        acked_override: Option<bool>,
+    }
+
+    impl crate::persistence::ChatPersistence for Gaps4LatchPersistence {
+        fn persist_message(&mut self, item: &ConversationItem) {
+            self.inner.persist_message(item);
+        }
+        fn persist_working_directory_switch_and_ack(
+            &mut self,
+            item: &ConversationItem,
+        ) -> tokio::sync::oneshot::Receiver<Result<StrictAppendAck, crate::StrictAppendError>>
+        {
+            self.inner.persist_working_directory_switch_and_ack(item)
+        }
+        fn replace_history(&mut self, items: &[ConversationItem]) {
+            self.inner.replace_history(items);
+        }
+        fn replace_history_for_strip_and_ack(
+            &mut self,
+            items: &[ConversationItem],
+        ) -> tokio::sync::oneshot::Receiver<std::io::Result<()>> {
+            self.inner.replace_history_for_strip_and_ack(items)
+        }
+        fn flush(&mut self) {
+            self.inner.flush();
+        }
+        fn acked_history_rewrites(&self) -> bool {
+            self.acked_override
+                .unwrap_or_else(|| self.inner.acked_history_rewrites())
+        }
+        fn read_native_history(
+            &mut self,
+        ) -> tokio::sync::oneshot::Receiver<
+            Result<
+                crate::persistence::native::NativeRead,
+                xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+            >,
+        > {
+            self.inner.read_native_history()
+        }
+        fn read_native_reconcile(
+            &mut self,
+        ) -> tokio::sync::oneshot::Receiver<
+            Result<
+                crate::persistence::native::NativeReconcileRead,
+                xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+            >,
+        > {
+            self.inner.read_native_reconcile()
+        }
+        fn persist_native_rewrite_and_ack(
+            &mut self,
+            rewrite: crate::persistence::native::NativeHistoryRewrite,
+        ) -> tokio::sync::oneshot::Receiver<
+            Result<
+                (),
+                xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+            >,
+        > {
+            self.inner.persist_native_rewrite_and_ack(rewrite)
+        }
+        fn persist_native_generation_and_ack(
+            &mut self,
+            write: crate::persistence::native::NativeWrite,
+        ) -> tokio::sync::oneshot::Receiver<
+            Result<
+                crate::persistence::native::NativeAppendAck,
+                xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+            >,
+        > {
+            self.inner.persist_native_generation_and_ack(write)
+        }
+        fn persist_native_checkpoint_and_ack(
+            &mut self,
+            write: crate::persistence::native::NativeWrite,
+            pending: crate::persistence::native::NativePendingProtection,
+        ) -> tokio::sync::oneshot::Receiver<
+            Result<
+                crate::persistence::native::NativeAppendAck,
+                xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+            >,
+        > {
+            self.inner.persist_native_checkpoint_and_ack(write, pending)
+        }
+        fn read_native_content_latch(
+            &mut self,
+        ) -> tokio::sync::oneshot::Receiver<
+            Result<
+                Option<crate::persistence::native::NativePersistedContentLatch>,
+                xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+            >,
+        > {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let guard = self.latch.lock().unwrap();
+            let res = match guard.read_err {
+                Some(err) => Err(err),
+                None => Ok(guard.stored.clone()),
+            };
+            let _ = tx.send(res);
+            rx
+        }
+        fn persist_native_content_latch_and_ack(
+            &mut self,
+            latch: Option<crate::persistence::native::NativePersistedContentLatch>,
+        ) -> tokio::sync::oneshot::Receiver<
+            Result<
+                (),
+                xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+            >,
+        > {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let mut guard = self.latch.lock().unwrap();
+            let res = match latch {
+                Some(l) => {
+                    if let Some(err) = guard.write_err {
+                        Err(err)
+                    } else {
+                        guard.stored = Some(l);
+                        Ok(())
+                    }
+                }
+                None => {
+                    guard.clear_calls += 1;
+                    if let Some(err) = guard.clear_err {
+                        Err(err)
+                    } else {
+                        guard.stored = None;
+                        Ok(())
+                    }
+                }
+            };
+            let _ = tx.send(res);
+            rx
+        }
+    }
+
+    fn gaps4_make_actor(
+        disk: KpbDisk,
+        latch: std::sync::Arc<std::sync::Mutex<Gaps4LatchDisk>>,
+        initial: Vec<ConversationItem>,
+        timeouts: crate::actor::NativeTimeouts,
+        acked_override: Option<bool>,
+    ) -> (
+        ChatStateActor,
+        FleetFifoControl,
+        mpsc::UnboundedReceiver<crate::events::ChatStateEvent>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let (control, inner, worker) = FleetFifoControl::new(disk);
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let (_cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let actor = ChatStateActor {
+            state: super::state::ChatState::new(initial, kpih_messages_config()),
+            pruning_config: Default::default(),
+            persistence: Box::new(Gaps4LatchPersistence {
+                inner,
+                latch,
+                acked_override,
+            }),
+            cmd_rx,
+            event_tx,
+            cancellation_token: tokio_util::sync::CancellationToken::new(),
+            native_build_sequence: 0,
+            actor_nonce: 1,
+            native_timeouts: timeouts,
+            hosted_mcp_drop_ledger: crate::HostedMcpDropLedger::default(),
+        };
+        (actor, control, event_rx, worker)
+    }
+
+    /// Formal G3-L2 (RP3_code3 counterexample):
+    /// `capture_write` times out (`DropAck`) leaving a `Pending` primary on disk and a clearable
+    /// `Indeterminate` + `reload_after_reject` latch, then a sticky admitted retry arrives on the
+    /// same lease (`PreIssuedAttempt`) and hits the pre-latch.
+    /// Same-process automatic recovery MUST still clear the latch, remove the sidecar, and settle
+    /// (reject via C4) the pending primary instead of stranding it.
+    /// Covers both concrete-cause retry (A) and empty-view-digests retry (B).
+    #[tokio::test]
+    async fn fleet_finding2_gaps4_g3_l2_timeout_sticky_retry_recovers_and_settles_pending_primary() {
+        use crate::persistence::native::{NativeContentLatchState, history_boundary};
+        use xai_grok_sampling_types::conversation::native_search_history::*;
+
+        for empty_retry_digests in [false, true] {
+            let disk = KpbDisk::default();
+            let latch = std::sync::Arc::new(std::sync::Mutex::new(Gaps4LatchDisk::default()));
+            let timeouts = crate::actor::NativeTimeouts {
+                capture_write: KPIH_SHORT_LIMIT,
+                reload_read: KPIH_SHORT_LIMIT,
+                ..crate::actor::NativeTimeouts::PRODUCTION
+            };
+            let (mut actor, control, _event_rx, worker) =
+                gaps4_make_actor(disk.clone(), latch.clone(), Vec::new(), timeouts, None);
+            actor.bootstrap_native_history().await;
+
+            actor.push_user_message(ConversationItem::user("rp3 turn 1"));
+            let lease = actor
+                .begin_native_capture(
+                    "mock".into(),
+                    "fleet-rp3-1".into(),
+                    1,
+                    None,
+                    crate::persistence::native::NativePrimaryPublication::Deferred,
+                )
+                .unwrap();
+            let (attempt1, _items1) = fleet_attempt_and_items("rp3a");
+
+            // DropAck: capture_write times out, but the write lands late on disk with a Pending primary.
+            let (entered, release) = control.arm_native_write();
+            let res1 = actor
+                .append_native_evidence(
+                    lease.request().to_owned(),
+                    lease.clone(),
+                    NativeEvidenceEvent::Attempt(std::sync::Arc::new(attempt1)),
+                )
+                .await;
+            assert_eq!(res1.err(), Some(NativeUnavailable::Indeterminate));
+            assert_eq!(
+                actor.state.native.unavailable,
+                Some(NativeUnavailable::Indeterminate)
+            );
+            assert!(actor.state.native.unavailable_clearable);
+            assert!(actor.state.native.reload_after_reject);
+            assert!(lease.is_unavailable());
+            assert!(!lease.is_finished());
+
+            entered.await.unwrap();
+            release.send(FleetGateAction::Land).unwrap();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while kpih_stored_generation(&disk) != Some(1) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(
+                !disk
+                    .checkpoint
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .pending_primary_keys()
+                    .is_empty(),
+                "precondition: timed-out capture_write landed with a Pending primary on disk"
+            );
+
+            // PreIssuedAttempt: NativeRequestGuard::emit keeps admitted sticky and sends an HTTP
+            // retry attempt on the same lease without checking is_unavailable.
+            let mut attempt2 = (*s3l_attempt(
+                S3lProfile::Observed,
+                2,
+                "end_turn",
+                vec![s3l_json!({"type": "text", "text": "sticky retry attempt"})],
+            ))
+            .clone();
+            attempt2.admitted = true;
+            if empty_retry_digests {
+                attempt2.view_digests.clear();
+            } else {
+                let a_retry = ConversationItem::assistant("sticky retry attempt");
+                attempt2.view_digests = vec![
+                    history_boundary(std::slice::from_ref(&a_retry))
+                        .unwrap()
+                        .digest,
+                ];
+            }
+            let res2 = actor
+                .append_native_evidence(
+                    lease.request().to_owned(),
+                    lease.clone(),
+                    NativeEvidenceEvent::Attempt(std::sync::Arc::new(attempt2)),
+                )
+                .await;
+            assert_eq!(res2.err(), Some(NativeUnavailable::Indeterminate));
+
+            // G3-L2: must keep clearable Indeterminate while recording the unchecked cause/Unknown.
+            assert_eq!(
+                actor.state.native.unavailable,
+                Some(NativeUnavailable::Indeterminate)
+            );
+            assert!(
+                actor.state.native.unavailable_clearable,
+                "G3-L2 (empty_retry_digests={empty_retry_digests}): sticky retry pre-latch under clearable Indeterminate must stay clearable"
+            );
+            if empty_retry_digests {
+                assert_eq!(
+                    actor.state.native.content_latch,
+                    NativeContentLatchState::Unknown
+                );
+            } else {
+                assert!(matches!(
+                    actor.state.native.content_latch,
+                    NativeContentLatchState::Causes(ref causes) if causes.len() == 1
+                ));
+            }
+            assert!(
+                latch.lock().unwrap().stored.is_some(),
+                "G3-L2: sidecar must be persisted for the pre-latched unchecked attempt"
+            );
+
+            // End lease, then run automatic reload recovery.
+            actor
+                .append_native_evidence(
+                    lease.request().to_owned(),
+                    lease.clone(),
+                    NativeEvidenceEvent::End,
+                )
+                .await
+                .unwrap();
+
+            actor.reload_after_reject_timeout().await;
+            assert_eq!(
+                actor.state.native.unavailable,
+                None,
+                "G3-L2 (empty_retry_digests={empty_retry_digests}): automatic recovery must clear clearable Indeterminate after sticky retry pre-latch"
+            );
+            assert!(!actor.state.native.unavailable_clearable);
+            assert!(!actor.state.native.reload_after_reject);
+            assert_eq!(
+                actor.state.native.content_latch,
+                NativeContentLatchState::None
+            );
+            assert!(actor.state.native.content_latch_prior_codex_digests.is_empty());
+            assert!(
+                latch.lock().unwrap().stored.is_none(),
+                "G3-L2 condition (b): automatic clear must durably remove the sidecar"
+            );
+            assert!(
+                actor
+                    .state
+                    .native
+                    .checkpoint
+                    .as_ref()
+                    .unwrap()
+                    .pending_primary_keys()
+                    .is_empty(),
+                "G3-L2: C4 orphan reject must settle the pending primary so nothing is stranded"
+            );
+            assert_eq!(kpih_stored_generation(&disk), Some(2));
+            worker.abort();
+        }
+    }
+
+    /// Formal G3-L2 (`reload_after_reject` branch, mutations.rs:2218-2249):
+    /// When `unavailable == None` and `reload_after_reject == true`, an admitted attempt on a
+    /// pre-issued lease must latch clearable `Indeterminate` (carrying the cause) rather than
+    /// non-clearable, so automatic recovery clears it, removes the sidecar, and settles any
+    /// pending primary on disk.
+    #[tokio::test]
+    async fn fleet_finding2_gaps4_g3_l2_reload_after_reject_pre_latch_stays_clearable_and_recovers()
+    {
+        use crate::persistence::native::{NativeContentLatchState, history_boundary};
+        use xai_grok_sampling_types::conversation::native_search_history::*;
+
+        let disk = KpbDisk::default();
+        let latch = std::sync::Arc::new(std::sync::Mutex::new(Gaps4LatchDisk::default()));
+        let (mut actor, _control, _event_rx, worker) = gaps4_make_actor(
+            disk.clone(),
+            latch.clone(),
+            Vec::new(),
+            crate::actor::NativeTimeouts::PRODUCTION,
+            None,
+        );
+        actor.bootstrap_native_history().await;
+
+        actor.push_user_message(ConversationItem::user("rl-branch turn 1"));
+        // Seed a Pending primary on disk from an earlier lease that we simulate as orphaned.
+        let seed_lease = actor
+            .begin_native_capture(
+                "mock".into(),
+                "fleet-rl-seed".into(),
+                1,
+                None,
+                crate::persistence::native::NativePrimaryPublication::Deferred,
+            )
+            .unwrap();
+        let (seed_attempt, _seed_items) = fleet_attempt_and_items("rlseed");
+        actor
+            .append_native_evidence(
+                seed_lease.request().to_owned(),
+                seed_lease.clone(),
+                NativeEvidenceEvent::Attempt(std::sync::Arc::new(seed_attempt)),
+            )
+            .await
+            .unwrap();
+        actor
+            .append_native_evidence(
+                seed_lease.request().to_owned(),
+                seed_lease.clone(),
+                NativeEvidenceEvent::End,
+            )
+            .await
+            .unwrap();
+        // Detach actor-side pending ownership to model a reload-pending orphan primary.
+        if let Some(owner) = actor.state.native.leases.get_mut(&seed_lease.ordinal()) {
+            owner.primary_pending = None;
+        }
+
+        // Open a new lease while clean, then simulate `reload_after_reject = true` with
+        // `unavailable = None` (e.g., an orphan-reject timeout).
+        let lease = actor
+            .begin_native_capture(
+                "mock".into(),
+                "fleet-rl-pre".into(),
+                2,
+                None,
+                crate::persistence::native::NativePrimaryPublication::Deferred,
+            )
+            .unwrap();
+        actor.state.native.reload_after_reject = true;
+        assert_eq!(actor.state.native.unavailable, None);
+
+        let a_unchecked = ConversationItem::assistant("rl branch unchecked response");
+        let mut attempt = (*s3l_attempt(
+            S3lProfile::Observed,
+            1,
+            "end_turn",
+            vec![s3l_json!({"type": "text", "text": "rl branch unchecked response"})],
+        ))
+        .clone();
+        attempt.admitted = true;
+        attempt.view_digests = vec![
+            history_boundary(std::slice::from_ref(&a_unchecked))
+                .unwrap()
+                .digest,
+        ];
+        let err = actor
+            .append_native_evidence(
+                lease.request().to_owned(),
+                lease.clone(),
+                NativeEvidenceEvent::Attempt(std::sync::Arc::new(attempt)),
+            )
+            .await
+            .expect_err("reload_after_reject pre-latch must refuse Indeterminate");
+        assert_eq!(err, NativeUnavailable::Indeterminate);
+        assert_eq!(
+            actor.state.native.unavailable,
+            Some(NativeUnavailable::Indeterminate)
+        );
+        assert!(
+            actor.state.native.unavailable_clearable,
+            "G3-L2: reload_after_reject pre-latch must latch clearable Indeterminate, not non-clearable"
+        );
+        assert!(actor.state.native.reload_after_reject);
+        assert!(matches!(
+            actor.state.native.content_latch,
+            NativeContentLatchState::Causes(ref causes) if causes.len() == 1
+        ));
+        assert!(latch.lock().unwrap().stored.is_some());
+
+        actor
+            .append_native_evidence(
+                lease.request().to_owned(),
+                lease.clone(),
+                NativeEvidenceEvent::End,
+            )
+            .await
+            .unwrap();
+
+        actor.reload_after_reject_timeout().await;
+        assert_eq!(
+            actor.state.native.unavailable,
+            None,
+            "G3-L2: automatic recovery must clear reload_after_reject pre-latch"
+        );
+        assert!(!actor.state.native.unavailable_clearable);
+        assert_eq!(
+            actor.state.native.content_latch,
+            NativeContentLatchState::None
+        );
+        assert!(
+            latch.lock().unwrap().stored.is_none(),
+            "G3-L2: automatic clear must remove the persisted sidecar"
+        );
+        assert!(
+            actor
+                .state
+                .native
+                .checkpoint
+                .as_ref()
+                .unwrap()
+                .pending_primary_keys()
+                .is_empty(),
+            "G3-L2: pending primary must be rejected and not stranded"
+        );
+        worker.abort();
+    }
+
+    /// Formal G3-L2 condition (a) restart test:
+    /// A clearable `Indeterminate` carrying a cause is persisted to the sidecar, the actor is
+    /// dropped and rebuilt from the same session files, and the restored latch stays clearable so
+    /// automatic recovery can still clear it and remove the sidecar.
+    #[tokio::test]
+    async fn fleet_finding2_gaps4_g3_l2_restart_restores_clearable_sidecar_and_auto_recovers() {
+        use crate::persistence::native::{NativeContentLatchState, history_boundary};
+        use xai_grok_sampling_types::conversation::native_search_history::*;
+
+        let disk = KpbDisk::default();
+        let latch = std::sync::Arc::new(std::sync::Mutex::new(Gaps4LatchDisk::default()));
+
+        // Actor 1: clearable Indeterminate + sticky admitted pre-latch persists a clearable sidecar.
+        let conversation_snapshot;
+        {
+            let (mut actor1, _control1, _ev1, worker1) = gaps4_make_actor(
+                disk.clone(),
+                latch.clone(),
+                Vec::new(),
+                crate::actor::NativeTimeouts::PRODUCTION,
+                None,
+            );
+            actor1.bootstrap_native_history().await;
+            actor1.push_user_message(ConversationItem::user("restart clearable turn 1"));
+            let lease = actor1
+                .begin_native_capture(
+                    "mock".into(),
+                    "fleet-restart-clearable".into(),
+                    1,
+                    None,
+                    crate::persistence::native::NativePrimaryPublication::Deferred,
+                )
+                .unwrap();
+            actor1.fail_native_io(NativeUnavailable::Indeterminate, true);
+
+            let a_unchecked = ConversationItem::assistant("restart clearable unchecked");
+            let mut attempt = (*s3l_attempt(
+                S3lProfile::Observed,
+                1,
+                "end_turn",
+                vec![s3l_json!({"type": "text", "text": "restart clearable unchecked"})],
+            ))
+            .clone();
+            attempt.admitted = true;
+            attempt.view_digests = vec![
+                history_boundary(std::slice::from_ref(&a_unchecked))
+                    .unwrap()
+                    .digest,
+            ];
+            let err = actor1
+                .append_native_evidence(
+                    lease.request().to_owned(),
+                    lease.clone(),
+                    NativeEvidenceEvent::Attempt(std::sync::Arc::new(attempt)),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err, NativeUnavailable::Indeterminate);
+            assert!(actor1.state.native.unavailable_clearable);
+            assert!(latch.lock().unwrap().stored.is_some());
+            conversation_snapshot = actor1.state.conversation.clone();
+            worker1.abort();
+        }
+
+        // Actor 2: restart from the same disk + sidecar.
+        {
+            let (mut actor2, _control2, _ev2, worker2) = gaps4_make_actor(
+                disk.clone(),
+                latch.clone(),
+                conversation_snapshot,
+                crate::actor::NativeTimeouts::PRODUCTION,
+                None,
+            );
+            actor2.bootstrap_native_history().await;
+            assert_eq!(
+                actor2.state.native.unavailable,
+                Some(NativeUnavailable::Indeterminate),
+                "G3-L2 restart: Indeterminate reason must be restored"
+            );
+            assert!(
+                actor2.state.native.unavailable_clearable,
+                "G3-L2 condition (a): clearable Indeterminate sidecar must restore as clearable on restart"
+            );
+            assert!(
+                actor2.state.native.reload_after_reject,
+                "G3-L2 restart: restored clearable sidecar must arm reload_after_reject for automatic recovery"
+            );
+            assert!(matches!(
+                actor2.state.native.content_latch,
+                NativeContentLatchState::Causes(ref causes) if causes.len() == 1
+            ));
+
+            // Automatic recovery clears it and removes the sidecar.
+            actor2.reload_after_reject_timeout().await;
+            assert_eq!(
+                actor2.state.native.unavailable,
+                None,
+                "G3-L2 restart: automatic recovery must clear the restored clearable latch"
+            );
+            assert!(!actor2.state.native.unavailable_clearable);
+            assert_eq!(
+                actor2.state.native.content_latch,
+                NativeContentLatchState::None
+            );
+            assert!(
+                latch.lock().unwrap().stored.is_none(),
+                "G3-L2 condition (b): automatic clear after restart must remove the sidecar"
+            );
+            worker2.abort();
+        }
+    }
+
+    /// Formal G3-L2 guard tests:
+    /// (1) Known-bad content-class (`Fidelity` with cause) and non-clearable `Unknown` latches
+    ///     (`Capacity`, non-clearable `Indeterminate`) are NEVER cleared by automatic recovery on
+    ///     reload or restart.
+    /// (2) Manual `/compact` still refuses a clearable `Indeterminate` carrying a retained
+    ///     unchecked cause (`cause_retained`), and clears once that cause is compacted away.
+    /// (3) If sidecar removal fails during automatic clear, memory MUST NOT clear (fail closed),
+    ///     and once removal succeeds on retry both memory and sidecar clear cleanly.
+    /// (4) A gaps-fix3 sidecar JSON without clearable encoding (`Indeterminate` + `Causes`)
+    ///     deserializes as non-clearable (fail closed) and is NOT cleared by automatic recovery.
+    #[tokio::test]
+    async fn fleet_finding2_gaps4_g3_l2_guards_known_bad_unknown_manual_compact_and_clear_failure()
+    {
+        use crate::events::ChatStateEvent;
+        use crate::persistence::native::{
+            NativeContentLatchCause, NativeContentLatchState, NativePersistedContentLatch,
+            history_boundary,
+        };
+        use xai_grok_sampling_types::conversation::native_search_history::*;
+
+        // (1) Known-bad content-class and non-clearable Unknown latches stay closed across
+        //     reload and restart.
+        for (reason, has_cause) in [
+            (NativeUnavailable::Fidelity, true),
+            (NativeUnavailable::Capacity, false),
+            (NativeUnavailable::Indeterminate, false),
+        ] {
+            let disk = KpbDisk::default();
+            let latch = std::sync::Arc::new(std::sync::Mutex::new(Gaps4LatchDisk::default()));
+            let a_bad = ConversationItem::assistant("guard known-bad item");
+            let cause = has_cause.then(|| NativeContentLatchCause {
+                request: "req-guard".into(),
+                lease: 1,
+                turn: 1,
+                item_digests: [history_boundary(std::slice::from_ref(&a_bad))
+                    .unwrap()
+                    .digest]
+                .into_iter()
+                .collect(),
+                call_ids: Default::default(),
+            });
+            {
+                let (mut actor, _c, _ev, worker) = gaps4_make_actor(
+                    disk.clone(),
+                    latch.clone(),
+                    vec![a_bad.clone()],
+                    crate::actor::NativeTimeouts::PRODUCTION,
+                    None,
+                );
+                actor.bootstrap_native_history().await;
+                actor.fail_native_known_bad_with_options(reason, true, cause, true, None, true);
+                actor
+                    .persist_native_content_latch_if_needed("test_guard")
+                    .await;
+                assert!(!actor.state.native.unavailable_clearable);
+                actor.reload_after_reject_timeout().await;
+                assert_eq!(
+                    actor.state.native.unavailable,
+                    Some(reason),
+                    "guard: known-bad ({reason:?}, has_cause={has_cause}) must NOT auto-clear on reload"
+                );
+                assert!(!actor.state.native.unavailable_clearable);
+                assert!(latch.lock().unwrap().stored.is_some());
+                worker.abort();
+            }
+            // Restart from same disk + sidecar -> still non-clearable and not auto-cleared.
+            {
+                let (mut actor2, _c2, _ev2, worker2) = gaps4_make_actor(
+                    disk.clone(),
+                    latch.clone(),
+                    vec![a_bad],
+                    crate::actor::NativeTimeouts::PRODUCTION,
+                    None,
+                );
+                actor2.bootstrap_native_history().await;
+                assert_eq!(actor2.state.native.unavailable, Some(reason));
+                assert!(
+                    !actor2.state.native.unavailable_clearable,
+                    "guard: known-bad ({reason:?}, has_cause={has_cause}) must restore non-clearable"
+                );
+                actor2.state.native.reload_after_reject = true;
+                actor2.reload_after_reject_timeout().await;
+                assert_eq!(
+                    actor2.state.native.unavailable,
+                    Some(reason),
+                    "guard: known-bad ({reason:?}, has_cause={has_cause}) must NOT auto-clear after restart"
+                );
+                worker2.abort();
+            }
+        }
+
+        // (2) Manual /compact refuses a clearable Indeterminate with a retained unchecked cause,
+        //     and clears once that cause is compacted away.
+        {
+            let disk = KpbDisk::default();
+            let latch = std::sync::Arc::new(std::sync::Mutex::new(Gaps4LatchDisk::default()));
+            let (mut actor, _c, mut event_rx, worker) = gaps4_make_actor(
+                disk.clone(),
+                latch.clone(),
+                Vec::new(),
+                crate::actor::NativeTimeouts::PRODUCTION,
+                None,
+            );
+            actor.bootstrap_native_history().await;
+            let u1 = ConversationItem::user("manual check user");
+            let a_unchecked = ConversationItem::assistant("manual check retained unchecked");
+            actor.push_user_message(u1.clone());
+            let lease = actor
+                .begin_native_capture(
+                    "mock".into(),
+                    "fleet-manual-clearable".into(),
+                    1,
+                    None,
+                    crate::persistence::native::NativePrimaryPublication::Deferred,
+                )
+                .unwrap();
+            actor.fail_native_io(NativeUnavailable::Indeterminate, true);
+            let mut attempt = (*s3l_attempt(
+                S3lProfile::Observed,
+                1,
+                "end_turn",
+                vec![s3l_json!({"type": "text", "text": "manual check retained unchecked"})],
+            ))
+            .clone();
+            attempt.admitted = true;
+            attempt.view_digests = vec![
+                history_boundary(std::slice::from_ref(&a_unchecked))
+                    .unwrap()
+                    .digest,
+            ];
+            assert_eq!(
+                actor
+                    .append_native_evidence(
+                        lease.request().to_owned(),
+                        lease.clone(),
+                        NativeEvidenceEvent::Attempt(std::sync::Arc::new(attempt)),
+                    )
+                    .await
+                    .unwrap_err(),
+                NativeUnavailable::Indeterminate
+            );
+            actor
+                .append_native_evidence(
+                    lease.request().to_owned(),
+                    lease.clone(),
+                    NativeEvidenceEvent::End,
+                )
+                .await
+                .unwrap();
+            actor.push_model_output(a_unchecked.clone());
+            // Clear reload_after_reject so manual /compact reaches the content-cause retention check.
+            actor.state.native.reload_after_reject = false;
+            actor.replace_conversation(vec![u1, a_unchecked], true);
+            actor.settle_native_rewrite_detailed().await.unwrap();
+            while event_rx.try_recv().is_ok() {}
+            let err = actor
+                .recover_native_history_after_manual_compact()
+                .await
+                .expect_err("manual /compact MUST refuse clearable Indeterminate while unchecked cause is retained");
+            assert_eq!(err, NativeUnavailable::Indeterminate);
+            let mut saw_retained = false;
+            while let Ok(ev) = event_rx.try_recv() {
+                if matches!(
+                    ev,
+                    ChatStateEvent::NativeHistoryRefused {
+                        site: "manual_compact_recover",
+                        branch: "cause_retained",
+                        reason: Some(NativeUnavailable::Indeterminate),
+                    }
+                ) {
+                    saw_retained = true;
+                }
+            }
+            assert!(saw_retained, "expected cause_retained refusal event");
+            assert!(latch.lock().unwrap().stored.is_some());
+
+            // Compact away the unchecked response -> manual /compact clears and removes sidecar.
+            actor.replace_conversation(vec![ConversationItem::user("[compacted clean]")], true);
+            actor.settle_native_rewrite_detailed().await.unwrap();
+            assert_eq!(
+                actor.recover_native_history_after_manual_compact().await,
+                Ok(Some(NativeUnavailable::Indeterminate))
+            );
+            assert_eq!(actor.state.native.unavailable, None);
+            assert!(latch.lock().unwrap().stored.is_none());
+            worker.abort();
+        }
+
+        // (3) Sidecar removal failure during automatic clear MUST NOT clear memory; retry after
+        //     disk heals clears memory and removes sidecar.
+        {
+            let disk = KpbDisk::default();
+            let latch = std::sync::Arc::new(std::sync::Mutex::new(Gaps4LatchDisk::default()));
+            let (mut actor, _c, _ev, worker) = gaps4_make_actor(
+                disk.clone(),
+                latch.clone(),
+                Vec::new(),
+                crate::actor::NativeTimeouts::PRODUCTION,
+                None,
+            );
+            actor.bootstrap_native_history().await;
+            actor.push_user_message(ConversationItem::user("clear-fail user"));
+            let lease = actor
+                .begin_native_capture(
+                    "mock".into(),
+                    "fleet-auto-clear-fail".into(),
+                    1,
+                    None,
+                    crate::persistence::native::NativePrimaryPublication::Deferred,
+                )
+                .unwrap();
+            actor.fail_native_io(NativeUnavailable::Indeterminate, true);
+            let a_unchecked = ConversationItem::assistant("clear-fail unchecked");
+            let mut attempt = (*s3l_attempt(
+                S3lProfile::Observed,
+                1,
+                "end_turn",
+                vec![s3l_json!({"type": "text", "text": "clear-fail unchecked"})],
+            ))
+            .clone();
+            attempt.admitted = true;
+            attempt.view_digests = vec![
+                history_boundary(std::slice::from_ref(&a_unchecked))
+                    .unwrap()
+                    .digest,
+            ];
+            let _ = actor
+                .append_native_evidence(
+                    lease.request().to_owned(),
+                    lease.clone(),
+                    NativeEvidenceEvent::Attempt(std::sync::Arc::new(attempt)),
+                )
+                .await;
+            actor
+                .append_native_evidence(
+                    lease.request().to_owned(),
+                    lease.clone(),
+                    NativeEvidenceEvent::End,
+                )
+                .await
+                .unwrap();
+
+            // Inject sidecar removal failure.
+            latch.lock().unwrap().clear_err = Some(NativeUnavailable::Persistence);
+            actor.reload_after_reject_timeout().await;
+            assert!(
+                latch.lock().unwrap().clear_calls >= 1,
+                "G3-L2 condition (b): automatic clear must attempt sidecar removal"
+            );
+            assert_eq!(
+                actor.state.native.unavailable,
+                Some(NativeUnavailable::Indeterminate),
+                "G3-L2 condition (b): failed sidecar removal MUST NOT clear memory"
+            );
+            assert!(actor.state.native.unavailable_clearable);
+            assert!(actor.state.native.reload_after_reject);
+            assert!(matches!(
+                actor.state.native.content_latch,
+                NativeContentLatchState::Causes(_)
+            ));
+            assert!(latch.lock().unwrap().stored.is_some());
+
+            // Disk heals -> next reload removes sidecar and clears memory cleanly.
+            latch.lock().unwrap().clear_err = None;
+            actor.reload_after_reject_timeout().await;
+            assert_eq!(actor.state.native.unavailable, None);
+            assert!(!actor.state.native.unavailable_clearable);
+            assert!(!actor.state.native.reload_after_reject);
+            assert_eq!(
+                actor.state.native.content_latch,
+                NativeContentLatchState::None
+            );
+            assert!(actor.state.native.content_latch_prior_codex_digests.is_empty());
+            assert!(latch.lock().unwrap().stored.is_none());
+            worker.abort();
+        }
+
+        // (4) Gaps-fix3 sidecar JSON (Indeterminate + plain Causes, no clearable flag/variant)
+        //     parses cleanly and restores as NON-clearable (fail closed).
+        {
+            let disk = KpbDisk::default();
+            let a_old = ConversationItem::assistant("legacy gaps3 sidecar item");
+            let d_old = history_boundary(std::slice::from_ref(&a_old))
+                .unwrap()
+                .digest;
+            let raw_json = serde_json::json!({
+                "schema_version": 1,
+                "lineage": "mock",
+                "reason": "Indeterminate",
+                "state": {
+                    "Causes": [{
+                        "request": "req-gaps3-old",
+                        "lease": 1,
+                        "turn": 1,
+                        "item_digests": [d_old],
+                        "call_ids": []
+                    }]
+                }
+            });
+            let parsed: NativePersistedContentLatch = serde_json::from_value(raw_json)
+                .expect("gaps-fix3 sidecar JSON must still deserialize");
+            let latch = std::sync::Arc::new(std::sync::Mutex::new(Gaps4LatchDisk {
+                stored: Some(parsed),
+                ..Default::default()
+            }));
+            let (mut actor, _c, _ev, worker) = gaps4_make_actor(
+                disk,
+                latch,
+                vec![a_old],
+                crate::actor::NativeTimeouts::PRODUCTION,
+                None,
+            );
+            actor.bootstrap_native_history().await;
+            assert_eq!(
+                actor.state.native.unavailable,
+                Some(NativeUnavailable::Indeterminate)
+            );
+            assert!(
+                !actor.state.native.unavailable_clearable,
+                "older gaps-fix3 sidecar must default to non-clearable (fail closed)"
+            );
+            actor.state.native.reload_after_reject = true;
+            actor.reload_after_reject_timeout().await;
+            assert_eq!(
+                actor.state.native.unavailable,
+                Some(NativeUnavailable::Indeterminate)
+            );
+            worker.abort();
+        }
+
+        // (5) Tampered clearable sidecar with non-Indeterminate reason (`Fidelity` +
+        //     `ClearableCauses`) MUST restore as non-clearable; and a valid clearable sidecar
+        //     MUST NOT downgrade an already-active known-bad latch in memory.
+        {
+            let disk = KpbDisk::default();
+            let a_tamp = ConversationItem::assistant("tampered clearable fidelity item");
+            let d_tamp = history_boundary(std::slice::from_ref(&a_tamp))
+                .unwrap()
+                .digest;
+            let tampered = NativePersistedContentLatch {
+                schema_version: crate::persistence::native::NATIVE_CONTENT_LATCH_SCHEMA_VERSION,
+                lineage: Some("mock".into()),
+                reason: NativeUnavailable::Fidelity,
+                state: NativeContentLatchState::ClearableCauses(vec![NativeContentLatchCause {
+                    request: "req-tampered".into(),
+                    lease: 1,
+                    turn: 1,
+                    item_digests: [d_tamp.clone()].into_iter().collect(),
+                    call_ids: Default::default(),
+                }]),
+                prior_codex_digests: Vec::new(),
+            };
+            let latch = std::sync::Arc::new(std::sync::Mutex::new(Gaps4LatchDisk {
+                stored: Some(tampered),
+                ..Default::default()
+            }));
+            let (mut actor, _c, _ev, worker) = gaps4_make_actor(
+                disk.clone(),
+                latch,
+                vec![a_tamp.clone()],
+                crate::actor::NativeTimeouts::PRODUCTION,
+                None,
+            );
+            actor.bootstrap_native_history().await;
+            assert_eq!(actor.state.native.unavailable, Some(NativeUnavailable::Fidelity));
+            assert!(
+                !actor.state.native.unavailable_clearable,
+                "ClearableCauses with non-Indeterminate reason must fail closed as non-clearable"
+            );
+            actor.state.native.reload_after_reject = true;
+            actor.reload_after_reject_timeout().await;
+            assert_eq!(actor.state.native.unavailable, Some(NativeUnavailable::Fidelity));
+            worker.abort();
+
+            // Active known-bad latch in memory must NOT be downgraded by a ClearableCauses sidecar.
+            let clearable_sidecar = NativePersistedContentLatch {
+                schema_version: crate::persistence::native::NATIVE_CONTENT_LATCH_SCHEMA_VERSION,
+                lineage: Some("mock".into()),
+                reason: NativeUnavailable::Indeterminate,
+                state: NativeContentLatchState::ClearableCauses(vec![NativeContentLatchCause {
+                    request: "req-clearable-under-kb".into(),
+                    lease: 2,
+                    turn: 2,
+                    item_digests: [d_tamp].into_iter().collect(),
+                    call_ids: Default::default(),
+                }]),
+                prior_codex_digests: Vec::new(),
+            };
+            let latch2 = std::sync::Arc::new(std::sync::Mutex::new(Gaps4LatchDisk {
+                stored: Some(clearable_sidecar),
+                ..Default::default()
+            }));
+            let (mut actor2, _c2, _ev2, worker2) = gaps4_make_actor(
+                disk,
+                latch2,
+                vec![a_tamp],
+                crate::actor::NativeTimeouts::PRODUCTION,
+                None,
+            );
+            actor2.state.native.lineage = Some("mock".into());
+            actor2.fail_native_known_bad(NativeUnavailable::Persistence, true);
+            actor2.reload_after_reject_timeout().await;
+            assert_eq!(
+                actor2.state.native.unavailable,
+                Some(NativeUnavailable::Persistence),
+                "already-active known-bad latch must not be downgraded to clearable by sidecar"
+            );
+            assert!(!actor2.state.native.unavailable_clearable);
+            worker2.abort();
+        }
+    }
+
+    /// Formal G3-L1a:
+    /// On both settling storage (`settle_native_rewrite_detailed`) and non-settling storage
+    /// (`rewrite_history` + `reply_strip`), when a content latch exists and persisting the
+    /// `Unknown` sidecar promotion fails during `image_strip` or `switch_projection`:
+    /// - The rewrite MUST be refused (`StripOutcome::WriteFailed`) with a metadata-only refusal
+    ///   event, leaving conversation in memory and on disk unchanged.
+    /// - After a restart, manual `/compact` STILL refuses while the original latched item is
+    ///   retained (the sidecar's original `Causes` digests still match the unchanged items).
+    #[tokio::test]
+    async fn fleet_finding2_gaps4_g3_l1a_refuses_image_strip_and_switch_projection_on_sidecar_write_failure()
+    {
+        use crate::events::ChatStateEvent;
+        use crate::persistence::native::{NativeContentLatchCause, history_boundary};
+        use xai_grok_sampling_types::conversation::native_search_history::*;
+
+        let target_route = xai_grok_sampling_types::conversation::projection::TargetRoute::new(
+            xai_grok_sampling_types::ApiBackend::Responses,
+            xai_grok_sampling_types::conversation::projection::Boundary::AzStrict,
+            xai_grok_sampling_types::SearchAdmission::for_row(
+                false,
+                &[] as &[xai_grok_sampling_types::ToolSpec],
+            ),
+        );
+
+        for settling in [true, false] {
+            let disk = KpbDisk::default();
+            disk.acked
+                .store(settling, std::sync::atomic::Ordering::SeqCst);
+            let latch = std::sync::Arc::new(std::sync::Mutex::new(Gaps4LatchDisk::default()));
+
+            let img_url: std::sync::Arc<str> = "data:image/png;base64,G3L1A".into();
+            let mut u_img_inner = match ConversationItem::user("look at this") {
+                ConversationItem::User(u) => u,
+                _ => unreachable!(),
+            };
+            u_img_inner.add_image(img_url.as_ref());
+            let u_img = ConversationItem::User(u_img_inner);
+            let r_enc = ConversationItem::Reasoning(xai_grok_sampling_types::ReasoningItemStore {
+                item: xai_grok_sampling_types::rs::ReasoningItem {
+                    id: Some("rs_g3l1a".into()),
+                    summary: vec![xai_grok_sampling_types::rs::SummaryPart::SummaryText(
+                        xai_grok_sampling_types::rs::SummaryTextContent {
+                            text: "thought".into(),
+                        },
+                    )],
+                    content: None,
+                    encrypted_content: Some("enc_payload_g3l1a".into()),
+                    status: None,
+                },
+                mint_tag: Some("pin-a".into()),
+                source_backend: None,
+            });
+            let initial = vec![u_img.clone(), r_enc.clone()];
+            let initial_boundary = history_boundary(&initial).unwrap();
+            *disk.history.lock().unwrap() = initial.clone();
+
+            {
+                let (mut actor, _c, mut event_rx, worker) = gaps4_make_actor(
+                    disk.clone(),
+                    latch.clone(),
+                    initial.clone(),
+                    crate::actor::NativeTimeouts::PRODUCTION,
+                    Some(settling),
+                );
+                actor.bootstrap_native_history().await;
+                assert_eq!(actor.rewrites_settle(), settling);
+
+                // Latch Fidelity with Causes referencing both the image item and encrypted reasoning item.
+                let cause = NativeContentLatchCause {
+                    request: "req-g3l1a".into(),
+                    lease: 1,
+                    turn: 1,
+                    item_digests: [
+                        history_boundary(std::slice::from_ref(&u_img))
+                            .unwrap()
+                            .digest,
+                        history_boundary(std::slice::from_ref(&r_enc))
+                            .unwrap()
+                            .digest,
+                    ]
+                    .into_iter()
+                    .collect(),
+                    call_ids: Default::default(),
+                };
+                actor.fail_native_known_bad_with_options(
+                    NativeUnavailable::Fidelity,
+                    false,
+                    Some(cause),
+                    false,
+                    None,
+                    true,
+                );
+                actor
+                    .persist_native_content_latch_if_needed("test_g3l1a_seed")
+                    .await;
+                assert!(latch.lock().unwrap().stored.is_some());
+
+                // Inject sidecar write failure before attempting in-place rewrites.
+                latch.lock().unwrap().write_err = Some(NativeUnavailable::Persistence);
+                while event_rx.try_recv().is_ok() {}
+
+                // (1) image_strip must be refused, leaving memory and disk unchanged.
+                let (tx1, rx1) = tokio::sync::oneshot::channel();
+                let strip1 = actor.strip_conversation_images(std::slice::from_ref(&img_url));
+                actor.reply_strip(strip1, tx1).await;
+                let outcome1 = rx1.await.unwrap();
+                assert!(
+                    matches!(outcome1, crate::StripOutcome::WriteFailed { stripped: 1 }),
+                    "G3-L1a (settling={settling}): image_strip must be refused on sidecar persist failure, got {outcome1:?}"
+                );
+                assert_eq!(
+                    history_boundary(&actor.state.conversation).unwrap(),
+                    initial_boundary,
+                    "G3-L1a (settling={settling}): image_strip refusal must leave memory conversation unchanged"
+                );
+                assert_eq!(
+                    history_boundary(&disk.history.lock().unwrap()).unwrap(),
+                    initial_boundary,
+                    "G3-L1a (settling={settling}): image_strip refusal must leave disk conversation unchanged"
+                );
+                let mut saw_refusal = false;
+                while let Ok(ev) = event_rx.try_recv() {
+                    if matches!(
+                        ev,
+                        ChatStateEvent::NativeHistoryRefused {
+                            site: "rewrite_invalidate",
+                            ..
+                        }
+                    ) {
+                        saw_refusal = true;
+                    }
+                }
+                assert!(
+                    saw_refusal,
+                    "G3-L1a (settling={settling}): refused image_strip must emit metadata-only NativeHistoryRefused"
+                );
+
+                // (2) switch_projection must also be refused, leaving memory and disk unchanged.
+                let (tx2, rx2) = tokio::sync::oneshot::channel();
+                let strip2 = actor.project_switch_history("grok-4", Some("pin-b"), &target_route);
+                actor.reply_strip(strip2, tx2).await;
+                let outcome2 = rx2.await.unwrap();
+                assert!(
+                    matches!(outcome2, crate::StripOutcome::WriteFailed { .. }),
+                    "G3-L1a (settling={settling}): switch_projection must be refused on sidecar persist failure, got {outcome2:?}"
+                );
+                assert_eq!(
+                    history_boundary(&actor.state.conversation).unwrap(),
+                    initial_boundary,
+                    "G3-L1a (settling={settling}): switch_projection refusal must leave memory conversation unchanged"
+                );
+                assert_eq!(
+                    history_boundary(&disk.history.lock().unwrap()).unwrap(),
+                    initial_boundary,
+                    "G3-L1a (settling={settling}): switch_projection refusal must leave disk conversation unchanged"
+                );
+
+                // (2b) model_bound_strip shares the same path and must also be refused on sidecar
+                //      write failure, leaving memory and disk unchanged.
+                let (tx3, rx3) = tokio::sync::oneshot::channel();
+                let strip3 = actor.strip_model_bound_history();
+                actor.reply_strip(strip3, tx3).await;
+                let outcome3 = rx3.await.unwrap();
+                assert!(
+                    matches!(outcome3, crate::StripOutcome::WriteFailed { stripped: 1 }),
+                    "G3-L1a (settling={settling}): model_bound_strip must be refused on sidecar persist failure, got {outcome3:?}"
+                );
+                assert_eq!(
+                    history_boundary(&actor.state.conversation).unwrap(),
+                    initial_boundary,
+                    "G3-L1a (settling={settling}): model_bound_strip refusal must leave memory conversation unchanged"
+                );
+                assert_eq!(
+                    history_boundary(&disk.history.lock().unwrap()).unwrap(),
+                    initial_boundary,
+                    "G3-L1a (settling={settling}): model_bound_strip refusal must leave disk conversation unchanged"
+                );
+                worker.abort();
+            }
+
+            // (3) Restart with disk healed: sidecar still holds the original Causes digests,
+            //     which still match the unchanged items, so manual /compact MUST NOT clear.
+            latch.lock().unwrap().write_err = None;
+            {
+                let disk_items = disk.history.lock().unwrap().clone();
+                let (mut actor2, _c2, _ev2, worker2) = gaps4_make_actor(
+                    disk.clone(),
+                    latch.clone(),
+                    disk_items,
+                    crate::actor::NativeTimeouts::PRODUCTION,
+                    Some(true),
+                );
+                actor2.bootstrap_native_history().await;
+                assert_eq!(
+                    actor2.state.native.unavailable,
+                    Some(NativeUnavailable::Fidelity)
+                );
+                let err = actor2
+                    .recover_native_history_after_manual_compact()
+                    .await
+                    .expect_err("G3-L1a restart: manual /compact MUST refuse while latched content is still retained");
+                assert_eq!(err, NativeUnavailable::Fidelity);
+                worker2.abort();
+            }
+        }
+    }
+
+    /// Formal G3-a:
+    /// Boot with a sidecar read failure (`Indeterminate` + `reload_after_reject`), then drive the
+    /// `reload_read` legacy `StaleHistory` branch (non-compound stale legacy head on disk).
+    /// (A) If the sidecar read STILL fails during the legacy branch, `reload_after_reject` must
+    ///     NOT be cleared and manual `/compact` must refuse.
+    /// (B) If the sidecar becomes readable during the legacy branch, the sidecar MUST be re-read
+    ///     and re-latched so manual `/compact` refuses while the retained cause is present and
+    ///     clears only once the cause is compacted away.
+    #[tokio::test]
+    async fn fleet_finding2_gaps4_g3_a_legacy_stale_history_fails_closed_after_boot_sidecar_read_failure()
+    {
+        use crate::events::ChatStateEvent;
+        use crate::persistence::native::{
+            NATIVE_CONTENT_LATCH_SCHEMA_VERSION, NativeContentLatchCause, NativeContentLatchState,
+            NativePersistedContentLatch, history_boundary,
+        };
+        use xai_grok_sampling_types::conversation::native_search_history::*;
+
+        let make_stale_legacy_disk = |stale_chat: &Vec<ConversationItem>| -> KpbDisk {
+            let (base, _cp_items, _) = kpb_completed();
+            assert!(!base.compound_lineage);
+            let disk = KpbDisk::with(&base);
+            *disk.history.lock().unwrap() = stale_chat.clone();
+            disk
+        };
+
+        let a_bad = ConversationItem::assistant("g3a retained bad response");
+        let stale_chat = vec![ConversationItem::user("g3a user 1"), a_bad.clone()];
+        let cause = NativeContentLatchCause {
+            request: "req-g3a".into(),
+            lease: 1,
+            turn: 1,
+            item_digests: [history_boundary(std::slice::from_ref(&a_bad))
+                .unwrap()
+                .digest]
+            .into_iter()
+            .collect(),
+            call_ids: Default::default(),
+        };
+        let persisted = NativePersistedContentLatch {
+            schema_version: NATIVE_CONTENT_LATCH_SCHEMA_VERSION,
+            lineage: Some("mock".into()),
+            reason: NativeUnavailable::Fidelity,
+            state: NativeContentLatchState::Causes(vec![cause]),
+            prior_codex_digests: Vec::new(),
+        };
+
+        // (A) Sidecar read fails at boot AND still fails in the legacy StaleHistory reload branch.
+        {
+            let disk = make_stale_legacy_disk(&stale_chat);
+            let latch = std::sync::Arc::new(std::sync::Mutex::new(Gaps4LatchDisk {
+                read_err: Some(NativeUnavailable::Indeterminate),
+                stored: Some(persisted.clone()),
+                ..Default::default()
+            }));
+            let (mut actor, _c, _ev, worker) = gaps4_make_actor(
+                disk.clone(),
+                latch.clone(),
+                stale_chat.clone(),
+                crate::actor::NativeTimeouts::PRODUCTION,
+                None,
+            );
+            // Force FleetFifoControl's authority_bytes to match the non-compound legacy head on disk.
+            let raw_auth = serde_json::to_vec(&serde_json::json!({
+                "lineage": "mock",
+                "high_water": 1,
+                "transaction": "legacy-tx",
+            }))
+            .unwrap();
+            *_c.authority_bytes.lock().unwrap() = Some(std::sync::Arc::<[u8]>::from(raw_auth));
+
+            actor.bootstrap_native_history().await;
+            assert!(actor.state.native.reload_after_reject);
+
+            actor.reload_after_reject_timeout().await;
+            assert!(
+                actor.state.native.reload_after_reject,
+                "G3-a (A): legacy StaleHistory branch MUST NOT clear reload_after_reject when sidecar read fails"
+            );
+            assert_eq!(
+                actor.recover_native_history_after_manual_compact().await,
+                Err(NativeUnavailable::Indeterminate),
+                "G3-a (A): manual /compact MUST refuse while sidecar read remains failed"
+            );
+            worker.abort();
+        }
+
+        // (B) Sidecar read fails at boot, then heals before the legacy StaleHistory reload branch.
+        {
+            let disk = make_stale_legacy_disk(&stale_chat);
+            let latch = std::sync::Arc::new(std::sync::Mutex::new(Gaps4LatchDisk {
+                read_err: Some(NativeUnavailable::Indeterminate),
+                stored: Some(persisted),
+                ..Default::default()
+            }));
+            let (mut actor, _c, mut event_rx, worker) = gaps4_make_actor(
+                disk.clone(),
+                latch.clone(),
+                stale_chat.clone(),
+                crate::actor::NativeTimeouts::PRODUCTION,
+                None,
+            );
+            let raw_auth = serde_json::to_vec(&serde_json::json!({
+                "lineage": "mock",
+                "high_water": 1,
+                "transaction": "legacy-tx",
+            }))
+            .unwrap();
+            *_c.authority_bytes.lock().unwrap() = Some(std::sync::Arc::<[u8]>::from(raw_auth));
+
+            actor.bootstrap_native_history().await;
+            assert!(actor.state.native.reload_after_reject);
+
+            // Sidecar read heals before reload_read runs the legacy StaleHistory branch.
+            latch.lock().unwrap().read_err = None;
+            actor.reload_after_reject_timeout().await;
+            assert!(
+                !actor.state.native.reload_after_reject,
+                "G3-a (B): once sidecar is loaded, legacy branch may clear reload_after_reject"
+            );
+            assert_eq!(
+                actor.state.native.unavailable,
+                Some(NativeUnavailable::Fidelity),
+                "G3-a (B): legacy branch MUST re-read and re-latch persisted Fidelity sidecar"
+            );
+            assert!(matches!(
+                actor.state.native.content_latch,
+                NativeContentLatchState::Causes(ref causes) if causes.len() == 1
+            ));
+
+            // Plain compaction that STILL retains `a_bad` (and clears the stale legacy head on disk):
+            // manual /compact recovery MUST refuse with `cause_retained`.
+            actor.replace_conversation(
+                vec![ConversationItem::user("[compacted keeping bad]"), a_bad],
+                true,
+            );
+            actor.settle_native_rewrite_detailed().await.unwrap();
+            // Simulate disk authority cleared after plain rewrite so manual compact reaches cause check.
+            *disk.checkpoint.lock().unwrap() = None;
+            *disk.authority.lock().unwrap() = None;
+            *_c.authority_bytes.lock().unwrap() = None;
+            actor.state.native.confirmed_generation = 0;
+
+            while event_rx.try_recv().is_ok() {}
+            let err = actor
+                .recover_native_history_after_manual_compact()
+                .await
+                .expect_err("G3-a (B): manual /compact MUST refuse while retained cause is present");
+            assert_eq!(err, NativeUnavailable::Fidelity);
+            let mut saw_retained = false;
+            while let Ok(ev) = event_rx.try_recv() {
+                if matches!(
+                    ev,
+                    ChatStateEvent::NativeHistoryRefused {
+                        site: "manual_compact_recover",
+                        branch: "cause_retained",
+                        reason: Some(NativeUnavailable::Fidelity),
+                    }
+                ) {
+                    saw_retained = true;
+                }
+            }
+            assert!(saw_retained, "G3-a (B): expected cause_retained refusal event");
+            assert!(latch.lock().unwrap().stored.is_some());
+
+            // Compacting `a_bad` away now lets manual /compact clear cleanly and remove the sidecar.
+            actor.replace_conversation(vec![ConversationItem::user("[compacted clean]")], true);
+            actor.settle_native_rewrite_detailed().await.unwrap();
+            assert_eq!(
+                actor.recover_native_history_after_manual_compact().await,
+                Ok(Some(NativeUnavailable::Fidelity))
+            );
+            assert_eq!(actor.state.native.unavailable, None);
+            assert!(latch.lock().unwrap().stored.is_none());
+            worker.abort();
+        }
+    }
+
+    /// Review finding 1 (G3-L1a + G3-L2):
+    /// When a persisted `ClearableUnknown` sidecar is active (`persisted_content_latch_present ==
+    /// true`, `persisted_content_latch_dirty == false`, `unavailable_clearable == true`,
+    /// `content_latch == Unknown`), an in-place rewrite (`image_strip`) MUST mark the sidecar dirty
+    /// so non-clearable `Unknown` is durably persisted before mutating conversation:
+    /// (A) If sidecar persist fails, the rewrite MUST be refused.
+    /// (B) If sidecar persist succeeds, disk MUST hold non-clearable `Unknown` (not
+    ///     `ClearableUnknown`) so a restart does NOT auto-clear it.
+    #[tokio::test]
+    async fn fleet_finding2_gaps4_review_clearable_unknown_inplace_rewrite_persists_non_clearable_and_refuses_on_write_failure()
+    {
+        use crate::persistence::native::{
+            NATIVE_CONTENT_LATCH_SCHEMA_VERSION, NativeContentLatchState,
+            NativePersistedContentLatch, history_boundary,
+        };
+        use xai_grok_sampling_types::conversation::native_search_history::*;
+
+        for settling in [true, false] {
+            let img_url: std::sync::Arc<str> = "data:image/png;base64,CLEARABLE_UNK".into();
+            let mut u_img_inner = match ConversationItem::user("clearable unknown img") {
+                ConversationItem::User(u) => u,
+                _ => unreachable!(),
+            };
+            u_img_inner.add_image(img_url.as_ref());
+            let u_img = ConversationItem::User(u_img_inner);
+            let initial = vec![u_img];
+            let initial_boundary = history_boundary(&initial).unwrap();
+
+            // (A) Sidecar write fails: rewrite MUST be refused and disk stays unchanged.
+            {
+                let disk = KpbDisk::default();
+                disk.acked
+                    .store(settling, std::sync::atomic::Ordering::SeqCst);
+                *disk.history.lock().unwrap() = initial.clone();
+                let persisted = NativePersistedContentLatch {
+                    schema_version: NATIVE_CONTENT_LATCH_SCHEMA_VERSION,
+                    lineage: Some("mock".into()),
+                    reason: NativeUnavailable::Indeterminate,
+                    state: NativeContentLatchState::ClearableUnknown,
+                    prior_codex_digests: Vec::new(),
+                };
+                let latch = std::sync::Arc::new(std::sync::Mutex::new(Gaps4LatchDisk {
+                    stored: Some(persisted),
+                    ..Default::default()
+                }));
+                let (mut actor, _c, _ev, worker) = gaps4_make_actor(
+                    disk.clone(),
+                    latch.clone(),
+                    initial.clone(),
+                    crate::actor::NativeTimeouts::PRODUCTION,
+                    Some(settling),
+                );
+                actor.bootstrap_native_history().await;
+                actor.state.native.reload_after_reject = false;
+                assert!(actor.state.native.unavailable_clearable);
+                assert_eq!(actor.state.native.content_latch, NativeContentLatchState::Unknown);
+                assert!(actor.state.native.persisted_content_latch_present);
+                assert!(!actor.state.native.persisted_content_latch_dirty);
+
+                latch.lock().unwrap().write_err = Some(NativeUnavailable::Persistence);
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                let strip = actor.strip_conversation_images(std::slice::from_ref(&img_url));
+                actor.reply_strip(strip, tx).await;
+                let outcome = rx.await.unwrap();
+                assert!(
+                    matches!(outcome, crate::StripOutcome::WriteFailed { stripped: 1 }),
+                    "ClearableUnknown (settling={settling}): image_strip MUST refuse when promoting to non-clearable Unknown fails to persist, got {outcome:?}"
+                );
+                assert_eq!(
+                    history_boundary(&actor.state.conversation).unwrap(),
+                    initial_boundary
+                );
+                assert_eq!(
+                    history_boundary(&disk.history.lock().unwrap()).unwrap(),
+                    initial_boundary
+                );
+                worker.abort();
+            }
+
+            // (B) Sidecar write succeeds: disk MUST be upgraded to non-clearable Unknown so restart
+            //     does not auto-clear it.
+            {
+                let disk = KpbDisk::default();
+                disk.acked
+                    .store(settling, std::sync::atomic::Ordering::SeqCst);
+                *disk.history.lock().unwrap() = initial.clone();
+                let persisted = NativePersistedContentLatch {
+                    schema_version: NATIVE_CONTENT_LATCH_SCHEMA_VERSION,
+                    lineage: Some("mock".into()),
+                    reason: NativeUnavailable::Indeterminate,
+                    state: NativeContentLatchState::ClearableUnknown,
+                    prior_codex_digests: Vec::new(),
+                };
+                let latch = std::sync::Arc::new(std::sync::Mutex::new(Gaps4LatchDisk {
+                    stored: Some(persisted),
+                    ..Default::default()
+                }));
+                let rewritten_history;
+                {
+                    let (mut actor, _c, _ev, worker) = gaps4_make_actor(
+                        disk.clone(),
+                        latch.clone(),
+                        initial.clone(),
+                        crate::actor::NativeTimeouts::PRODUCTION,
+                        Some(settling),
+                    );
+                    actor.bootstrap_native_history().await;
+                    actor.state.native.reload_after_reject = false;
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    let strip = actor.strip_conversation_images(std::slice::from_ref(&img_url));
+                    actor.reply_strip(strip, tx).await;
+                    let outcome = rx.await.unwrap();
+                    assert!(
+                        matches!(outcome, crate::StripOutcome::Applied { stripped: 1 }),
+                        "ClearableUnknown (settling={settling}): image_strip should apply when sidecar persist succeeds, got {outcome:?}"
+                    );
+                    assert_eq!(
+                        latch.lock().unwrap().stored.as_ref().map(|l| &l.state),
+                        Some(&NativeContentLatchState::Unknown),
+                        "ClearableUnknown (settling={settling}): disk sidecar MUST be promoted to non-clearable Unknown"
+                    );
+                    rewritten_history = actor.state.conversation.clone();
+                    worker.abort();
+                }
+
+                // Restart: must restore as non-clearable Unknown and NOT auto-clear.
+                let (mut actor2, _c2, _ev2, worker2) = gaps4_make_actor(
+                    disk.clone(),
+                    latch.clone(),
+                    rewritten_history,
+                    crate::actor::NativeTimeouts::PRODUCTION,
+                    Some(true),
+                );
+                actor2.bootstrap_native_history().await;
+                assert_eq!(
+                    actor2.state.native.unavailable,
+                    Some(NativeUnavailable::Indeterminate)
+                );
+                assert!(
+                    !actor2.state.native.unavailable_clearable,
+                    "ClearableUnknown (settling={settling}): restart after in-place rewrite MUST NOT restore clearable"
+                );
+                actor2.state.native.reload_after_reject = true;
+                actor2.reload_after_reject_timeout().await;
+                assert_eq!(
+                    actor2.state.native.unavailable,
+                    Some(NativeUnavailable::Indeterminate),
+                    "ClearableUnknown (settling={settling}): auto-reload after restart MUST NOT clear promoted Unknown latch"
+                );
+                worker2.abort();
+            }
+        }
+    }
+
+    /// Review finding 2 (G3-L1a):
+    /// Refusing an in-place rewrite because sidecar persistence failed leaves the conversation
+    /// unchanged; therefore it MUST NOT destroy in-memory `Causes` to `Unknown` (or strip
+    /// `unavailable_clearable`) and MUST NOT leave `persisted_content_latch_dirty = true` to
+    /// overwrite disk's `Causes` with `Unknown` on the next command once disk heals.
+    #[tokio::test]
+    async fn fleet_finding2_gaps4_review_refused_inplace_rewrite_preserves_causes_and_clearability()
+    {
+        use crate::persistence::native::{
+            NativeContentLatchCause, NativeContentLatchState, history_boundary,
+        };
+        use xai_grok_sampling_types::conversation::native_search_history::*;
+
+        for settling in [true, false] {
+            let disk = KpbDisk::default();
+            disk.acked
+                .store(settling, std::sync::atomic::Ordering::SeqCst);
+            let latch = std::sync::Arc::new(std::sync::Mutex::new(Gaps4LatchDisk::default()));
+
+            let img_url: std::sync::Arc<str> = "data:image/png;base64,ROLLBACK_CAUSE".into();
+            let mut u_img_inner = match ConversationItem::user("rollback cause img") {
+                ConversationItem::User(u) => u,
+                _ => unreachable!(),
+            };
+            u_img_inner.add_image(img_url.as_ref());
+            let u_img = ConversationItem::User(u_img_inner);
+            let initial = vec![u_img.clone()];
+            *disk.history.lock().unwrap() = initial.clone();
+
+            let (mut actor, _c, _ev, worker) = gaps4_make_actor(
+                disk.clone(),
+                latch.clone(),
+                initial.clone(),
+                crate::actor::NativeTimeouts::PRODUCTION,
+                Some(settling),
+            );
+            actor.bootstrap_native_history().await;
+
+            let cause = NativeContentLatchCause {
+                request: "req-rollback".into(),
+                lease: 1,
+                turn: 1,
+                item_digests: [history_boundary(std::slice::from_ref(&u_img))
+                    .unwrap()
+                    .digest]
+                .into_iter()
+                .collect(),
+                call_ids: Default::default(),
+            };
+            actor.fail_native_known_bad_with_options(
+                NativeUnavailable::Fidelity,
+                false,
+                Some(cause.clone()),
+                false,
+                Some(["prior-codex-digest".to_owned()].into_iter().collect()),
+                true,
+            );
+            actor
+                .persist_native_content_latch_if_needed("test_seed")
+                .await;
+            assert!(!actor.state.native.persisted_content_latch_dirty);
+
+            // Inject transient sidecar write failure -> image_strip is refused.
+            latch.lock().unwrap().write_err = Some(NativeUnavailable::Persistence);
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let strip = actor.strip_conversation_images(std::slice::from_ref(&img_url));
+            actor.reply_strip(strip, tx).await;
+            assert!(matches!(
+                rx.await.unwrap(),
+                crate::StripOutcome::WriteFailed { stripped: 1 }
+            ));
+
+            // Memory Causes, prior_codex_digests, and dirty flag MUST be preserved (not destroyed to Unknown).
+            assert_eq!(
+                actor.state.native.content_latch,
+                NativeContentLatchState::Causes(vec![cause.clone()]),
+                "G3-L1a rollback (settling={settling}): refused rewrite must not destroy Causes to Unknown"
+            );
+            assert!(
+                !actor.state.native.content_latch_prior_codex_digests.is_empty(),
+                "G3-L1a rollback (settling={settling}): refused rewrite must preserve prior_codex_digests"
+            );
+            assert!(
+                !actor.state.native.persisted_content_latch_dirty,
+                "G3-L1a rollback (settling={settling}): refused rewrite must not leave dirty=true to poison disk on next command"
+            );
+
+            // Disk heals -> end-of-command flush MUST NOT overwrite disk's Causes with Unknown,
+            // and manual /compact after compacting away `u_img` MUST succeed.
+            latch.lock().unwrap().write_err = None;
+            actor
+                .persist_native_content_latch_if_needed("handle_command")
+                .await;
+            assert!(
+                matches!(
+                    latch.lock().unwrap().stored.as_ref().map(|l| &l.state),
+                    Some(NativeContentLatchState::Causes(_))
+                ),
+                "G3-L1a rollback (settling={settling}): disk sidecar must still hold Causes after disk heals"
+            );
+
+            actor.replace_conversation(vec![ConversationItem::user("[compacted clean]")], true);
+            if actor.state.native.pending_rewrite.is_some() {
+                actor.settle_native_rewrite_detailed().await.unwrap();
+            } else {
+                // Non-settling plain replace needs disk sync for manual compact verify.
+                *disk.history.lock().unwrap() = actor.state.conversation.clone();
+            }
+            assert_eq!(
+                actor.recover_native_history_after_manual_compact().await,
+                Ok(Some(NativeUnavailable::Fidelity)),
+                "G3-L1a rollback (settling={settling}): manual /compact must still recover once cause is compacted away"
+            );
+            worker.abort();
+        }
+    }
+
+    /// Review finding 3 (G3-L1a + G3-a on non-settling storage):
+    /// When `rewrites_settle() == false` and `reload_after_reject == true` (for example after a
+    /// boot sidecar read failure leaves an unread `Causes` sidecar on disk), an in-place rewrite
+    /// (`image_strip` / `switch_projection` / `model_bound_strip`) MUST be refused so it cannot
+    /// mutate items while the unread sidecar stays on disk with pre-mutation digests.
+    #[tokio::test]
+    async fn fleet_finding2_gaps4_review_non_settling_inplace_rewrite_refuses_while_reload_after_reject_pending()
+    {
+        use crate::persistence::native::{
+            NATIVE_CONTENT_LATCH_SCHEMA_VERSION, NativeContentLatchCause, NativeContentLatchState,
+            NativePersistedContentLatch, history_boundary,
+        };
+        use xai_grok_sampling_types::conversation::native_search_history::*;
+
+        let img_url: std::sync::Arc<str> = "data:image/png;base64,NONSETTLE_RL".into();
+        let mut u_img_inner = match ConversationItem::user("non-settling unread sidecar") {
+            ConversationItem::User(u) => u,
+            _ => unreachable!(),
+        };
+        u_img_inner.add_image(img_url.as_ref());
+        let u_img = ConversationItem::User(u_img_inner);
+        let initial = vec![u_img.clone()];
+        let initial_boundary = history_boundary(&initial).unwrap();
+
+        let cause = NativeContentLatchCause {
+            request: "req-nonsettle-rl".into(),
+            lease: 1,
+            turn: 1,
+            item_digests: [history_boundary(std::slice::from_ref(&u_img))
+                .unwrap()
+                .digest]
+            .into_iter()
+            .collect(),
+            call_ids: Default::default(),
+        };
+        let persisted = NativePersistedContentLatch {
+            schema_version: NATIVE_CONTENT_LATCH_SCHEMA_VERSION,
+            lineage: Some("mock".into()),
+            reason: NativeUnavailable::Fidelity,
+            state: NativeContentLatchState::Causes(vec![cause]),
+            prior_codex_digests: Vec::new(),
+        };
+
+        let disk = KpbDisk::default();
+        disk.acked.store(false, std::sync::atomic::Ordering::SeqCst);
+        *disk.history.lock().unwrap() = initial.clone();
+        let latch = std::sync::Arc::new(std::sync::Mutex::new(Gaps4LatchDisk {
+            read_err: Some(NativeUnavailable::Indeterminate),
+            stored: Some(persisted),
+            ..Default::default()
+        }));
+
+        {
+            let (mut actor, _c, _ev, worker) = gaps4_make_actor(
+                disk.clone(),
+                latch.clone(),
+                initial.clone(),
+                crate::actor::NativeTimeouts::PRODUCTION,
+                Some(false),
+            );
+            actor.bootstrap_native_history().await;
+            assert!(!actor.rewrites_settle());
+            assert!(actor.state.native.reload_after_reject);
+            assert_eq!(actor.state.native.content_latch, NativeContentLatchState::None);
+
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let strip = actor.strip_conversation_images(std::slice::from_ref(&img_url));
+            actor.reply_strip(strip, tx).await;
+            let outcome = rx.await.unwrap();
+            assert!(
+                matches!(outcome, crate::StripOutcome::WriteFailed { stripped: 1 }),
+                "non-settling image_strip MUST refuse while reload_after_reject is pending, got {outcome:?}"
+            );
+            assert_eq!(
+                history_boundary(&actor.state.conversation).unwrap(),
+                initial_boundary,
+                "memory conversation must stay unchanged"
+            );
+            assert_eq!(
+                history_boundary(&disk.history.lock().unwrap()).unwrap(),
+                initial_boundary,
+                "disk conversation must stay unchanged"
+            );
+            worker.abort();
+        }
+
+        // Disk heals and process restarts -> original Causes still match unchanged item, so manual
+        // /compact MUST refuse.
+        latch.lock().unwrap().read_err = None;
+        let disk_items = disk.history.lock().unwrap().clone();
+        let (mut actor2, _c2, _ev2, worker2) = gaps4_make_actor(
+            disk.clone(),
+            latch.clone(),
+            disk_items,
+            crate::actor::NativeTimeouts::PRODUCTION,
+            Some(true),
+        );
+        actor2.bootstrap_native_history().await;
+        assert_eq!(
+            actor2.recover_native_history_after_manual_compact().await,
+            Err(NativeUnavailable::Fidelity)
+        );
+        worker2.abort();
+    }
+
+    /// Review finding 4 (G3-a):
+    /// In the legacy `StaleHistory` branch, a permanently corrupt sidecar (`InvalidReference`)
+    /// latches fail-closed non-clearable `Unknown` (so manual `/compact` refuses with
+    /// `cause_unknown`), and MUST clear `reload_after_reject` (matching Branch B) so plain
+    /// compactions are not permanently wedged on `ReloadPending`.
+    #[tokio::test]
+    async fn fleet_finding2_gaps4_review_g3_a_corrupt_sidecar_in_legacy_branch_fails_closed_without_wedging_reload()
+    {
+        use crate::persistence::native::NativeContentLatchState;
+        use xai_grok_sampling_types::conversation::native_search_history::*;
+
+        let (base, _cp_items, _) = kpb_completed();
+        let stale_chat = vec![
+            ConversationItem::user("g3a corrupt user"),
+            ConversationItem::assistant("g3a corrupt assistant"),
+        ];
+        let disk = KpbDisk::with(&base);
+        *disk.history.lock().unwrap() = stale_chat.clone();
+        let latch = std::sync::Arc::new(std::sync::Mutex::new(Gaps4LatchDisk {
+            read_err: Some(NativeUnavailable::Indeterminate),
+            ..Default::default()
+        }));
+        let (mut actor, _c, _ev, worker) = gaps4_make_actor(
+            disk.clone(),
+            latch.clone(),
+            stale_chat.clone(),
+            crate::actor::NativeTimeouts::PRODUCTION,
+            None,
+        );
+        let raw_auth = serde_json::to_vec(&serde_json::json!({
+            "lineage": "mock",
+            "high_water": 1,
+            "transaction": "legacy-tx",
+        }))
+        .unwrap();
+        *_c.authority_bytes.lock().unwrap() = Some(std::sync::Arc::<[u8]>::from(raw_auth));
+
+        actor.bootstrap_native_history().await;
+        assert!(actor.state.native.reload_after_reject);
+
+        // Now sidecar read returns a permanent corruption error (`InvalidReference`).
+        latch.lock().unwrap().read_err = Some(NativeUnavailable::InvalidReference);
+        actor.reload_after_reject_timeout().await;
+        assert_eq!(
+            actor.state.native.unavailable,
+            Some(NativeUnavailable::InvalidReference)
+        );
+        assert_eq!(
+            actor.state.native.content_latch,
+            NativeContentLatchState::Unknown
+        );
+        assert!(actor.state.native.persisted_content_latch_present);
+        assert!(
+            !actor.state.native.reload_after_reject,
+            "G3-a: permanent corrupt sidecar already latched Unknown; must not wedge reload_after_reject=true forever"
+        );
+        assert_eq!(
+            actor.recover_native_history_after_manual_compact().await,
+            Err(NativeUnavailable::InvalidReference)
+        );
+        worker.abort();
+    }

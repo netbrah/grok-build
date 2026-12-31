@@ -10,11 +10,16 @@ use super::persistence::PersistenceMsg;
 pub(crate) struct ChannelChatPersistence {
     tx: mpsc::UnboundedSender<PersistenceMsg>,
     loaded_pin: Option<xai_chat_state::persistence::native::LoadedHistoryPin>,
+    supports_content_latch: bool,
 }
 
 impl ChannelChatPersistence {
     pub(crate) fn new(tx: mpsc::UnboundedSender<PersistenceMsg>) -> Self {
-        Self { tx, loaded_pin: None }
+        Self {
+            tx,
+            loaded_pin: None,
+            supports_content_latch: false,
+        }
     }
 
     /// The session's persistence, carrying the pin of the load that made it (kp-wedge item 1).
@@ -22,6 +27,7 @@ impl ChannelChatPersistence {
         Self {
             tx: handle.tx.clone(),
             loaded_pin: handle.take_loaded_history_pin(),
+            supports_content_latch: !handle.is_noop(),
         }
     }
 
@@ -89,6 +95,40 @@ impl ChatPersistence for ChannelChatPersistence {
         let _ = self
             .tx
             .send(PersistenceMsg::ReadNativeHistory { respond_to });
+        receiver
+    }
+    fn read_native_content_latch(
+        &mut self,
+    ) -> oneshot::Receiver<
+        Result<
+            Option<xai_chat_state::persistence::native::NativePersistedContentLatch>,
+            xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+        >,
+    > {
+        let (respond_to, receiver) = oneshot::channel();
+        if self.supports_content_latch {
+            let _ = self
+                .tx
+                .send(PersistenceMsg::ReadNativeContentLatch { respond_to });
+        } else {
+            let _ = respond_to.send(Ok(None));
+        }
+        receiver
+    }
+    fn persist_native_content_latch_and_ack(
+        &mut self,
+        latch: Option<xai_chat_state::persistence::native::NativePersistedContentLatch>,
+    ) -> oneshot::Receiver<
+        Result<(), xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable>,
+    > {
+        let (respond_to, receiver) = oneshot::channel();
+        if self.supports_content_latch {
+            let _ = self
+                .tx
+                .send(PersistenceMsg::PersistNativeContentLatchAndAck { latch, respond_to });
+        } else {
+            let _ = respond_to.send(Ok(()));
+        }
         receiver
     }
     fn read_native_reconcile(

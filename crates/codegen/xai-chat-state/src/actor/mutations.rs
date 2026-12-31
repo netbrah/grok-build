@@ -49,6 +49,15 @@ pub(super) enum StripAck {
     /// No settling storage: memory already took the strip and the strip-flavor replace was
     /// sent; this is its disk ack.
     Disk(tokio::sync::oneshot::Receiver<std::io::Result<()>>),
+    /// No settling storage with an active content latch (G3-L1a): defer mutating memory and
+    /// writing the strip until the `Unknown` sidecar promotion is durably persisted.
+    PendingLatchPersist {
+        candidate: Vec<ConversationItem>,
+        snapshots_capture: bool,
+    },
+    /// No settling storage with `reload_after_reject == true`: refuse in-place strip/switch
+    /// before mutating memory or disk because an unread content-latch sidecar may sit on disk.
+    RefusedReloadPending,
     /// A settling storage: the strip waits as the rewrite intent; memory takes it only when
     /// `settle_native_rewrite` reports it landed.
     Settle,
@@ -166,8 +175,72 @@ impl ChatStateActor {
         needs_reload: bool,
         cause: Option<crate::persistence::native::NativeContentLatchCause>,
     ) {
+        self.fail_native_known_bad_with_options(reason, needs_reload, cause, false, None, true);
+    }
+
+    fn record_content_latch_cause_only(
+        &mut self,
+        reason: xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+        cause: Option<crate::persistence::native::NativeContentLatchCause>,
+        unchecked_response: bool,
+        prior_codex_digests: Option<std::collections::BTreeSet<String>>,
+        mark_dirty: bool,
+    ) {
         use super::ManualCompactRecoveryClass;
         use crate::persistence::native::NativeContentLatchState;
+        let incoming_class = Self::manual_compact_recovery_class(reason);
+        if incoming_class == ManualCompactRecoveryClass::Content || unchecked_response {
+            let valid_cause = cause.filter(|c| {
+                !(incoming_class == ManualCompactRecoveryClass::Content
+                    && matches!(
+                        reason,
+                        xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Capacity
+                            | xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::UnsupportedVersion
+                    ))
+                    && !c.request.is_empty()
+                    && !c.item_digests.is_empty()
+            });
+            match (&mut self.state.native.content_latch, valid_cause) {
+                (NativeContentLatchState::Unknown, _) => {}
+                (state @ NativeContentLatchState::None, Some(c)) => {
+                    Self::record_prior_codex_digests_for_cause(
+                        &mut self.state.native.content_latch_prior_codex_digests,
+                        &c,
+                        prior_codex_digests,
+                    );
+                    *state = NativeContentLatchState::Causes(vec![c]);
+                }
+                (NativeContentLatchState::Causes(causes), Some(c)) => {
+                    Self::record_prior_codex_digests_for_cause(
+                        &mut self.state.native.content_latch_prior_codex_digests,
+                        &c,
+                        prior_codex_digests,
+                    );
+                    if !causes.contains(&c) {
+                        causes.push(c);
+                    }
+                }
+                (state, _) => {
+                    *state = NativeContentLatchState::Unknown;
+                    self.state.native.content_latch_prior_codex_digests.clear();
+                }
+            }
+            if mark_dirty {
+                self.state.native.persisted_content_latch_dirty = true;
+            }
+        }
+    }
+
+    pub(super) fn fail_native_known_bad_with_options(
+        &mut self,
+        reason: xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+        needs_reload: bool,
+        cause: Option<crate::persistence::native::NativeContentLatchCause>,
+        unchecked_response: bool,
+        prior_codex_digests: Option<std::collections::BTreeSet<String>>,
+        mark_dirty: bool,
+    ) {
+        use super::ManualCompactRecoveryClass;
         let incoming_class = Self::manual_compact_recovery_class(reason);
         let should_replace_reason = match self.state.native.unavailable {
             None => true,
@@ -181,56 +254,119 @@ impl ChatStateActor {
         if should_replace_reason {
             self.state.native.unavailable = Some(reason);
         }
-        if incoming_class == ManualCompactRecoveryClass::Content {
-            let valid_cause = cause.filter(|c| {
-                !matches!(
-                    reason,
-                    xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Capacity
-                        | xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::UnsupportedVersion
-                ) && !c.request.is_empty()
-                    && !c.item_digests.is_empty()
-            });
-            match (&mut self.state.native.content_latch, valid_cause) {
-                (NativeContentLatchState::Unknown, _) => {}
-                (state @ NativeContentLatchState::None, Some(c)) => {
-                    *state = NativeContentLatchState::Causes(vec![c]);
-                }
-                (NativeContentLatchState::Causes(causes), Some(c)) => {
-                    if !causes.contains(&c) {
-                        causes.push(c);
-                    }
-                }
-                (state, None) => {
-                    *state = NativeContentLatchState::Unknown;
-                }
-            }
-        }
+        self.record_content_latch_cause_only(
+            reason,
+            cause,
+            unchecked_response,
+            prior_codex_digests,
+            mark_dirty,
+        );
         self.state.native.unavailable_clearable = false;
         self.state.native.unavailable_epoch =
             self.state.native.unavailable_epoch.saturating_add(1);
         self.state.native.reload_after_reject |= needs_reload;
     }
 
-    /// Build a concrete turn/response cause from a capture lease and its attempt slice for
-    /// turn-scoped `Content`-class failures. Returns `None` for non-content reasons, store-wide
-    /// limits (`Capacity`, `UnsupportedVersion`), empty request ids, or attempts without ordinary
-    /// item digests (fail closed).
-    pub(super) fn build_content_latch_cause(
+    /// Latch (or preserve) a clearable `Indeterminate` while recording an unchecked-response cause
+    /// (or `Unknown` when no cause can be built) into `content_latch` (G3-L2).
+    ///
+    /// Never turns a non-clearable / known-bad latch back into a clearable one, and never marks a
+    /// non-`Indeterminate` reason as clearable.
+    pub(super) fn fail_native_clearable_with_cause_and_prior(
+        &mut self,
         reason: xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+        needs_reload: bool,
+        cause: Option<crate::persistence::native::NativeContentLatchCause>,
+        unchecked_response: bool,
+        prior_codex_digests: Option<std::collections::BTreeSet<String>>,
+        mark_dirty: bool,
+    ) {
+        let known_bad_active =
+            self.state.native.unavailable.is_some() && !self.state.native.unavailable_clearable;
+        if known_bad_active || !Self::is_clearable_io_reason(reason) {
+            self.fail_native_known_bad_with_options(
+                reason,
+                needs_reload,
+                cause,
+                unchecked_response,
+                prior_codex_digests,
+                mark_dirty,
+            );
+            return;
+        }
+        self.state.native.unavailable = Some(reason);
+        self.state.native.unavailable_clearable = true;
+        self.record_content_latch_cause_only(
+            reason,
+            cause,
+            unchecked_response,
+            prior_codex_digests,
+            mark_dirty,
+        );
+        self.state.native.unavailable_epoch =
+            self.state.native.unavailable_epoch.saturating_add(1);
+        self.state.native.reload_after_reject |= needs_reload;
+    }
+
+    fn record_prior_codex_digests_for_cause(
+        map: &mut std::collections::BTreeMap<
+            (String, u64, u64),
+            std::collections::BTreeSet<String>,
+        >,
+        cause: &crate::persistence::native::NativeContentLatchCause,
+        prior_codex_digests: Option<std::collections::BTreeSet<String>>,
+    ) {
+        let key = (cause.request.clone(), cause.lease, cause.turn);
+        let Some(prior) = prior_codex_digests else {
+            // Unprovable order is monotonic: explicitly pin this key to the empty set so a later
+            // call for the same `(request, lease, turn)` cannot widen it back to non-empty.
+            map.entry(key)
+                .and_modify(|existing| existing.clear())
+                .or_default();
+            return;
+        };
+        let filtered: std::collections::BTreeSet<String> = prior
+            .into_iter()
+            .filter(|d| !d.is_empty() && !cause.item_digests.contains(d))
+            .collect();
+        map.entry(key)
+            .and_modify(|existing| existing.retain(|d| filtered.contains(d)))
+            .or_insert(filtered);
+    }
+
+    /// Snapshot the SHA-256 `history_boundary` digests of every `BackendToolKind::CodexRawInput`
+    /// item already present in `self.state.conversation` BEFORE a new capture lease's turn runs.
+    /// Returns an empty set if any item cannot be hashed (fail closed).
+    pub(super) fn snapshot_prior_codex_raw_digests(&self) -> std::collections::BTreeSet<String> {
+        use crate::persistence::native::history_boundary;
+        let mut digests = std::collections::BTreeSet::new();
+        for item in &self.state.conversation {
+            if let ConversationItem::BackendToolCall(backend) = item
+                && matches!(
+                    &backend.kind,
+                    xai_grok_sampling_types::BackendToolKind::CodexRawInput(_)
+                )
+            {
+                let Ok(boundary) = history_boundary(std::slice::from_ref(item)) else {
+                    return std::collections::BTreeSet::new();
+                };
+                digests.insert(boundary.digest);
+            }
+        }
+        digests
+    }
+
+    /// Build a `NativeContentLatchCause` from a capture lease and its attempts regardless of
+    /// `reason`'s recovery class (used both for `Content` failures and for N2 relation-masked
+    /// `capture_build` failures whose response content was never verified). Returns `None` if the
+    /// request id or ordinary item digests are empty (fail closed -> `Unknown`).
+    pub(super) fn build_unchecked_response_cause(
         lease: &xai_grok_sampling_types::conversation::native_search_history::NativeCaptureLease,
         attempts: &[std::sync::Arc<
             xai_grok_sampling_types::conversation::native_search_history::NativeAttemptEvidence,
         >],
     ) -> Option<crate::persistence::native::NativeContentLatchCause> {
-        use super::ManualCompactRecoveryClass;
-        use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
-        if Self::manual_compact_recovery_class(reason) != ManualCompactRecoveryClass::Content
-            || matches!(
-                reason,
-                NativeUnavailable::Capacity | NativeUnavailable::UnsupportedVersion
-            )
-            || lease.request().is_empty()
-        {
+        if lease.request().is_empty() {
             return None;
         }
         let mut item_digests = std::collections::BTreeSet::new();
@@ -280,6 +416,30 @@ impl ChatStateActor {
             item_digests,
             call_ids,
         })
+    }
+
+    /// Build a concrete turn/response cause from a capture lease and its attempt slice for
+    /// turn-scoped `Content`-class failures. Returns `None` for non-content reasons, store-wide
+    /// limits (`Capacity`, `UnsupportedVersion`), empty request ids, or attempts without ordinary
+    /// item digests (fail closed).
+    pub(super) fn build_content_latch_cause(
+        reason: xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+        lease: &xai_grok_sampling_types::conversation::native_search_history::NativeCaptureLease,
+        attempts: &[std::sync::Arc<
+            xai_grok_sampling_types::conversation::native_search_history::NativeAttemptEvidence,
+        >],
+    ) -> Option<crate::persistence::native::NativeContentLatchCause> {
+        use super::ManualCompactRecoveryClass;
+        use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
+        if Self::manual_compact_recovery_class(reason) != ManualCompactRecoveryClass::Content
+            || matches!(
+                reason,
+                NativeUnavailable::Capacity | NativeUnavailable::UnsupportedVersion
+            )
+        {
+            return None;
+        }
+        Self::build_unchecked_response_cause(lease, attempts)
     }
 
     pub(super) fn build_content_latch_cause_from_digests(
@@ -367,16 +527,518 @@ impl ChatStateActor {
         })
     }
 
-    /// Promote recorded `Content` latch causes to `Unknown` when a non-compaction rewrite
-    /// mutates conversation items in place (e.g. `SwitchProjection`, `ImageStrip`), because
-    /// mutated items no longer match the original `history_boundary` digests recorded at latch.
-    pub(super) fn invalidate_content_latch_digests_on_inplace_mutation(&mut self) {
-        if matches!(
+    fn has_active_content_latch(&self) -> bool {
+        !matches!(
             self.state.native.content_latch,
-            crate::persistence::native::NativeContentLatchState::Causes(_)
+            crate::persistence::native::NativeContentLatchState::None
+        ) || self.state.native.persisted_content_latch_dirty
+            || self.state.native.unavailable.is_some_and(|reason| {
+                Self::manual_compact_recovery_class(reason)
+                    == super::ManualCompactRecoveryClass::Content
+            })
+    }
+
+    /// Promote recorded `Content` latch causes to `Unknown` when a non-compaction rewrite
+    /// mutates conversation items in place (e.g. `SwitchProjection`, `ImageStrip`,
+    /// `ModelBoundStrip`), because mutated items no longer match the original `history_boundary`
+    /// digests recorded at latch.
+    pub(super) fn invalidate_content_latch_digests_on_inplace_mutation(&mut self) {
+        use crate::persistence::native::NativeContentLatchState;
+        match self.state.native.content_latch {
+            NativeContentLatchState::Causes(_) => {
+                self.state.native.content_latch = NativeContentLatchState::Unknown;
+                self.state.native.content_latch_prior_codex_digests.clear();
+                self.state.native.unavailable_clearable = false;
+                self.state.native.persisted_content_latch_dirty = true;
+            }
+            NativeContentLatchState::Unknown => {
+                let was_clearable = self.state.native.unavailable_clearable;
+                self.state.native.unavailable_clearable = false;
+                if was_clearable || !self.state.native.persisted_content_latch_present {
+                    self.state.native.persisted_content_latch_dirty = true;
+                }
+            }
+            NativeContentLatchState::None
+            | NativeContentLatchState::ClearableCauses(_)
+            | NativeContentLatchState::ClearableUnknown => {
+                if self.state.native.unavailable.is_some_and(|reason| {
+                    Self::manual_compact_recovery_class(reason)
+                        == super::ManualCompactRecoveryClass::Content
+                }) {
+                    let was_clearable = self.state.native.unavailable_clearable;
+                    self.state.native.content_latch = NativeContentLatchState::Unknown;
+                    self.state.native.content_latch_prior_codex_digests.clear();
+                    self.state.native.unavailable_clearable = false;
+                    if was_clearable || !self.state.native.persisted_content_latch_present {
+                        self.state.native.persisted_content_latch_dirty = true;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Formal G3-L1a: promote any active content latch to non-clearable `Unknown` and durably
+    /// persist the sidecar BEFORE an in-place rewrite (`image_strip`, `switch_projection`,
+    /// `model_bound_strip`) mutates conversation items. If sidecar persistence fails, roll back
+    /// the in-memory promotion so a refused rewrite neither destroys `Causes` / clearability nor
+    /// leaves `persisted_content_latch_dirty = true` to poison disk on the next command.
+    async fn try_invalidate_content_latch_for_inplace_mutation(
+        &mut self,
+        site: &'static str,
+    ) -> Result<(), xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable>
+    {
+        if !self.has_active_content_latch() {
+            return Ok(());
+        }
+        let prev_latch = self.state.native.content_latch.clone();
+        let prev_prior = self.state.native.content_latch_prior_codex_digests.clone();
+        let prev_clearable = self.state.native.unavailable_clearable;
+        let prev_dirty = self.state.native.persisted_content_latch_dirty;
+        self.invalidate_content_latch_digests_on_inplace_mutation();
+        if let Err(reason) = self.try_persist_native_content_latch_if_needed(site).await {
+            self.state.native.content_latch = prev_latch;
+            self.state.native.content_latch_prior_codex_digests = prev_prior;
+            self.state.native.unavailable_clearable = prev_clearable;
+            self.state.native.persisted_content_latch_dirty = prev_dirty;
+            self.record_native_refusal(
+                site,
+                "content_latch_persist_refused_rewrite",
+                Some(reason),
+            );
+            return Err(reason);
+        }
+        Ok(())
+    }
+
+    /// Snapshot the current in-memory content latch (including N2 relation-masked unchecked
+    /// response latches and G3-L2 clearable `Indeterminate` latches) for durable sidecar
+    /// persistence. Returns `None` for clean states or pure `DiskRelation` latches with
+    /// `content_latch == None`.
+    pub(super) fn snapshot_persisted_native_content_latch(
+        &self,
+    ) -> Option<crate::persistence::native::NativePersistedContentLatch> {
+        use super::ManualCompactRecoveryClass;
+        use crate::persistence::native::{
+            NATIVE_CONTENT_LATCH_SCHEMA_VERSION, NativeContentLatchState,
+            NativePersistedContentLatch, NativePersistedPriorCodexDigests,
+        };
+        let reason = self.state.native.unavailable?;
+        let is_content_class =
+            Self::manual_compact_recovery_class(reason) == ManualCompactRecoveryClass::Content;
+        let has_content_latch = !matches!(
+            self.state.native.content_latch,
+            NativeContentLatchState::None
+        );
+        if !is_content_class && !has_content_latch {
+            return None;
+        }
+        let persist_clearable =
+            self.state.native.unavailable_clearable && Self::is_clearable_io_reason(reason);
+        let state = match (&self.state.native.content_latch, persist_clearable) {
+            (NativeContentLatchState::Causes(causes), true) => {
+                NativeContentLatchState::ClearableCauses(causes.clone())
+            }
+            (NativeContentLatchState::Causes(causes), false) => {
+                NativeContentLatchState::Causes(causes.clone())
+            }
+            (_, true) => NativeContentLatchState::ClearableUnknown,
+            (_, false) => NativeContentLatchState::Unknown,
+        };
+        let prior_codex_digests = if matches!(
+            state,
+            NativeContentLatchState::Causes(_) | NativeContentLatchState::ClearableCauses(_)
         ) {
-            self.state.native.content_latch =
-                crate::persistence::native::NativeContentLatchState::Unknown;
+            self.state
+                .native
+                .content_latch_prior_codex_digests
+                .iter()
+                .map(|((request, lease, turn), digests)| NativePersistedPriorCodexDigests {
+                    request: request.clone(),
+                    lease: *lease,
+                    turn: *turn,
+                    digests: digests.clone(),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Some(NativePersistedContentLatch {
+            schema_version: NATIVE_CONTENT_LATCH_SCHEMA_VERSION,
+            lineage: self.state.native.lineage.clone(),
+            reason,
+            state,
+            prior_codex_digests,
+        })
+    }
+
+    /// Flush any dirty content-latch state durably to disk and await acknowledgement, returning
+    /// whether persistence succeeded.
+    pub(super) async fn try_persist_native_content_latch_if_needed(
+        &mut self,
+        site: &'static str,
+    ) -> Result<(), xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable>
+    {
+        use crate::persistence::native::NativeContentLatchState;
+        use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
+        if !self.state.native.persisted_content_latch_dirty {
+            return Ok(());
+        }
+        for attempt in 0..2 {
+            let Some(snapshot) = self.snapshot_persisted_native_content_latch() else {
+                self.state.native.persisted_content_latch_dirty = false;
+                return Ok(());
+            };
+            let limit = self.native_timeouts().capture_write;
+            let started = tokio::time::Instant::now();
+            let reply = self
+                .persistence
+                .persist_native_content_latch_and_ack(Some(snapshot));
+            let result = tokio::time::timeout(limit, reply).await;
+            if result.is_err() {
+                self.record_native_timeout(site, limit, started);
+            }
+            match result {
+                Ok(Ok(Ok(()))) => {
+                    self.state.native.persisted_content_latch_dirty = false;
+                    self.state.native.persisted_content_latch_present = true;
+                    return Ok(());
+                }
+                Ok(Ok(Err(NativeUnavailable::Capacity)))
+                    if attempt == 0
+                        && !matches!(
+                            self.state.native.content_latch,
+                            NativeContentLatchState::Unknown
+                        ) =>
+                {
+                    // Serialized causes / prior_codex_digests exceeded NATIVE_CONTROL_BYTES: fail
+                    // closed by promoting to compact non-clearable `Unknown` and retrying durable
+                    // persistence so a restart never boots unlatched.
+                    self.record_native_refusal(
+                        site,
+                        "content_latch_persist_capacity_unknown",
+                        Some(NativeUnavailable::Capacity),
+                    );
+                    self.state.native.content_latch = NativeContentLatchState::Unknown;
+                    self.state.native.content_latch_prior_codex_digests.clear();
+                    self.state.native.unavailable_clearable = false;
+                    self.state.native.persisted_content_latch_dirty = true;
+                }
+                Ok(Ok(Err(reason))) => {
+                    self.record_native_refusal(site, "content_latch_persist_failed", Some(reason));
+                    return Err(reason);
+                }
+                Ok(Err(_)) | Err(_) => {
+                    self.record_native_refusal(
+                        site,
+                        "content_latch_persist_failed",
+                        Some(NativeUnavailable::Indeterminate),
+                    );
+                    return Err(NativeUnavailable::Indeterminate);
+                }
+            }
+        }
+        Err(NativeUnavailable::Indeterminate)
+    }
+
+    /// Best-effort flush of any dirty content-latch state durably to disk and await ack.
+    pub(super) async fn persist_native_content_latch_if_needed(&mut self, site: &'static str) {
+        let _ = self.try_persist_native_content_latch_if_needed(site).await;
+    }
+
+    /// Durably remove the persisted content-latch file before clearing the in-memory latch.
+    /// Fails closed if the removal fails or times out so memory never clears while disk stays
+    /// latched.
+    pub(super) async fn clear_persisted_native_content_latch(
+        &mut self,
+        site: &'static str,
+    ) -> Result<(), xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable>
+    {
+        use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
+        let limit = self.native_timeouts().capture_write;
+        let started = tokio::time::Instant::now();
+        let reply = self.persistence.persist_native_content_latch_and_ack(None);
+        let result = tokio::time::timeout(limit, reply).await;
+        if result.is_err() {
+            self.record_native_timeout(site, limit, started);
+        }
+        match result {
+            Ok(Ok(Ok(()))) => {
+                self.state.native.persisted_content_latch_dirty = false;
+                self.state.native.persisted_content_latch_present = false;
+                Ok(())
+            }
+            Ok(Ok(Err(reason))) => {
+                self.record_native_refusal(site, "content_latch_clear_failed", Some(reason));
+                Err(reason)
+            }
+            Ok(Err(_)) | Err(_) => {
+                self.record_native_refusal(
+                    site,
+                    "content_latch_clear_failed",
+                    Some(NativeUnavailable::Indeterminate),
+                );
+                Err(NativeUnavailable::Indeterminate)
+            }
+        }
+    }
+
+    /// Load and validate any durably persisted content latch at boot (`bootstrap_native_history`)
+    /// or in-process reload (`reload_native_history_from_disk`, `reload_after_reject_timeout`).
+    /// Absence (`Ok(None)`) means no persisted content latch (older or clean session). Any corrupt,
+    /// mismatched, unsupported, unreadable, or timed-out latch record fails closed as `Unknown`.
+    pub(super) async fn load_persisted_native_content_latch(
+        &mut self,
+        site: &'static str,
+    ) -> Result<(), xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable>
+    {
+        use crate::persistence::native::{
+            NATIVE_CONTENT_LATCH_SCHEMA_VERSION, NativeContentLatchState,
+        };
+        use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
+        let limit = if site == "bootstrap_read" {
+            self.native_timeouts().bootstrap_read
+        } else {
+            self.native_timeouts().reload_read
+        };
+        let started = tokio::time::Instant::now();
+        let reply = self.persistence.read_native_content_latch();
+        let result = tokio::time::timeout(limit, reply).await;
+        if result.is_err() {
+            self.record_native_timeout(site, limit, started);
+        }
+        match result {
+            Ok(Ok(Ok(None))) => Ok(()),
+            Ok(Ok(Ok(Some(persisted)))) => {
+                self.state.native.persisted_content_latch_present = true;
+                if persisted.schema_version != NATIVE_CONTENT_LATCH_SCHEMA_VERSION {
+                    self.record_native_refusal(
+                        site,
+                        "content_latch_unsupported_version",
+                        Some(NativeUnavailable::UnsupportedVersion),
+                    );
+                    self.fail_native_known_bad_with_options(
+                        NativeUnavailable::UnsupportedVersion,
+                        false,
+                        None,
+                        true,
+                        None,
+                        false,
+                    );
+                    return Err(NativeUnavailable::UnsupportedVersion);
+                }
+                let lineage_invalid = matches!(persisted.lineage.as_deref(), Some(""))
+                    || matches!(
+                        (
+                            persisted.lineage.as_deref(),
+                            self.state.native.lineage.as_deref(),
+                        ),
+                        (Some(persisted_lineage), Some(expected_lineage))
+                            if !expected_lineage.is_empty() && persisted_lineage != expected_lineage
+                    );
+                if lineage_invalid {
+                    let reason = if Self::manual_compact_recovery_class(persisted.reason)
+                        == super::ManualCompactRecoveryClass::Content
+                    {
+                        persisted.reason
+                    } else {
+                        NativeUnavailable::StaleHistory
+                    };
+                    self.record_native_refusal(site, "content_latch_lineage_mismatch", Some(reason));
+                    self.fail_native_known_bad_with_options(reason, false, None, true, None, false);
+                    return Err(reason);
+                }
+                let known_bad_active = self.state.native.unavailable.is_some()
+                    && !self.state.native.unavailable_clearable;
+                let clearable_allowed =
+                    Self::is_clearable_io_reason(persisted.reason) && !known_bad_active;
+                // When restoring a clearable Indeterminate at boot or explicit disk reload, arm
+                // `reload_after_reject` so automatic recovery runs and clears once disk is verified.
+                // During `reload_read`, `reload_after_reject` was just cleared for the reload itself.
+                let clearable_needs_reload = site != "reload_read";
+                match persisted.state {
+                    NativeContentLatchState::None => {
+                        self.record_native_refusal(
+                            site,
+                            "content_latch_invalid_state",
+                            Some(NativeUnavailable::InvalidReference),
+                        );
+                        self.fail_native_known_bad_with_options(
+                            NativeUnavailable::InvalidReference,
+                            false,
+                            None,
+                            true,
+                            None,
+                            false,
+                        );
+                        Err(NativeUnavailable::InvalidReference)
+                    }
+                    NativeContentLatchState::Unknown => {
+                        self.fail_native_known_bad_with_options(
+                            persisted.reason,
+                            false,
+                            None,
+                            true,
+                            None,
+                            false,
+                        );
+                        Ok(())
+                    }
+                    NativeContentLatchState::ClearableUnknown => {
+                        if clearable_allowed {
+                            self.fail_native_clearable_with_cause_and_prior(
+                                persisted.reason,
+                                clearable_needs_reload,
+                                None,
+                                true,
+                                None,
+                                false,
+                            );
+                        } else {
+                            self.fail_native_known_bad_with_options(
+                                persisted.reason,
+                                false,
+                                None,
+                                true,
+                                None,
+                                false,
+                            );
+                        }
+                        Ok(())
+                    }
+                    NativeContentLatchState::Causes(causes) => {
+                        let valid = !causes.is_empty()
+                            && causes
+                                .iter()
+                                .all(|c| !c.request.is_empty() && !c.item_digests.is_empty());
+                        if !valid {
+                            self.record_native_refusal(
+                                site,
+                                "content_latch_invalid_causes",
+                                Some(persisted.reason),
+                            );
+                            self.fail_native_known_bad_with_options(
+                                persisted.reason,
+                                false,
+                                None,
+                                true,
+                                None,
+                                false,
+                            );
+                            return Ok(());
+                        }
+                        let mut prior_map: std::collections::BTreeMap<
+                            (String, u64, u64),
+                            std::collections::BTreeSet<String>,
+                        > = std::collections::BTreeMap::new();
+                        for entry in persisted.prior_codex_digests {
+                            let digests = entry.digests;
+                            prior_map
+                                .entry((entry.request, entry.lease, entry.turn))
+                                .and_modify(|existing| existing.retain(|d| digests.contains(d)))
+                                .or_insert(digests);
+                        }
+                        for cause in causes {
+                            let key = (cause.request.clone(), cause.lease, cause.turn);
+                            let prior = prior_map.get(&key).cloned();
+                            self.fail_native_known_bad_with_options(
+                                persisted.reason,
+                                false,
+                                Some(cause),
+                                true,
+                                prior,
+                                false,
+                            );
+                        }
+                        Ok(())
+                    }
+                    NativeContentLatchState::ClearableCauses(causes) => {
+                        let valid = !causes.is_empty()
+                            && causes
+                                .iter()
+                                .all(|c| !c.request.is_empty() && !c.item_digests.is_empty());
+                        if !valid {
+                            self.record_native_refusal(
+                                site,
+                                "content_latch_invalid_causes",
+                                Some(persisted.reason),
+                            );
+                            self.fail_native_known_bad_with_options(
+                                persisted.reason,
+                                false,
+                                None,
+                                true,
+                                None,
+                                false,
+                            );
+                            return Ok(());
+                        }
+                        let mut prior_map: std::collections::BTreeMap<
+                            (String, u64, u64),
+                            std::collections::BTreeSet<String>,
+                        > = std::collections::BTreeMap::new();
+                        for entry in persisted.prior_codex_digests {
+                            let digests = entry.digests;
+                            prior_map
+                                .entry((entry.request, entry.lease, entry.turn))
+                                .and_modify(|existing| existing.retain(|d| digests.contains(d)))
+                                .or_insert(digests);
+                        }
+                        for cause in causes {
+                            let key = (cause.request.clone(), cause.lease, cause.turn);
+                            let prior = prior_map.get(&key).cloned();
+                            if clearable_allowed {
+                                self.fail_native_clearable_with_cause_and_prior(
+                                    persisted.reason,
+                                    clearable_needs_reload,
+                                    Some(cause),
+                                    true,
+                                    prior,
+                                    false,
+                                );
+                            } else {
+                                self.fail_native_known_bad_with_options(
+                                    persisted.reason,
+                                    false,
+                                    Some(cause),
+                                    true,
+                                    prior,
+                                    false,
+                                );
+                            }
+                        }
+                        Ok(())
+                    }
+                }
+            }
+            Ok(Ok(Err(reason))) if Self::is_clearable_io_reason(reason) => {
+                self.record_native_refusal(site, "content_latch_read_failed", Some(reason));
+                self.fail_native_io(reason, true);
+                Err(reason)
+            }
+            Ok(Ok(Err(reason))) => {
+                self.state.native.persisted_content_latch_present = true;
+                self.record_native_refusal(site, "content_latch_read_failed", Some(reason));
+                self.fail_native_known_bad_with_options(reason, false, None, true, None, false);
+                Err(reason)
+            }
+            Ok(Err(_)) => {
+                self.record_native_refusal(
+                    site,
+                    "content_latch_reply_dropped",
+                    Some(NativeUnavailable::Indeterminate),
+                );
+                self.fail_native_io(NativeUnavailable::Indeterminate, true);
+                Err(NativeUnavailable::Indeterminate)
+            }
+            Err(_) => {
+                self.record_native_refusal(
+                    site,
+                    "content_latch_read_timeout",
+                    Some(NativeUnavailable::Indeterminate),
+                );
+                self.fail_native_io(NativeUnavailable::Indeterminate, true);
+                Err(NativeUnavailable::Indeterminate)
+            }
         }
     }
 
@@ -397,8 +1059,25 @@ impl ChatStateActor {
         needs_reload: bool,
         cause: Option<crate::persistence::native::NativeContentLatchCause>,
     ) {
+        self.fail_native_io_with_cause_and_prior(reason, needs_reload, cause, None);
+    }
+
+    pub(super) fn fail_native_io_with_cause_and_prior(
+        &mut self,
+        reason: xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+        needs_reload: bool,
+        cause: Option<crate::persistence::native::NativeContentLatchCause>,
+        prior_codex_digests: Option<std::collections::BTreeSet<String>>,
+    ) {
         if !Self::is_clearable_io_reason(reason) {
-            self.fail_native_known_bad_with_cause(reason, needs_reload, cause);
+            self.fail_native_known_bad_with_options(
+                reason,
+                needs_reload,
+                cause,
+                false,
+                prior_codex_digests,
+                true,
+            );
             return;
         }
         if self.state.native.unavailable.is_none() {
@@ -549,18 +1228,41 @@ impl ChatStateActor {
             let changed = self.queue_strip_rewrite(kind, mutate);
             return (changed, (changed > 0).then_some(StripAck::Settle));
         }
+        // Formal G3-L1a: when an in-place strip/switch runs on non-settling storage while a
+        // reload is pending (an unread sidecar may sit on disk) or a content latch exists, do NOT
+        // mutate memory or fire-and-forget the sidecar write here. Refuse if reload is pending, or
+        // return `PendingLatchPersist` so `reply_strip` awaits the timeout-bounded `Unknown`
+        // sidecar persist first and refuses the rewrite (leaving memory and disk unchanged) if
+        // persisting the sidecar fails. Sessions with no latch and no pending reload pay nothing.
+        if matches!(
+            kind,
+            HistoryRewrite::ImageStrip
+                | HistoryRewrite::ModelBoundStrip
+                | HistoryRewrite::SwitchProjection
+        ) && (self.state.native.reload_after_reject || self.has_active_content_latch())
+        {
+            let mut candidate = self.state.conversation.clone();
+            let changed = mutate(&mut candidate);
+            if changed == 0 {
+                return (0, None);
+            }
+            if self.state.native.reload_after_reject {
+                return (changed, Some(StripAck::RefusedReloadPending));
+            }
+            return (
+                changed,
+                Some(StripAck::PendingLatchPersist {
+                    candidate,
+                    snapshots_capture,
+                }),
+            );
+        }
         if snapshots_capture {
             self.snapshot_turn_slice();
         }
         let changed = mutate(&mut self.state.conversation);
         let mut disk_ack = None;
         if changed > 0 {
-            if matches!(
-                kind,
-                HistoryRewrite::ImageStrip | HistoryRewrite::SwitchProjection
-            ) {
-                self.invalidate_content_latch_digests_on_inplace_mutation();
-            }
             self.state.native.loaded_pin = None; // kp-wedge item 1: a whole-file write
             self.state.native.load_disk_baseline = None;
             self.note_native_history_change();
@@ -892,6 +1594,54 @@ impl ChatStateActor {
                     crate::StripOutcome::WriteFailed { stripped }
                 };
                 let _ = reply.send(outcome);
+            }
+            Some((stripped, StripAck::RefusedReloadPending)) => {
+                self.record_native_refusal(
+                    "rewrite_invalidate",
+                    "reload_pending",
+                    Some(xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Indeterminate),
+                );
+                let _ = reply.send(crate::StripOutcome::WriteFailed { stripped });
+            }
+            Some((
+                stripped,
+                StripAck::PendingLatchPersist {
+                    candidate,
+                    snapshots_capture,
+                },
+            )) => {
+                // Formal G3-L1a: await the timeout-bounded `Unknown` sidecar promotion before
+                // applying the in-place rewrite. If sidecar persistence fails, refuse the rewrite
+                // and leave both memory and disk conversation unchanged (rolling back in-memory
+                // latch promotion).
+                if self
+                    .try_invalidate_content_latch_for_inplace_mutation("rewrite_invalidate")
+                    .await
+                    .is_err()
+                {
+                    let _ = reply.send(crate::StripOutcome::WriteFailed { stripped });
+                    return;
+                }
+                if snapshots_capture {
+                    self.snapshot_turn_slice();
+                }
+                self.state.conversation = candidate;
+                self.state.native.loaded_pin = None; // kp-wedge item 1: a whole-file write
+                self.state.native.load_disk_baseline = None;
+                self.note_native_history_change();
+                let ack_rx = self
+                    .persistence
+                    .replace_history_for_strip_and_ack(&self.state.conversation);
+                if snapshots_capture {
+                    self.rebase_turn_capture_offset();
+                }
+                tokio::spawn(async move {
+                    let outcome = match ack_rx.await {
+                        Ok(Ok(())) => crate::StripOutcome::Applied { stripped },
+                        Ok(Err(_)) | Err(_) => crate::StripOutcome::WriteFailed { stripped },
+                    };
+                    let _ = reply.send(outcome);
+                });
             }
             Some((stripped, StripAck::Disk(ack_rx))) => {
                 // Await the disk ack off-actor: the persistence channel already orders the write,
@@ -1232,6 +1982,21 @@ impl ChatStateActor {
             };
             // Ruling A: a strip intent has the storage write the durable pre-strip copy first.
             let rewrite = rewrite.with_pre_strip_backup(intent.strip_backup);
+            if matches!(
+                intent.kind,
+                "image_strip" | "switch_projection" | "model_bound_strip"
+            ) && let Err(reason) = self
+                .try_invalidate_content_latch_for_inplace_mutation("rewrite_invalidate")
+                .await
+            {
+                return Err(make_refusal(
+                    self,
+                    NativeRewriteRefusalBranch::CommitRefused,
+                    None,
+                    compound_route,
+                    Some(reason),
+                ));
+            }
             let write_limit = std::time::Duration::from_secs(5);
             let write_started = tokio::time::Instant::now();
             let acknowledged = tokio::time::timeout(
@@ -1297,8 +2062,14 @@ impl ChatStateActor {
             if let Some(write) = write {
                 self.install_native_checkpoint(Some(write.checkpoint));
             }
-            if matches!(intent.kind, "image_strip" | "switch_projection") {
+            if matches!(
+                intent.kind,
+                "image_strip" | "switch_projection" | "model_bound_strip"
+            ) {
                 self.invalidate_content_latch_digests_on_inplace_mutation();
+                let _ = self
+                    .persist_native_content_latch_if_needed("rewrite_invalidate")
+                    .await;
             }
             self.install_rewritten_conversation(after, intent.compaction, intent.reseed);
             return Ok(());
@@ -1399,6 +2170,10 @@ impl ChatStateActor {
                 self.state.native.lineage = Some(read.lineage);
                 self.install_native_checkpoint(read.checkpoint);
                 self.raise_native_generation_floors();
+                let _ = self.load_persisted_native_content_latch("bootstrap_read").await;
+                let _ = self
+                    .persist_native_content_latch_if_needed("bootstrap_read")
+                    .await;
                 // n17: snapshot the owner-less Pending primaries once, before any lease exists,
                 // and reject them before the kp-port-b load pass.
                 self.state.native.orphan_primaries = self
@@ -1416,6 +2191,7 @@ impl ChatStateActor {
             Ok(Ok(Err(reason))) => {
                 self.record_native_refusal("bootstrap_read", "read_error", Some(reason));
                 self.fail_native_io(reason, Self::is_clearable_io_reason(reason));
+                let _ = self.load_persisted_native_content_latch("bootstrap_read").await;
             }
             Ok(Err(_)) => {
                 self.record_native_refusal(
@@ -1424,6 +2200,7 @@ impl ChatStateActor {
                     Some(NativeUnavailable::Indeterminate),
                 );
                 self.fail_native_io(NativeUnavailable::Indeterminate, true);
+                let _ = self.load_persisted_native_content_latch("bootstrap_read").await;
             }
             Err(_) => {
                 self.record_native_refusal(
@@ -1432,6 +2209,7 @@ impl ChatStateActor {
                     Some(NativeUnavailable::Indeterminate),
                 );
                 self.fail_native_io(NativeUnavailable::Indeterminate, true);
+                let _ = self.load_persisted_native_content_latch("bootstrap_read").await;
             }
         }
     }
@@ -1469,6 +2247,11 @@ impl ChatStateActor {
             .native
             .leases
             .retain(|_, owner| owner.admitted || !owner.capability.is_finished());
+        let active_leases = &self.state.native.leases;
+        self.state
+            .native
+            .lease_prior_codex_digests
+            .retain(|ordinal, _| active_leases.contains_key(ordinal));
         if lineage.is_empty()
             || request.is_empty()
             || self.state.native.lineage.as_deref() != Some(&lineage)
@@ -1578,6 +2361,11 @@ impl ChatStateActor {
         lease.reserve(bytes)?;
         lease.fund_generations(copies, minimum)?;
         self.state.native.next_lease = ordinal;
+        let prior_codex_digests = self.snapshot_prior_codex_raw_digests();
+        self.state
+            .native
+            .lease_prior_codex_digests
+            .insert(ordinal, prior_codex_digests);
         self.state.native.leases.insert(
             ordinal,
             crate::persistence::native::NativeActorLease {
@@ -1685,6 +2473,10 @@ impl ChatStateActor {
             if !owner.admitted {
                 if owner.capture_failure.is_none() {
                     self.state.native.leases.remove(&lease.ordinal());
+                    self.state
+                        .native
+                        .lease_prior_codex_digests
+                        .remove(&lease.ordinal());
                 } else {
                     // The lease stays so the status query can still read its capture
                     // failure, but a finished lease rejects every later attempt, so its
@@ -1748,9 +2540,64 @@ impl ChatStateActor {
         }
         // Guard pre-issued leases against writing under an active unavailable latch or pending
         // reload: never bypass known-bad states or overwrite them with Indeterminate (Finding 1/3).
+        // Formal N2 / G3-L2: if an admitted response arrives under an active latch/reload before
+        // its content is checked, record its unchecked-response cause into `content_latch`
+        // (without altering the active reason classification) so manual `/compact` cannot clear
+        // while that response stays retained. When the active latch is a clearable `Indeterminate`
+        // (or `reload_after_reject` with no known-bad latch), preserve `unavailable_clearable =
+        // true` so same-process automatic reload recovery can clear it, remove the sidecar, and
+        // settle any pending primary via C4 instead of wedging.
+        // Formal G3-L1b (accepted residual): a crash, or a sidecar persist that keeps failing,
+        // between latching in memory here (`capture_pre_latch`) and the sidecar ack below boots
+        // clear on restart with retained content. No write-ahead marker is written at lease
+        // admission (EL decision: avoids an fsync'd write per admitted turn on fleet storage).
         if let Some(reason) = self.state.native.unavailable {
             Self::record_lease_capture_failure(&mut owner.capture_failure, reason);
+            let record_unchecked = attempt.admitted || owner.admitted;
+            let mut unchecked_attempts = Vec::new();
+            if record_unchecked {
+                unchecked_attempts = owner.pending.clone();
+                unchecked_attempts.push(attempt);
+            }
             lease.unavailable(reason);
+            if record_unchecked {
+                let cause = if matches!(
+                    reason,
+                    NativeUnavailable::Capacity | NativeUnavailable::UnsupportedVersion
+                ) {
+                    None
+                } else {
+                    Self::build_unchecked_response_cause(&lease, &unchecked_attempts)
+                };
+                let prior_codex = self
+                    .state
+                    .native
+                    .lease_prior_codex_digests
+                    .get(&lease.ordinal())
+                    .cloned();
+                if self.state.native.unavailable_clearable && Self::is_clearable_io_reason(reason) {
+                    self.fail_native_clearable_with_cause_and_prior(
+                        reason,
+                        false,
+                        cause,
+                        true,
+                        prior_codex,
+                        true,
+                    );
+                } else {
+                    self.fail_native_known_bad_with_options(
+                        reason,
+                        false,
+                        cause,
+                        true,
+                        prior_codex,
+                        true,
+                    );
+                }
+                let _ = self
+                    .persist_native_content_latch_if_needed("capture_pre_latch")
+                    .await;
+            }
             return Err(reason);
         }
         if self.state.native.reload_after_reject {
@@ -1758,6 +2605,32 @@ impl ChatStateActor {
                 &mut owner.capture_failure,
                 NativeUnavailable::Indeterminate,
             );
+            let record_unchecked = attempt.admitted || owner.admitted;
+            let mut unchecked_attempts = Vec::new();
+            if record_unchecked {
+                unchecked_attempts = owner.pending.clone();
+                unchecked_attempts.push(attempt);
+            }
+            if record_unchecked {
+                let cause = Self::build_unchecked_response_cause(&lease, &unchecked_attempts);
+                let prior_codex = self
+                    .state
+                    .native
+                    .lease_prior_codex_digests
+                    .get(&lease.ordinal())
+                    .cloned();
+                self.fail_native_clearable_with_cause_and_prior(
+                    NativeUnavailable::Indeterminate,
+                    true,
+                    cause,
+                    true,
+                    prior_codex,
+                    true,
+                );
+                let _ = self
+                    .persist_native_content_latch_if_needed("capture_pre_latch")
+                    .await;
+            }
             return Err(NativeUnavailable::Indeterminate);
         }
         if !attempt.admitted && !owner.admitted {
@@ -1825,9 +2698,41 @@ impl ChatStateActor {
             Err(reason) => {
                 Self::record_lease_capture_failure(&mut owner.capture_failure, reason);
                 lease.unavailable(reason);
-                let cause = Self::build_content_latch_cause(reason, &lease, &attempts);
+                // Formal N2 (Option b): `append_with_publication` may fail a disk-relation check
+                // (`validate`, `matches_history`, lineage) before verifying the response's content.
+                // Keep the `DiskRelation` reason classification unchanged, while still recording
+                // the unchecked response as a content cause (or `Unknown` if unbuildable) so
+                // manual `/compact` cannot clear while the unchecked response remains retained.
+                let cause = if matches!(
+                    reason,
+                    NativeUnavailable::Capacity | NativeUnavailable::UnsupportedVersion
+                ) {
+                    None
+                } else {
+                    Self::build_unchecked_response_cause(&lease, &attempts)
+                };
+                let prior_codex = self
+                    .state
+                    .native
+                    .lease_prior_codex_digests
+                    .get(&lease.ordinal())
+                    .cloned();
                 self.record_native_refusal("capture_build", "checkpoint_refused", Some(reason));
-                self.fail_native_known_bad_with_cause(reason, false, cause);
+                // Formal G3-L1b (accepted residual): a crash, or a sidecar persist that keeps
+                // failing, between latching in memory here (`capture_build`) and the sidecar ack
+                // below boots clear on restart with retained content. No write-ahead marker is
+                // written at lease admission (EL decision: avoids an fsync'd write per turn).
+                self.fail_native_known_bad_with_options(
+                    reason,
+                    false,
+                    cause,
+                    true,
+                    prior_codex,
+                    true,
+                );
+                let _ = self
+                    .persist_native_content_latch_if_needed("capture_build")
+                    .await;
                 return Err(reason);
             }
         };
@@ -1924,7 +2829,26 @@ impl ChatStateActor {
                             Self::record_lease_capture_failure(&mut owner.capture_failure, reason);
                         }
                         let cause = Self::build_content_latch_cause(reason, &lease, &attempts);
-                        self.fail_native_known_bad_with_cause(reason, true, cause);
+                        let prior_codex = self
+                            .state
+                            .native
+                            .lease_prior_codex_digests
+                            .get(&lease.ordinal())
+                            .cloned();
+                        // Formal G3-L1b (accepted residual): a crash, or a sidecar persist that
+                        // keeps failing, between latching in memory here (`capture_install`) and
+                        // the sidecar ack below boots clear on restart with retained content.
+                        self.fail_native_known_bad_with_options(
+                            reason,
+                            true,
+                            cause,
+                            false,
+                            prior_codex,
+                            true,
+                        );
+                        let _ = self
+                            .persist_native_content_latch_if_needed("capture_install")
+                            .await;
                         lease.unavailable(reason);
                         return Err(reason);
                     }
@@ -1941,7 +2865,19 @@ impl ChatStateActor {
                     Self::record_lease_capture_failure(&mut owner.capture_failure, reason);
                 }
                 let cause = Self::build_content_latch_cause(reason, &lease, &attempts);
-                self.fail_native_io_with_cause(reason, true, cause);
+                let prior_codex = self
+                    .state
+                    .native
+                    .lease_prior_codex_digests
+                    .get(&lease.ordinal())
+                    .cloned();
+                // Formal G3-L1b (accepted residual): a crash, or a sidecar persist that keeps
+                // failing, between latching in memory here (`capture_write`) and the sidecar ack
+                // below boots clear on restart with retained content.
+                self.fail_native_io_with_cause_and_prior(reason, true, cause, prior_codex);
+                let _ = self
+                    .persist_native_content_latch_if_needed("capture_write")
+                    .await;
                 lease.unavailable(reason);
                 Err(reason)
             }
@@ -2163,7 +3099,19 @@ impl ChatStateActor {
                     &lease,
                     pending.ordinary_digests(),
                 );
-                self.fail_native_io_with_cause(reason, true, cause);
+                let prior_codex = self
+                    .state
+                    .native
+                    .lease_prior_codex_digests
+                    .get(&lease.ordinal())
+                    .cloned();
+                // Formal G3-L1b (accepted residual): a crash, or a sidecar persist that keeps
+                // failing, between latching in memory here (`primary_write`) and the sidecar ack
+                // below boots clear on restart with retained content.
+                self.fail_native_io_with_cause_and_prior(reason, true, cause, prior_codex);
+                let _ = self
+                    .persist_native_content_latch_if_needed("primary_write")
+                    .await;
                 lease.unavailable(reason);
                 Err(reason)
             }

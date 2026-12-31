@@ -496,6 +496,16 @@ impl JsonlStorageAdapter {
             &source_info.id,
         )?;
 
+        let in_place_chat_transformed = options.fork_filter
+            || options.strip_reasoning
+            || (!options.skip_cwd_transform && source_info.cwd != target_info.cwd);
+        copy_native_content_latch_sidecar(
+            &self.session_dir(source_info),
+            &target_dir,
+            target_info.id.0.as_ref(),
+            in_place_chat_transformed,
+        )?;
+
         self.persist_fork_status(source_info, target_info, &target_dir, &options);
 
         Ok(CopySessionResult {
@@ -844,6 +854,79 @@ fn copy_referenced_checkpoints(
         copied += 1;
     }
     Ok(copied)
+}
+
+fn copy_native_content_latch_sidecar(
+    source_session_dir: &Path,
+    target_dir: &Path,
+    target_session_id: &str,
+    in_place_chat_transformed: bool,
+) -> io::Result<()> {
+    use xai_chat_state::persistence::native::{
+        NATIVE_CONTENT_LATCH_SCHEMA_VERSION, NativeContentLatchState, NativePersistedContentLatch,
+    };
+    use xai_grok_sampling_types::conversation::native_search_history::{
+        NATIVE_CONTROL_BYTES, NativeUnavailable,
+    };
+
+    let src = source_session_dir.join("native_content_latch.json");
+    let fail_closed = || NativePersistedContentLatch {
+        schema_version: NATIVE_CONTENT_LATCH_SCHEMA_VERSION,
+        lineage: Some(target_session_id.to_owned()),
+        reason: NativeUnavailable::InvalidReference,
+        state: NativeContentLatchState::Unknown,
+        prior_codex_digests: Vec::new(),
+    };
+
+    let child_latch = match std::fs::symlink_metadata(&src) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {
+            match crate::session::workflow::store::read_bounded_nofollow(&src, NATIVE_CONTROL_BYTES)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<NativePersistedContentLatch>(&bytes).ok())
+            {
+                Some(mut latch) if latch.schema_version == NATIVE_CONTENT_LATCH_SCHEMA_VERSION => {
+                    latch.lineage = Some(target_session_id.to_owned());
+                    if in_place_chat_transformed
+                        || matches!(latch.state, NativeContentLatchState::None)
+                    {
+                        latch.state = NativeContentLatchState::Unknown;
+                        latch.prior_codex_digests.clear();
+                    }
+                    latch
+                }
+                _ => fail_closed(),
+            }
+        }
+        Ok(_) => fail_closed(),
+        Err(error) => return Err(error),
+    };
+
+    let bytes = serde_json::to_vec(&child_latch).map_err(invalid_data)?;
+    let dst = target_dir.join("native_content_latch.json");
+    let tmp = target_dir.join(format!(
+        ".native-content-latch-{}.tmp",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let write_result = (|| -> io::Result<()> {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut file = options.open(&tmp)?;
+        file.write_all(&bytes)?;
+        crate::session::storage::sync_file_durable(&file)?;
+        std::fs::rename(&tmp, &dst)?;
+        crate::session::storage::sync_dir_durable(target_dir)
+    })();
+    if let Err(error) = write_result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(error);
+    }
+    Ok(())
 }
 
 fn invalid_data(error: serde_json::Error) -> io::Error {
