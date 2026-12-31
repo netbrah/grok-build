@@ -309,6 +309,7 @@ impl SessionActor {
         let vote = super::switch_projection::vote_native_history(
             &binding.config.api_backend,
             binding.config.supports_search_tool,
+            binding.config.tool_search,
             &request.tools,
             |spec| spec.name.as_str(),
         );

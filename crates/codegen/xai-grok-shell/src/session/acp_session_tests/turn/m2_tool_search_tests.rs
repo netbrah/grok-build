@@ -1,0 +1,956 @@
+//! M2 tool search on Messages shell acceptance tests (#3, #5, #7, #8, #9, #25, #29 shell aborts).
+
+use super::rate_limit_backoff_tests::{SessionKind, actor_under_test, pump_local_tasks};
+use super::support::test_agent_with_tools;
+use super::*;
+use std::sync::Arc;
+use std::time::Duration;
+use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement;
+use xai_grok_sampling_types::conversation::tool_search::{ToolSearchItem, ToolSearchKind};
+use xai_grok_sampling_types::{ApiBackend, ConversationItem, ToolExposure, ToolSearchMode};
+use xai_grok_test_support::{MockInferenceServer, ScriptedResponse, SseEvent};
+use xai_grok_tools::implementations::grok_build::todo::TodoWriteTool;
+use xai_grok_tools::implementations::search_tool::{SEARCH_TOOL_NAME, SearchTool};
+use xai_grok_tools::implementations::use_tool::UseTool;
+use xai_grok_tools::registry::types::ToolConfig;
+use xai_grok_tools::types::tool_index::ToolSearchIndex;
+
+fn messages_sse_response(blocks: Vec<serde_json::Value>, stop_reason: &str) -> ScriptedResponse {
+    let mut events = vec![serde_json::json!({
+        "type": "message_start",
+        "message": {
+            "id": "msg_m2_test",
+            "type": "message",
+            "role": "assistant",
+            "content": [],
+            "model": "claude-m2-test",
+            "stop_reason": null,
+            "usage": {
+                "input_tokens": 10,
+                "output_tokens": 0,
+                "cache_creation_input_tokens": 0,
+                "cache_read_input_tokens": 0
+            }
+        }
+    })];
+    for (idx, block) in blocks.into_iter().enumerate() {
+        events.push(serde_json::json!({
+            "type": "content_block_start",
+            "index": idx,
+            "content_block": block,
+        }));
+        events.push(serde_json::json!({
+            "type": "content_block_stop",
+            "index": idx,
+        }));
+    }
+    events.push(serde_json::json!({
+        "type": "message_delta",
+        "delta": { "stop_reason": stop_reason },
+        "usage": { "output_tokens": 12, "input_tokens": 10 }
+    }));
+    events.push(serde_json::json!({ "type": "message_stop" }));
+    ScriptedResponse::sse(
+        events
+            .into_iter()
+            .map(|e| SseEvent::data(e.to_string()))
+            .collect(),
+    )
+}
+
+fn seed_m2_mcp_snapshot(actor: &SessionActor) {
+    use crate::session::tool_index::{ServerMetadata, ToolMetadata};
+    let mut snapshot = actor.tool_metadata_snapshot.lock().unwrap();
+    snapshot.tools = vec![
+        ToolMetadata {
+            qualified_name: "shipping__lookup_eta".to_string(),
+            server_name: "shipping".to_string(),
+            tool_name: "lookup_eta".to_string(),
+            description: "Look up shipping ETA by order ID".to_string(),
+            parameters: vec!["order_id".to_string()],
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": { "order_id": { "type": "string" } },
+                "required": ["order_id"]
+            }),
+        },
+        ToolMetadata {
+            qualified_name: "billing__get_invoice".to_string(),
+            server_name: "billing".to_string(),
+            tool_name: "get_invoice".to_string(),
+            description: "Retrieve billing invoice".to_string(),
+            parameters: vec!["invoice_id".to_string()],
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": { "invoice_id": { "type": "string" } }
+            }),
+        },
+    ];
+    snapshot.servers = vec![
+        ServerMetadata {
+            name: "shipping".to_string(),
+            description: Some("Shipping tools".to_string()),
+        },
+        ServerMetadata {
+            name: "billing".to_string(),
+            description: Some("Billing tools".to_string()),
+        },
+    ];
+    snapshot.mcp_initialized = true;
+}
+
+async fn install_m2_tools(actor: &SessionActor) {
+    let agent = test_agent_with_tools(vec![
+        ToolConfig::for_tool::<TodoWriteTool>(),
+        ToolConfig::for_tool::<SearchTool>(),
+        ToolConfig::for_tool::<UseTool>(),
+    ])
+    .await;
+    *actor.agent.borrow_mut() = agent;
+    actor
+        .workspace_ops
+        .bind_local_session(
+            &actor.session_id_string(),
+            actor.tool_context.cwd.as_path().to_path_buf(),
+            actor.tool_context.hunk_tracker_handle.clone(),
+            actor.agent.borrow().tool_bridge().toolset(),
+            None,
+        )
+        .expect("bind m2 test tools");
+}
+
+async fn configure_m2_messages_actor(
+    server: &MockInferenceServer,
+    tool_search: ToolSearchMode,
+) -> Arc<SessionActor> {
+    let retry_policy = xai_grok_sampler::RetryPolicy {
+        max_retries: 0,
+        ..Default::default()
+    };
+    let (actor, _retries) =
+        actor_under_test(server, SessionKind::Main, retry_policy, false).await;
+    install_m2_tools(&actor).await;
+    seed_m2_mcp_snapshot(&actor);
+
+    let mut entry = crate::agent::config::ModelEntry::fallback(
+        "claude-m2-test",
+        &crate::agent::config::EndpointsConfig::default(),
+    );
+    entry.info.api_backend = ApiBackend::Messages;
+    entry.info.supports_search_tool = tool_search.legacy_admission_bit(ApiBackend::Messages);
+    entry.info.tool_search = tool_search;
+    entry.api_base_url = Some(server.url());
+    entry.api_key = Some("test-key".to_string());
+    actor
+        .models_manager
+        .insert_test_entry("claude-m2-test", entry);
+    actor
+        .models_manager
+        .set_current_model_id(acp::ModelId::new("claude-m2-test"));
+
+    let mut cfg = actor
+        .chat_state_handle
+        .get_sampling_config()
+        .await
+        .expect("sampling config");
+    cfg.base_url = server.url();
+    cfg.api_backend = ApiBackend::Messages;
+    cfg.model = "claude-m2-test".to_string();
+    cfg.supports_search_tool = tool_search.legacy_admission_bit(ApiBackend::Messages);
+    cfg.tool_search = tool_search;
+    actor.chat_state_handle.update_sampling_config(cfg);
+    actor
+}
+
+/// Acceptance #25 (Q4): carrier name in sampling-types equals `SEARCH_TOOL_NAME` in tools.
+#[test]
+fn carrier_name_matches_search_tool_name() {
+    assert_eq!(
+        xai_grok_sampling_types::TOOL_SEARCH_CARRIER_NAME,
+        SEARCH_TOOL_NAME
+    );
+}
+
+/// Acceptance #7 (C3 / F8): `select:` grammar works in `Bm25ToolSearchIndex::search_snapshot`,
+/// drops unknown names, returns zero hits when nothing selected, and yields identical results
+/// through both `search_tool` (M1) and `tool_search_results` (M2 answer arm).
+#[tokio::test(flavor = "current_thread")]
+async fn select_grammar_shared_backing() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let server = MockInferenceServer::start().await.expect("mock server");
+            let actor = configure_m2_messages_actor(&server, ToolSearchMode::Client).await;
+
+            let index = crate::session::tool_index::Bm25ToolSearchIndex::new(
+                actor.tool_metadata_snapshot.clone(),
+            );
+            // Exact select with trimming + unknown name dropped.
+            let snap = index.search_snapshot(
+                "select: shipping__lookup_eta , nonexistent_tool , billing__get_invoice ",
+                10,
+            );
+            let names: Vec<&str> = snap.results.iter().map(|r| r.tool_name.as_str()).collect();
+            assert_eq!(
+                names,
+                vec!["shipping__lookup_eta", "billing__get_invoice"],
+                "select: must return exact trimmed matches and drop unknowns"
+            );
+
+            // Empty / all-unknown select returns zero hits (C4).
+            let empty = index.search_snapshot("select:no_such_tool,also_missing", 10);
+            assert!(empty.results.is_empty(), "unknown-only select must be zero hits");
+            let blank = index.search_snapshot("select:   ", 10);
+            assert!(blank.results.is_empty(), "blank select must be zero hits");
+
+            // Shared backing (C3): `tool_search_results` (M2 answer arm) returns identical hits.
+            let m2_hits = actor.tool_search_results(
+                "select:shipping__lookup_eta,unknown,billing__get_invoice",
+                10,
+            );
+            let m2_names: Vec<&str> = m2_hits.iter().map(|r| r.tool_name.as_str()).collect();
+            assert_eq!(m2_names, names, "M1 search_snapshot and M2 tool_search_results agree");
+
+            // Exercise the exact `ToolIndex` trait object backing `SearchTool` (M1 path).
+            let m1_index = xai_grok_tools::types::tool_index::ToolIndex(Arc::new(index));
+            let m1_snap = m1_index.0.search_snapshot(
+                "select:shipping__lookup_eta,unknown,billing__get_invoice",
+                10,
+            );
+            let m1_names: Vec<&str> = m1_snap.results.iter().map(|t| t.tool_name.as_str()).collect();
+            assert_eq!(m1_names, m2_names, "SearchTool M1 and tool_search_results M2 agree");
+        })
+        .await;
+}
+
+/// Acceptance #3 (C1): `pause_turn`, sampling error, and media over-cap resample leave NO
+/// Discovery Call in history.
+#[tokio::test(flavor = "current_thread")]
+async fn m2_uncommitted_stream_mints_no_call() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            // Case 1: pause_turn carrying a search_tool tool_use -> no Discovery Call in history.
+            {
+                let server = MockInferenceServer::start().await.expect("mock server");
+                server.enqueue_response(
+                    "/v1/messages",
+                    messages_sse_response(
+                        vec![serde_json::json!({
+                            "type": "tool_use",
+                            "id": "toolu_pause_1",
+                            "name": SEARCH_TOOL_NAME,
+                            "input": { "query": "select:shipping__lookup_eta", "max_results": 3 }
+                        })],
+                        "pause_turn",
+                    ),
+                );
+                let actor = configure_m2_messages_actor(&server, ToolSearchMode::Client).await;
+                actor
+                    .chat_state_handle
+                    .push_user_message(ConversationItem::user("pause case"));
+                let res = actor
+                    .process_conversation_turn_with_recovery(
+                        "req-m2-pause",
+                        None,
+                        None,
+                        None,
+                        &mut length_salvage::LengthSalvage::new(None),
+                        &mut Default::default(),
+                    )
+                    .await;
+                assert!(res.is_err(), "pause_turn must fail without commit");
+                let conv = actor.chat_state_handle.get_conversation().await;
+                assert!(
+                    conv.iter().all(|item| item.discovery().is_none()),
+                    "pause_turn must mint no Discovery Call: {conv:#?}"
+                );
+
+            }
+
+            // Case 2: HTTP 500 error -> no Discovery Call in history.
+            {
+                let server = MockInferenceServer::start().await.expect("mock server");
+                server.enqueue_response(
+                    "/v1/messages",
+                    ScriptedResponse::text(500, "internal error"),
+                );
+                let actor = configure_m2_messages_actor(&server, ToolSearchMode::Client).await;
+                actor
+                    .chat_state_handle
+                    .push_user_message(ConversationItem::user("error case"));
+                let res = actor
+                    .process_conversation_turn_with_recovery(
+                        "req-m2-err",
+                        None,
+                        None,
+                        None,
+                        &mut length_salvage::LengthSalvage::new(None),
+                        &mut Default::default(),
+                    )
+                    .await;
+                assert!(res.is_err(), "HTTP 500 must fail");
+                let conv = actor.chat_state_handle.get_conversation().await;
+                assert!(
+                    conv.iter().all(|item| item.discovery().is_none()),
+                    "error must mint no Discovery Call: {conv:#?}"
+                );
+
+            }
+
+            // Case 3: media over-cap resample (search_tool + egregious media calls, then clean text)
+            // -> the resampled turn is discarded before commit and mints NO Discovery Call.
+            {
+                let server = MockInferenceServer::start().await.expect("mock server");
+                let mut overcap_blocks = vec![serde_json::json!({
+                    "type": "tool_use",
+                    "id": "toolu_overcap_search",
+                    "name": SEARCH_TOOL_NAME,
+                    "input": { "query": "select:shipping__lookup_eta", "max_results": 3 }
+                })];
+                // 2x over default max (8 images -> 16 is egregious).
+                for i in 0..16 {
+                    overcap_blocks.push(serde_json::json!({
+                        "type": "tool_use",
+                        "id": format!("toolu_img_{i}"),
+                        "name": "image_gen",
+                        "input": { "prompt": format!("cat {i}") }
+                    }));
+                }
+                server.enqueue_response(
+                    "/v1/messages",
+                    messages_sse_response(overcap_blocks, "tool_use"),
+                );
+                server.enqueue_response(
+                    "/v1/messages",
+                    messages_sse_response(
+                        vec![serde_json::json!({ "type": "text", "text": "done after resample" })],
+                        "end_turn",
+                    ),
+                );
+                let actor = configure_m2_messages_actor(&server, ToolSearchMode::Client).await;
+                let agent_with_img = test_agent_with_tools(vec![
+                    ToolConfig::for_tool::<TodoWriteTool>(),
+                    ToolConfig::for_tool::<SearchTool>(),
+                    ToolConfig::for_tool::<UseTool>(),
+                    ToolConfig::for_tool::<
+                        xai_grok_tools::implementations::grok_build::image_gen::ImageGenTool,
+                    >(),
+                ])
+                .await;
+                *actor.agent.borrow_mut() = agent_with_img;
+                actor
+                    .workspace_ops
+                    .bind_local_session(
+                        &actor.session_id_string(),
+                        actor.tool_context.cwd.as_path().to_path_buf(),
+                        actor.tool_context.hunk_tracker_handle.clone(),
+                        actor.agent.borrow().tool_bridge().toolset(),
+                        None,
+                    )
+                    .expect("bind m2 + image_gen tools");
+                actor
+                    .chat_state_handle
+                    .push_user_message(ConversationItem::user("media resample case"));
+                let res = actor
+                    .process_conversation_turn_with_recovery(
+                        "req-m2-overcap",
+                        None,
+                        None,
+                        None,
+                        &mut length_salvage::LengthSalvage::new(None),
+                        &mut Default::default(),
+                    )
+                    .await;
+                assert!(res.is_ok(), "resample turn should succeed: {:?}", res.err());
+                assert_eq!(
+                    server.request_count_for("/v1/messages"),
+                    2,
+                    "media over-cap must resample once"
+                );
+                let conv = actor.chat_state_handle.get_conversation().await;
+                assert!(
+                    conv.iter().all(|item| item.discovery().is_none()),
+                    "discarded over-cap resample must mint no Discovery Call: {conv:#?}"
+                );
+
+            }
+        })
+        .await;
+}
+
+/// Acceptance #5 (C2 / C4): Messages twin of `tool_search_answer_arm_tests` — M2 row calls
+/// `search_tool` + ordinary `todo_write`; second `/v1/messages` request carries
+/// `tool_use(search_tool)` + `tool_result[tool_reference(shipping__lookup_eta)]` BEFORE the
+/// ordinary `todo_write` `tool_result` in ONE user message, declares `shipping__lookup_eta` with
+/// `defer_loading: true`, declares `search_tool`, and emits NO `tool_search_tool_bm25`.
+#[tokio::test(flavor = "current_thread")]
+async fn m2_answer_arm_messages_round_trip() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let server = MockInferenceServer::start().await.expect("mock server");
+            server.enqueue_response(
+                "/v1/messages",
+                messages_sse_response(
+                    vec![
+                        serde_json::json!({
+                            "type": "tool_use",
+                            "id": "toolu_m2_rt_search",
+                            "name": SEARCH_TOOL_NAME,
+                            "input": { "query": "select:shipping__lookup_eta", "max_results": 3 }
+                        }),
+                        serde_json::json!({
+                            "type": "tool_use",
+                            "id": "toolu_m2_rt_todo",
+                            "name": "todo_write",
+                            "input": {
+                                "merge": false,
+                                "todos": [{
+                                    "id": "t1",
+                                    "content": "check eta",
+                                    "status": "completed"
+                                }]
+                            }
+                        }),
+                    ],
+                    "tool_use",
+                ),
+            );
+            server.enqueue_response(
+                "/v1/messages",
+                messages_sse_response(
+                    vec![serde_json::json!({ "type": "text", "text": "ETA ready." })],
+                    "end_turn",
+                ),
+            );
+            let actor = configure_m2_messages_actor(&server, ToolSearchMode::Client).await;
+            actor
+                .chat_state_handle
+                .push_user_message(ConversationItem::user("find shipping eta and track todo"));
+
+            let outcome = tokio::time::timeout(
+                Duration::from_secs(30),
+                actor.process_conversation_turn_with_recovery(
+                    "req-m2-rt",
+                    None,
+                    None,
+                    None,
+                    &mut length_salvage::LengthSalvage::new(None),
+                    &mut Default::default(),
+                ),
+            )
+            .await
+            .expect("turn completes in time");
+            pump_local_tasks().await;
+            assert!(outcome.is_ok(), "M2 turn must succeed: {:?}", outcome.err());
+            assert_eq!(
+                server.request_count_for("/v1/messages"),
+                2,
+                "must execute turn 1 + turn 2 re-entry"
+            );
+
+            let bodies = server.request_bodies();
+            let first = &bodies[0];
+            let second = &bodies[1];
+
+            // Turn 1 declares search_tool (C5), strips use_tool (C5), emits no bm25 (C7).
+            let t1_tools = first["tools"].as_array().expect("turn 1 tools");
+            assert!(
+                t1_tools.iter().any(|t| t["name"] == SEARCH_TOOL_NAME),
+                "M2 turn 1 must declare search_tool: {t1_tools:?}"
+            );
+            assert!(
+                !t1_tools.iter().any(|t| t["name"] == "use_tool"),
+                "M2 turn 1 must strip use_tool: {t1_tools:?}"
+            );
+            assert!(
+                !t1_tools.iter().any(|t| {
+                    matches!(
+                        t.get("type").and_then(serde_json::Value::as_str),
+                        Some("tool_search_tool_bm25_20251119" | "tool_search_tool_regex_20251119")
+                    )
+                }),
+                "M2 turn 1 must emit no hosted bm25/regex server tool: {t1_tools:?}"
+            );
+
+            // Turn 2 declares the discovered tool with defer_loading: true.
+            let t2_tools = second["tools"].as_array().expect("turn 2 tools");
+            assert!(
+                t2_tools.iter().any(|t| {
+                    t["name"] == "shipping__lookup_eta" && t["defer_loading"] == true
+                }),
+                "Turn 2 must declare shipping__lookup_eta with defer_loading: true: {t2_tools:?}"
+            );
+
+            // Turn 2 messages carry assistant [tool_use(search_tool), tool_use(todo_write)]
+            // followed by ONE user message carrying tool_result(search_tool)[tool_reference]
+            // BEFORE tool_result(todo_write) (C2).
+            let msgs = second["messages"].as_array().expect("turn 2 messages");
+            let pair_idx = msgs
+                .iter()
+                .position(|m| {
+                    m["role"] == "assistant"
+                        && m["content"].as_array().is_some_and(|blocks| {
+                            blocks.iter().any(|b| {
+                                b["type"] == "tool_use"
+                                    && b["id"] == "toolu_m2_rt_search"
+                                    && b["name"] == SEARCH_TOOL_NAME
+                            })
+                        })
+                })
+                .expect("Turn 2 assistant must carry tool_use(search_tool)");
+            let user_msg = msgs
+                .get(pair_idx + 1)
+                .expect("user message immediately follows assistant");
+            assert_eq!(user_msg["role"], "user");
+            let user_blocks = user_msg["content"].as_array().expect("user blocks");
+            assert!(user_blocks.len() >= 2, "both tool_results in one user message: {user_blocks:?}");
+            assert_eq!(user_blocks[0]["type"], "tool_result");
+            assert_eq!(user_blocks[0]["tool_use_id"], "toolu_m2_rt_search");
+            let refs = user_blocks[0]["content"]
+                .as_array()
+                .expect("tool_reference block array");
+            assert!(
+                refs.iter().any(|r| {
+                    r["type"] == "tool_reference" && r["tool_name"] == "shipping__lookup_eta"
+                }),
+                "search_tool result must carry tool_reference for shipping__lookup_eta: {refs:?}"
+            );
+            assert_eq!(user_blocks[1]["type"], "tool_result");
+            assert_eq!(user_blocks[1]["tool_use_id"], "toolu_m2_rt_todo");
+
+            // Stored M2 items carry no `id` key (binding condition 3).
+            let conv = actor.chat_state_handle.get_conversation().await;
+            let disc: Vec<_> = conv.iter().filter_map(ConversationItem::discovery).collect();
+            assert_eq!(disc.len(), 2, "stored Call + Output");
+            assert_eq!(disc[0].kind(), ToolSearchKind::Call);
+            assert_eq!(disc[1].kind(), ToolSearchKind::Output);
+            assert!(disc[0].id().is_none() && disc[0].raw().get("id").is_none());
+            assert!(disc[1].id().is_none() && disc[1].raw().get("id").is_none());
+
+
+        })
+        .await;
+}
+
+/// Acceptance #8 (C5): on a Messages Client row, `search_tool` survives `switch_projection.rs`,
+/// `turn.rs`, and `sampler_turn.rs`, while `use_tool` is stripped at all three; on Messages Server,
+/// both are stripped.
+#[tokio::test(flavor = "current_thread")]
+async fn m2_carrier_declared_all_strip_sites_agree() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            // 1. Client row: turn request sends search_tool and strips use_tool (both turn.rs
+            //    and sampler_turn.rs project_bridge_declarations agree).
+            let server = MockInferenceServer::start().await.expect("mock server");
+            server.enqueue_response(
+                "/v1/messages",
+                messages_sse_response(
+                    vec![serde_json::json!({ "type": "text", "text": "ok" })],
+                    "end_turn",
+                ),
+            );
+            let actor = configure_m2_messages_actor(&server, ToolSearchMode::Client).await;
+            actor
+                .chat_state_handle
+                .push_user_message(ConversationItem::user("check strip sites"));
+            let res = actor
+                .process_conversation_turn_with_recovery(
+                    "req-c5-client",
+                    None,
+                    None,
+                    None,
+                    &mut length_salvage::LengthSalvage::new(None),
+                    &mut Default::default(),
+                )
+                .await;
+            assert!(res.is_ok(), "client row turn must pass bridge projection: {:?}", res.err());
+            let body = &server.request_bodies()[0];
+            let tool_names: Vec<&str> = body["tools"]
+                .as_array()
+                .expect("tools array")
+                .iter()
+                .filter_map(|t| t.get("name").and_then(serde_json::Value::as_str))
+                .collect();
+            assert!(
+                tool_names.contains(&SEARCH_TOOL_NAME),
+                "Messages Client row must keep search_tool across turn.rs & sampler_turn.rs: {tool_names:?}"
+            );
+            assert!(
+                !tool_names.contains(&"use_tool"),
+                "Messages Client row must strip use_tool: {tool_names:?}"
+            );
+
+
+            // 2. Server row: both search_tool and use_tool are stripped.
+            let server2 = MockInferenceServer::start().await.expect("mock server");
+            server2.enqueue_response(
+                "/v1/messages",
+                messages_sse_response(
+                    vec![serde_json::json!({ "type": "text", "text": "ok" })],
+                    "end_turn",
+                ),
+            );
+            let actor2 = configure_m2_messages_actor(&server2, ToolSearchMode::Server).await;
+            actor2
+                .chat_state_handle
+                .push_user_message(ConversationItem::user("check server strip"));
+            let res2 = actor2
+                .process_conversation_turn_with_recovery(
+                    "req-c5-server",
+                    None,
+                    None,
+                    None,
+                    &mut length_salvage::LengthSalvage::new(None),
+                    &mut Default::default(),
+                )
+                .await;
+            assert!(res2.is_ok(), "server row turn succeeds: {:?}", res2.err());
+            let body2 = &server2.request_bodies()[0];
+            let tool_names2: Vec<&str> = body2["tools"]
+                .as_array()
+                .expect("tools array")
+                .iter()
+                .filter_map(|t| t.get("name").and_then(serde_json::Value::as_str))
+                .collect();
+            assert!(
+                !tool_names2.contains(&SEARCH_TOOL_NAME) && !tool_names2.contains(&"use_tool"),
+                "Messages Server row must strip both search_tool and use_tool: {tool_names2:?}"
+            );
+
+        })
+        .await;
+}
+
+/// Acceptance #9 (C6): client-kind discovery pair demotes Selected to Inactive and the
+/// form latch holds until compaction clears it.
+#[tokio::test(flavor = "current_thread")]
+async fn m2_client_discovery_demotes_selected() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let history_with_client_pair = vec![
+                ConversationItem::user("search"),
+                ConversationItem::Discovery {
+                    item: ToolSearchItem::client_call(
+                        "toolu_c6_1",
+                        serde_json::json!({ "query": "shipping", "max_results": 3 }),
+                    ),
+                },
+                ConversationItem::assistant(""),
+                ConversationItem::Discovery {
+                    item: ToolSearchItem::client_answer("toolu_c6_1", vec![]),
+                },
+            ];
+            let demoted = super::switch_projection::demote_selected_for_client_discovery(
+                NativeHistoryRequirement::Selected,
+                &history_with_client_pair,
+            );
+            assert_eq!(
+                demoted,
+                NativeHistoryRequirement::Inactive,
+                "C6: client-kind discovery must demote Selected -> Inactive"
+            );
+
+            // Form latch holds Inactive even if history is cleared, until compaction resets it.
+            let server = MockInferenceServer::start().await.expect("mock server");
+            let actor = configure_m2_messages_actor(&server, ToolSearchMode::Server).await;
+            let specs = vec![xai_grok_sampling_types::ToolSpec {
+                name: "read_file".to_owned(),
+                description: None,
+                parameters: serde_json::json!({"type": "object"}),
+                exposure: ToolExposure::Deferred,
+                namespace: None,
+            }];
+            actor.native_form_latch.lock().d2_sent_since_cut = true;
+            let latched_mode = super::switch_projection::ROW_SELECTOR_OPT_IN
+                .scope((), async {
+                let vote = super::switch_projection::vote_native_history(
+                    &ApiBackend::Messages,
+                    true,
+                    ToolSearchMode::Server,
+                    &specs,
+                    |s| s.name.as_str(),
+                );
+                actor.settle_native_mode(vote).await
+            })
+            .await;
+            assert_eq!(
+                latched_mode,
+                NativeHistoryRequirement::Inactive,
+                "C6 form latch must hold Inactive until compaction resets d2_sent_since_cut"
+            );
+
+        })
+        .await;
+}
+
+/// Acceptance #29 (shell half): exercises every commit-to-answer window await/exit point
+/// (`turn.rs:4311` record_response_items, `:4316` resolve_primary_native, `:4320` native_inputs_held,
+/// `:4328` hold_or_push_user_item `?` error exit, `:4409` send_tool_search_close) and verifies
+/// `ReleaseAnswerWindowGuard` sends `ReleaseAnswerWindow`, runs C11, and flushes deferred pushes
+/// after the inserted Outputs.
+#[tokio::test(flavor = "current_thread")]
+async fn c10_window_released_on_every_exit_turn_aborts() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            // Sites 1, 2, 3: abort at record_response_items (:4311), resolve_primary_native (:4316),
+            // and native_inputs_held (:4320, via max_tokens + LengthSalvage).
+            for (site, stop_reason) in [
+                ("after_record_response", "tool_use"),
+                ("after_resolve_primary_native", "tool_use"),
+                ("after_native_inputs_held", "max_tokens"),
+            ] {
+                let server = MockInferenceServer::start().await.expect("mock server");
+                let call_id = format!("toolu_abort_{site}");
+                server.enqueue_response(
+                    "/v1/messages",
+                    messages_sse_response(
+                        vec![serde_json::json!({
+                            "type": "tool_use",
+                            "id": call_id,
+                            "name": SEARCH_TOOL_NAME,
+                            "input": { "query": "select:shipping__lookup_eta", "max_results": 3 }
+                        })],
+                        stop_reason,
+                    ),
+                );
+                let actor = configure_m2_messages_actor(&server, ToolSearchMode::Client).await;
+                actor
+                    .chat_state_handle
+                    .push_user_message(ConversationItem::user(format!("abort at {site}")));
+                let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+                let (_resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+                super::turn::M2_WINDOW_ABORT_HOOK.with(|slot| {
+                    *slot.borrow_mut() = Some((site, ready_tx, resume_rx));
+                });
+                let turn_actor = actor.clone();
+                let turn_handle = tokio::task::spawn_local(async move {
+                    let _ = turn_actor
+                        .process_conversation_turn_with_recovery(
+                            "req-abort-win",
+                            None,
+                            None,
+                            None,
+                            &mut length_salvage::LengthSalvage::new(Some(2)),
+                            &mut Default::default(),
+                        )
+                        .await;
+                });
+                tokio::time::timeout(Duration::from_secs(5), ready_rx)
+                    .await
+                    .unwrap_or_else(|_| panic!("turn must reach hook {site}"))
+                    .expect("hook signaled");
+
+                let ack_h = actor.chat_state_handle.clone();
+                let deferred_msg = format!("deferred-at-{site}");
+                let deferred_msg_clone = deferred_msg.clone();
+                let ack_task = tokio::task::spawn_local(async move {
+                    ack_h
+                        .push_user_message_and_ack(ConversationItem::user(deferred_msg_clone))
+                        .await
+                });
+                let _ = actor.chat_state_handle.get_conversation().await;
+                assert!(
+                    !ack_task.is_finished(),
+                    "user push must be deferred while paused at {site}"
+                );
+                turn_handle.abort();
+                let _ = turn_handle.await;
+
+                tokio::time::timeout(Duration::from_secs(5), ack_task)
+                    .await
+                    .unwrap_or_else(|_| panic!("drop guard at {site} must flush deferred push"))
+                    .expect("ack ok");
+                let conv = actor.chat_state_handle.get_conversation().await;
+                let out_pos = conv
+                    .iter()
+                    .position(|i| {
+                        i.discovery()
+                            .is_some_and(|d| d.is_client_output() && d.call_id() == Some(&call_id))
+                    })
+                    .unwrap_or_else(|| panic!("C11 Output missing after abort at {site}: {conv:#?}"));
+                let user_pos = conv
+                    .iter()
+                    .position(|i| {
+                        matches!(i, ConversationItem::User(u) if u.content.iter().any(|p| matches!(p, xai_grok_sampling_types::ContentPart::Text { text } if text.as_ref() == deferred_msg)))
+                    })
+                    .unwrap_or_else(|| panic!("deferred push missing after abort at {site}: {conv:#?}"));
+                assert!(
+                    out_pos < user_pos,
+                    "C11 Output must sit before flushed user push at {site}"
+                );
+            }
+
+            // Site 4: `?` error exit at hold_or_push_user_item (:4328) WITHOUT cancel.
+            {
+                let server = MockInferenceServer::start().await.expect("mock server");
+                server.enqueue_response(
+                    "/v1/messages",
+                    messages_sse_response(
+                        vec![serde_json::json!({
+                            "type": "tool_use",
+                            "id": "toolu_err_4328",
+                            "name": SEARCH_TOOL_NAME,
+                            "input": { "query": "select:shipping__lookup_eta", "max_results": 3 }
+                        })],
+                        "max_tokens",
+                    ),
+                );
+                let actor = configure_m2_messages_actor(&server, ToolSearchMode::Client).await;
+                // Mark held_input terminal so native_inputs_held() is true and hold_or_push_user_item returns Err (`?`).
+                actor.state.lock().await.message_delivery.held_input.terminal = true;
+                actor
+                    .chat_state_handle
+                    .push_user_message(ConversationItem::user("err exit at 4328"));
+                let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+                let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+                super::turn::M2_WINDOW_ABORT_HOOK.with(|slot| {
+                    *slot.borrow_mut() =
+                        Some(("before_hold_or_push_length_reminder", ready_tx, resume_rx));
+                });
+                let turn_actor = actor.clone();
+                let turn_handle = tokio::task::spawn_local(async move {
+                    turn_actor
+                        .process_conversation_turn_with_recovery(
+                            "req-err-4328",
+                            None,
+                            None,
+                            None,
+                            &mut length_salvage::LengthSalvage::new(Some(2)),
+                            &mut Default::default(),
+                        )
+                        .await
+                });
+                tokio::time::timeout(Duration::from_secs(5), ready_rx)
+                    .await
+                    .expect("turn must reach hold_or_push_user_item")
+                    .expect("hook signaled");
+                let ack_h = actor.chat_state_handle.clone();
+                let ack_task = tokio::task::spawn_local(async move {
+                    ack_h
+                        .push_user_message_and_ack(ConversationItem::user("deferred-at-4328"))
+                        .await
+                });
+                let _ = actor.chat_state_handle.get_conversation().await;
+                assert!(!ack_task.is_finished(), "deferred before :4328 `?` error");
+                // Let the turn resume and hit the `?` error exit without cancelling.
+                let _ = resume_tx.send(());
+                let res = tokio::time::timeout(Duration::from_secs(5), turn_handle)
+                    .await
+                    .expect("turn exits on ?")
+                    .expect("join ok");
+                assert!(res.is_err(), ":4328 hold_or_push_user_item must exit via `?`");
+                tokio::time::timeout(Duration::from_secs(5), ack_task)
+                    .await
+                    .expect("drop guard on `?` exit must flush deferred push")
+                    .expect("ack ok");
+                let conv = actor.chat_state_handle.get_conversation().await;
+                let out_pos = conv
+                    .iter()
+                    .position(|i| {
+                        i.discovery().is_some_and(|d| {
+                            d.is_client_output() && d.call_id() == Some("toolu_err_4328")
+                        })
+                    })
+                    .expect("C11 Output after `?` exit");
+                let user_pos = conv
+                    .iter()
+                    .position(|i| {
+                        matches!(i, ConversationItem::User(u) if u.content.iter().any(|p| matches!(p, xai_grok_sampling_types::ContentPart::Text { text } if text.as_ref() == "deferred-at-4328")))
+                    })
+                    .expect("deferred push flushed after `?` exit");
+                assert!(out_pos < user_pos);
+            }
+
+            // Site 5: abort at send_tool_search_close (:4409) between two Calls in one response.
+            {
+                let server = MockInferenceServer::start().await.expect("mock server");
+                server.enqueue_response(
+                    "/v1/messages",
+                    messages_sse_response(
+                        vec![
+                            serde_json::json!({
+                                "type": "tool_use",
+                                "id": "toolu_two_1",
+                                "name": SEARCH_TOOL_NAME,
+                                "input": { "query": "select:shipping__lookup_eta", "max_results": 3 }
+                            }),
+                            serde_json::json!({
+                                "type": "tool_use",
+                                "id": "toolu_two_2",
+                                "name": SEARCH_TOOL_NAME,
+                                "input": { "query": "select:billing__get_invoice", "max_results": 3 }
+                            }),
+                        ],
+                        "tool_use",
+                    ),
+                );
+                let actor = configure_m2_messages_actor(&server, ToolSearchMode::Client).await;
+                actor
+                    .chat_state_handle
+                    .push_user_message(ConversationItem::user("abort at 4409"));
+                let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+                let (_resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+                super::turn::M2_WINDOW_ABORT_HOOK.with(|slot| {
+                    *slot.borrow_mut() = Some(("after_send_tool_search_close", ready_tx, resume_rx));
+                });
+                let turn_actor = actor.clone();
+                let turn_handle = tokio::task::spawn_local(async move {
+                    let _ = turn_actor
+                        .process_conversation_turn_with_recovery(
+                            "req-abort-4409",
+                            None,
+                            None,
+                            None,
+                            &mut length_salvage::LengthSalvage::new(None),
+                            &mut Default::default(),
+                        )
+                        .await;
+                });
+                tokio::time::timeout(Duration::from_secs(5), ready_rx)
+                    .await
+                    .expect("turn must reach send_tool_search_close")
+                    .expect("hook signaled");
+                let ack_h = actor.chat_state_handle.clone();
+                let ack_task = tokio::task::spawn_local(async move {
+                    ack_h
+                        .push_user_message_and_ack(ConversationItem::user("deferred-at-4409"))
+                        .await
+                });
+                let _ = actor.chat_state_handle.get_conversation().await;
+                assert!(
+                    !ack_task.is_finished(),
+                    "window must stay open for second Call while paused at :4409"
+                );
+                turn_handle.abort();
+                let _ = turn_handle.await;
+                tokio::time::timeout(Duration::from_secs(5), ack_task)
+                    .await
+                    .expect("drop guard at :4409 must flush deferred push")
+                    .expect("ack ok");
+                let conv = actor.chat_state_handle.get_conversation().await;
+                let out1 = conv
+                    .iter()
+                    .find_map(|i| {
+                        i.discovery()
+                            .filter(|d| d.is_client_output() && d.call_id() == Some("toolu_two_1"))
+                    })
+                    .expect("first Call kept its real Output");
+                assert_eq!(out1.tools().len(), 1, "first Call real hit survived");
+                let out2_pos = conv
+                    .iter()
+                    .position(|i| {
+                        i.discovery().is_some_and(|d| {
+                            d.is_client_output() && d.call_id() == Some("toolu_two_2")
+                        })
+                    })
+                    .expect("second Call got C11 zero-hit Output");
+                let user_pos = conv
+                    .iter()
+                    .position(|i| {
+                        matches!(i, ConversationItem::User(u) if u.content.iter().any(|p| matches!(p, xai_grok_sampling_types::ContentPart::Text { text } if text.as_ref() == "deferred-at-4409")))
+                    })
+                    .expect("deferred push flushed after second Output");
+                assert!(out2_pos < user_pos);
+            }
+        })
+        .await;
+}

@@ -316,6 +316,7 @@ impl SessionActor {
             let vote = super::switch_projection::vote_native_history(
                 &sampling_config.api_backend,
                 row_supports_search_tool,
+                row_tool_search,
                 &declared_tools,
                 |tool| tool.function.name.as_str(),
             );
@@ -812,7 +813,7 @@ fn family_switch_compact_required(api_backend: xai_grok_sampling_types::ApiBacke
 /// reads just the persisted row flag and recomputes `has_searchable_tools` over
 /// `ConversationRequest::tools` (see `has_searchable_tools`). That is why the snapshot is taken only
 /// on a row whose `supports_search_tool` is set.
-pub(super) fn target_route_from_row(
+pub(crate) fn target_route_from_row(
     row: &xai_grok_sampler::SamplerConfig,
     row_supports_search_tool: bool,
     declared_tools: &[xai_grok_tools::types::definition::ToolDefinition],

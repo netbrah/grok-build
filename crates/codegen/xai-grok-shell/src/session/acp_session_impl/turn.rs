@@ -2855,6 +2855,13 @@ impl SessionActor {
             }
         }
         let _clear_turn_span_id = ClearTurnSpanId(&self.current_turn_span_id);
+        struct ReleaseAnswerWindowGuard<'a>(&'a xai_chat_state::ChatStateHandle);
+        impl Drop for ReleaseAnswerWindowGuard<'_> {
+            fn drop(&mut self) {
+                self.0.release_answer_window();
+            }
+        }
+        let _release_answer_window = ReleaseAnswerWindowGuard(&self.chat_state_handle);
         let mut native_owner_guard: Option<xai_chat_state::NativeHistoryOwnerGuard> = None;
         let conv_turn_start = std::time::Instant::now();
         let conv_turn_clock = DualClock::now();
@@ -3239,9 +3246,15 @@ impl SessionActor {
             let supports_search_tool = sampling_config
                 .as_ref()
                 .is_some_and(|cfg| cfg.supports_search_tool);
+            let tool_search_mode = sampling_config
+                .as_ref()
+                .map_or(xai_grok_sampling_types::ToolSearchMode::Off, |cfg| {
+                    cfg.tool_search
+                });
             let strip_names = super::switch_projection::messages_bridge_strip_names(
                 &backend,
                 supports_search_tool,
+                tool_search_mode,
             );
             let effective_tools = if strip_names.is_empty() {
                 effective_tools
@@ -3261,6 +3274,7 @@ impl SessionActor {
                 let vote = super::switch_projection::vote_native_history(
                     &backend,
                     supports_search_tool,
+                    tool_search_mode,
                     effective_tools.specs(),
                     |spec| spec.name.as_str(),
                 );
@@ -3464,18 +3478,25 @@ impl SessionActor {
             }
             // Defense-in-depth post-projection strip: `effective_tools` was already
             // stripped before the bound build, and this retain guarantees bridge
-            // projection cannot re-expose `search_tool`/`use_tool` on admitted Messages.
-            // Admitted Messages search is the vendor tool. The old registry
-            // bridge (search_tool / use_tool) stays off that offer so the
-            // model cannot answer a search by calling it.
+            // projection cannot re-expose stripped bridge tools on admitted Messages.
+            // Uses the single C5 predicate (`messages_bridge_strip_names`): Messages
+            // Server strips `search_tool` + `use_tool`; Messages Client (M2) strips
+            // `use_tool` only and keeps `search_tool`.
             if binding.config.api_backend == xai_grok_sampling_types::ApiBackend::Messages
                 && request
                     .search_admission
                     .is_some_and(xai_grok_sampling_types::SearchAdmission::admitted)
             {
-                request
-                    .tools
-                    .retain(|tool| tool.name != "search_tool" && tool.name != "use_tool");
+                let strip_names = super::switch_projection::messages_bridge_strip_names(
+                    &binding.config.api_backend,
+                    binding.config.supports_search_tool,
+                    binding.config.tool_search,
+                );
+                if !strip_names.is_empty() {
+                    request
+                        .tools
+                        .retain(|tool| !strip_names.contains(&tool.name.as_str()));
+                }
             }
             #[cfg(test)]
             super::switch_projection::PRIMARY_NATIVE_SELECTIONS.with(|log| {
@@ -3723,6 +3744,8 @@ impl SessionActor {
                     ),
                 ),
             );
+            let sent_backend = binding.config.api_backend.clone();
+            let sent_tool_search = binding.config.tool_search;
             let requested_model =
                 crate::session::telemetry::requested_model_snapshot(request.model.as_deref());
             let model_timer = std::time::Instant::now();
@@ -3745,7 +3768,7 @@ impl SessionActor {
                 Ok((outcome, receipt)) => (Ok(outcome), receipt),
                 Err(error) => (Err(error), None),
             };
-            let (response, latency) = match model_sampler_outcome {
+            let (mut response, latency) = match model_sampler_outcome {
                 Ok(SamplerTurnOutcome::Response(r, latency)) => {
                     salvage.response_arrived();
                     (r, latency)
@@ -4267,6 +4290,40 @@ impl SessionActor {
                     },
                 });
             }
+            // C1 post-commit classifier (M2): runs after every pre-commit discard/resample/reject
+            // path (pause_turn, stream error, media over-cap continue, length-salvage exhaustion,
+            // refusal/context-full with tools) and immediately before commit (`record_response_items`).
+            let m2_classified_cards: Vec<(String, String, u64)> = if sent_backend
+                == xai_grok_sampling_types::ApiBackend::Messages
+                && sent_tool_search == xai_grok_sampling_types::ToolSearchMode::Client
+            {
+                let (classified_items, ordinary_calls) =
+                    xai_grok_sampling_types::classify_messages_client_search_calls(
+                        response.items,
+                        sent_tool_search,
+                    );
+                response.items = classified_items;
+                tool_calls = ordinary_calls;
+                response
+                    .items
+                    .iter()
+                    .filter_map(|item| match item {
+                        ConversationItem::Discovery { item } if item.is_client_call() => {
+                            let call_id = item.call_id()?.to_string();
+                            let query = item.query().unwrap_or("").to_string();
+                            let limit = item.limit().unwrap_or(DISCOVERY_ANSWER_TOOL_CEILING);
+                            Some((call_id, query, limit))
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            for (call_id, query, limit) in &m2_classified_cards {
+                self.send_tool_search_call_open(call_id, query, *limit)
+                    .await;
+            }
             let usage_reported = response.usage.is_some();
             let response_item_count = response.items.len() as i64;
             // Capture before response.items moves; seed the guard only after commitment.
@@ -4309,15 +4366,24 @@ impl SessionActor {
             );
             self.record_response_items(response.items, usage_reported)
                 .await;
+            #[cfg(test)]
+            m2_test_window_abort_hook("after_record_response").await;
             self.resolve_primary_native(
                 primary_receipt,
                 xai_chat_state::persistence::native::NativePrimaryDecision::Committed,
             )
             .await;
+            #[cfg(test)]
+            m2_test_window_abort_hook("after_resolve_primary_native").await;
             record_response_span.close();
             if inject_length_reminder {
                 // Flush after tool results so the reminder cannot split their pairing run.
-                if self.native_inputs_held().await {
+                let held = self.native_inputs_held().await;
+                #[cfg(test)]
+                m2_test_window_abort_hook("after_native_inputs_held").await;
+                if held {
+                    #[cfg(test)]
+                    m2_test_window_abort_hook("before_hold_or_push_length_reminder").await;
                     self.hold_or_push_user_item(
                         super::reminders::wrap_in_reminder_tag(
                             OUTPUT_TOKEN_LIMIT_REMINDER,
@@ -4407,6 +4473,8 @@ impl SessionActor {
                 answered_any = true;
                 self.send_tool_search_close(call_id, acp::ToolCallStatus::Completed, raw_output)
                     .await;
+                #[cfg(test)]
+                m2_test_window_abort_hook("after_send_tool_search_close").await;
                 tracing::info!(
                     prompt_id = %req_id,
                     call_id = %call_id,
@@ -5699,5 +5767,34 @@ impl SessionActor {
         );
         normalized.encoded = Some(encoded);
         Ok(normalized)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static M2_WINDOW_ABORT_HOOK: std::cell::RefCell<
+        Option<(
+            &'static str,
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    > = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+async fn m2_test_window_abort_hook(site: &'static str) {
+    let waiter = M2_WINDOW_ABORT_HOOK.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        if let Some((target, ready_tx, resume_rx)) = guard.take() {
+            if target == site {
+                return Some((ready_tx, resume_rx));
+            }
+            *guard = Some((target, ready_tx, resume_rx));
+        }
+        None
+    });
+    if let Some((ready_tx, resume_rx)) = waiter {
+        let _ = ready_tx.send(());
+        let _ = resume_rx.await;
     }
 }

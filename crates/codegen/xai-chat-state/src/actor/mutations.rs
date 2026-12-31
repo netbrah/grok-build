@@ -1802,6 +1802,23 @@ impl ChatStateActor {
         self.persist_and_push_message(item);
     }
 
+    /// Run only the dedicated C11 discovery repair pass (used by `ReleaseAnswerWindow`
+    /// so dangling client Calls get zero-hit Outputs without pre-empting ordinary
+    /// tool-call handoff answers on cancel).
+    pub(super) fn repair_dangling_client_discovery_only(&mut self) {
+        self.rewrite_history(HistoryRewrite::IntegrityRepair, |conversation| {
+            let repaired =
+                xai_grok_sampling_types::repair_dangling_client_discovery_calls(conversation);
+            if repaired > 0 {
+                tracing::info!(
+                    repaired_count = repaired,
+                    "Repaired dangling client discovery calls on answer window release"
+                );
+            }
+            repaired
+        });
+    }
+
     /// Push a tool result, keeping the first result for a call.
     /// A result for a call that already has one (a late real result after a
     /// cancel or harness halt answered it) is neither persisted nor appended:
@@ -1811,7 +1828,70 @@ impl ChatStateActor {
         if self.is_late_tool_result(&item) {
             return;
         }
+        self.observe_answer_window_on_committed_item(&item);
         self.push_message(item);
+    }
+
+    fn discovery_call_has_output(&self, call_id: &str) -> bool {
+        self.state.conversation.iter().any(|existing| {
+            matches!(
+                existing,
+                ConversationItem::Discovery { item }
+                    if item.kind()
+                        == xai_grok_sampling_types::conversation::tool_search::ToolSearchKind::Output
+                        && item.call_id() == Some(call_id)
+            )
+        })
+    }
+
+    /// C10 backstop (mirroring `is_late_tool_result`): detects a second Discovery
+    /// Output for a `call_id` that already has an Output in history.
+    fn is_late_discovery_output(&self, item: &ConversationItem) -> bool {
+        let ConversationItem::Discovery { item: discovery } = item else {
+            return false;
+        };
+        if discovery.kind()
+            != xai_grok_sampling_types::conversation::tool_search::ToolSearchKind::Output
+        {
+            return false;
+        }
+        let Some(call_id) = discovery.call_id() else {
+            return false;
+        };
+        if !self.discovery_call_has_output(call_id) {
+            return false;
+        }
+        tracing::error!(
+            call_id = %call_id,
+            "Dropped a duplicate Discovery Output: the call_id already has an Output (C10 backstop)"
+        );
+        true
+    }
+
+    /// C10 open/close bookkeeping on committed non-Assistant items:
+    /// - Open: committed client-executed Discovery `Call` adds its `call_id` to
+    ///   `state.answer_window` (unless already answered in history).
+    /// - Close: Discovery `Output` removes its `call_id` from `state.answer_window`.
+    fn observe_answer_window_on_committed_item(&mut self, item: &ConversationItem) {
+        let ConversationItem::Discovery { item: discovery } = item else {
+            return;
+        };
+        use xai_grok_sampling_types::conversation::tool_search::ToolSearchKind;
+        match discovery.kind() {
+            ToolSearchKind::Call if discovery.is_client_executed() => {
+                if let Some(call_id) = discovery.call_id()
+                    && !self.discovery_call_has_output(call_id)
+                {
+                    self.state.answer_window.insert(call_id.to_owned());
+                }
+            }
+            ToolSearchKind::Output => {
+                if let Some(call_id) = discovery.call_id() {
+                    self.state.answer_window.remove(call_id);
+                }
+            }
+            _ => {}
+        }
     }
 
     /// The keep-first check shared by every append path that can carry a
@@ -1842,6 +1922,7 @@ impl ChatStateActor {
         if self.is_late_tool_result(&item) {
             return;
         }
+        self.observe_answer_window_on_committed_item(&item);
         self.persist_and_push_message(item);
     }
 
@@ -1850,6 +1931,14 @@ impl ChatStateActor {
         if self.is_late_tool_result(&item) {
             return;
         }
+        if self.is_late_discovery_output(&item) {
+            debug_assert!(
+                false,
+                "C10 backstop hit: duplicate Discovery Output pushed for an already-answered call_id"
+            );
+            return;
+        }
+        self.observe_answer_window_on_committed_item(&item);
         self.state.estimated_tokens_since_model += super::state::estimate_item_tokens(&item);
         self.persist_and_push_message(item);
     }
@@ -1864,6 +1953,59 @@ impl ChatStateActor {
     /// Also runs [`prune_retained_conversation`] to hard-clear very old tool results in memory.
     pub(super) fn push_user_message(&mut self, item: ConversationItem) {
         self.push_user_message_with_repair_reason(item, DanglingToolCallReason::UserCancelled);
+    }
+
+    /// Push a batch of user-lane items without running integrity repair between items of the same
+    /// batch (prevents mid-batch C11 from splitting a `[Call, Output]` pair delivered together).
+    pub(super) fn push_user_messages_batch(&mut self, items: Vec<ConversationItem>) {
+        if items.is_empty() {
+            return;
+        }
+        let mut repaired = false;
+        let mut pushed_any = false;
+        for item in items {
+            if self.is_late_tool_result(&item) {
+                continue;
+            }
+            if !repaired {
+                use xai_grok_sampling_types::SyntheticReason as R;
+                if matches!(
+                    &item,
+                    ConversationItem::User(u)
+                        if u.synthetic_reason.starts_prompt_turn()
+                            || matches!(
+                                u.synthetic_reason,
+                                R::AutoRecovery
+                                    | R::StopHookFeedback
+                                    | R::GoalSummary
+                                    | R::WorkingDirectorySwitch
+                                    | R::Interjection
+                            )
+                ) {
+                    self.pop_stranded_continue_reminder();
+                }
+                self.ensure_conversation_integrity_with_reason(
+                    DanglingToolCallReason::UserCancelled,
+                );
+                repaired = true;
+            }
+            let estimated_tokens = super::state::estimate_item_tokens(&item);
+            self.state.estimated_tokens_since_model += estimated_tokens;
+            tracing::debug!(
+                item_kind = item_kind_str(&item),
+                estimated_tokens_delta = estimated_tokens,
+                estimated_total = self.state.total_tokens + self.state.estimated_tokens_since_model,
+                model_reported_total = self.state.total_tokens,
+                "ChatState: push_user_messages_batch updated estimated_tokens_since_model"
+            );
+            self.persistence.persist_message(&item);
+            self.state.conversation.push(item);
+            pushed_any = true;
+        }
+        if pushed_any {
+            self.note_native_history_change();
+            self.prune_retained_conversation();
+        }
     }
 
     /// Like [`Self::push_user_message`] but takes an explicit repair reason.

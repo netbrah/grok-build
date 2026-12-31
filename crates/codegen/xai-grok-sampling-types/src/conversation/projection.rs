@@ -196,12 +196,17 @@ pub struct ProjectedHistory {
 /// switch lands on, which boundary regime that row is, and whether its admission gate
 /// serves native discovery. Its backend gates native Gemini server-tool replay
 /// (`GeminiCodeExecution` on `GenerateContent`, `GeminiInteractionsServerTool` on
-/// `Interactions`), Interactions thought-signature retention, and the 3-way hosted
-/// tool-search family drop (`Responses`, `Messages`, `Interactions`). The four `DiscoveryTier` arms remain apex-waj.2, and
-/// `boundary` deliberately stays a separate argument rather than folding into
-/// `route.boundary`, because it is load-bearing for the three shipped T1/T3 arms
-/// (`discovery_tier` reads the tuple, these arms read the argument) and re-deriving it
-/// here would change three shipped behaviours in one edit.
+/// `Interactions`), Interactions thought-signature retention, and the hosted
+/// tool-search family drop (`Responses`, `Messages`, `Interactions`), plus the M2
+/// C8/C8+/C9 rule: a client-executed `Call`/`Output` pair crosses between `Responses`
+/// and `Messages` only as a complete adjacent pair (no `User` item between the halves)
+/// whose id the target accepts (`M->R` requires no stored `id` key on inline
+/// `store:false` requests, checked again at request build); hosted pairs and lone or
+/// user-split halves drop as `ForeignHostedToolSearch`. The four `DiscoveryTier` arms
+/// remain apex-waj.2, and `boundary` deliberately stays a separate argument rather than
+/// folding into `route.boundary`, because it is load-bearing for the three shipped T1/T3
+/// arms (`discovery_tier` reads the tuple, these arms read the argument) and re-deriving
+/// it here would change three shipped behaviours in one edit.
 /// PA-2's fail-closed on a `boundary != route.boundary()` tuple is owed to the same arms:
 /// a native-tier demotion is not expressible in this seam yet (`ForeignHostedToolSearch`
 /// records a hosted family drop, not a D0–D3 demotion, so a recorded native drop here
@@ -326,7 +331,32 @@ pub fn project_switch_history(
                 }
             }
             ConversationItem::Discovery { item: discovery } => {
-                if discovery_kind_belongs_on_target(discovery.kind(), &route.backend()) {
+                let keep = if !discovery_kind_belongs_on_target(discovery.kind(), &route.backend())
+                {
+                    false
+                } else {
+                    use super::tool_search::ToolSearchKind;
+                    match (discovery.kind(), route.backend()) {
+                        (ToolSearchKind::Call | ToolSearchKind::Output, ApiBackend::Messages) => {
+                            // C8/C8+: on Messages keep only a complete, adjacent client pair;
+                            // hosted (server-executed) Responses items and lone/split halves drop.
+                            (discovery.is_client_call() || discovery.is_client_output())
+                                && client_discovery_complete_adj(items, idx)
+                        }
+                        (ToolSearchKind::Call | ToolSearchKind::Output, ApiBackend::Responses)
+                            if (discovery.is_client_call() || discovery.is_client_output())
+                                && discovery
+                                    .call_id()
+                                    .is_some_and(|cid| cid.starts_with("toolu_")) =>
+                        {
+                            // C8/C8+ M->R: keep a Messages-origin (`toolu_`) client pair only when
+                            // complete, adjacent, and stored with no `id` key.
+                            discovery.id().is_none() && client_discovery_complete_adj(items, idx)
+                        }
+                        _ => true,
+                    }
+                };
+                if keep {
                     projected.push(item.clone());
                 } else {
                     drops.push(ProjectionDrop {
@@ -387,7 +417,7 @@ pub fn discovery_kind_belongs_on_target(
     use super::tool_search::ToolSearchKind;
     match kind {
         ToolSearchKind::Call | ToolSearchKind::Output => {
-            !matches!(backend, ApiBackend::Messages | ApiBackend::Interactions)
+            !matches!(backend, ApiBackend::Interactions)
         }
         ToolSearchKind::ServerToolUse | ToolSearchKind::ToolSearchToolResult => {
             !matches!(backend, ApiBackend::Responses | ApiBackend::Interactions)
@@ -395,6 +425,58 @@ pub fn discovery_kind_belongs_on_target(
         ToolSearchKind::InteractionsCall | ToolSearchKind::InteractionsOutput => {
             !matches!(backend, ApiBackend::Responses | ApiBackend::Messages)
         }
+    }
+}
+
+/// C8+: whether the client-executed `ToolSearchKind::Call`/`Output` item at `idx`
+/// belongs to a complete, adjacent pair (matching `call_id`, Call before Output,
+/// and no `ConversationItem::User` between the two halves).
+pub(crate) fn client_discovery_complete_adj(items: &[ConversationItem], idx: usize) -> bool {
+    use super::tool_search::ToolSearchKind;
+    let Some(ConversationItem::Discovery { item }) = items.get(idx) else {
+        return false;
+    };
+    let Some(cid) = item.call_id() else {
+        return false;
+    };
+    match item.kind() {
+        ToolSearchKind::Call if item.is_client_call() => {
+            let Some(tail) = items.get(idx.saturating_add(1)..) else {
+                return false;
+            };
+            for other in tail {
+                if matches!(other, ConversationItem::User(_)) {
+                    return false;
+                }
+                if let ConversationItem::Discovery { item: out } = other
+                    && out.kind() == ToolSearchKind::Output
+                    && out.is_client_output()
+                    && out.call_id() == Some(cid)
+                {
+                    return true;
+                }
+            }
+            false
+        }
+        ToolSearchKind::Output if item.is_client_output() => {
+            let Some(head) = items.get(..idx) else {
+                return false;
+            };
+            for other in head.iter().rev() {
+                if matches!(other, ConversationItem::User(_)) {
+                    return false;
+                }
+                if let ConversationItem::Discovery { item: call } = other
+                    && call.kind() == ToolSearchKind::Call
+                    && call.is_client_call()
+                    && call.call_id() == Some(cid)
+                {
+                    return true;
+                }
+            }
+            false
+        }
+        _ => false,
     }
 }
 

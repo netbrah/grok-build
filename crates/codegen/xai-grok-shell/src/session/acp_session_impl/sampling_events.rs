@@ -753,6 +753,26 @@ impl SessionActor {
         }
     }
 
+    pub(super) async fn send_tool_search_call_open(&self, call_id: &str, query: &str, limit: u64) {
+        let (title, kind, raw_input) = tool_search_display(query, limit);
+        let meta = serde_json::json!({"tool_search": true})
+            .as_object()
+            .cloned();
+        self.send_update(
+            acp::SessionUpdate::ToolCall(
+                acp::ToolCall::new(acp::ToolCallId::new(Arc::from(call_id)), title)
+                    .kind(kind)
+                    .status(acp::ToolCallStatus::InProgress)
+                    .content(vec![])
+                    .locations(vec![])
+                    .raw_input(Some(raw_input))
+                    .meta(meta),
+            ),
+            None,
+        )
+        .await;
+    }
+
     pub(super) async fn send_tool_search_close(
         &self,
         call_id: &str,

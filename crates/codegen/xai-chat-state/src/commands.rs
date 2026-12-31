@@ -403,6 +403,10 @@ pub enum ChatStateCommand {
     /// continuation), so the dead cue does not persist into later turns.
     PopStrandedContinueReminder,
 
+    /// Release an open C10 client-discovery answer window on turn exit/abort.
+    /// Runs the dedicated C11 pass and flushes any deferred user pushes.
+    ReleaseAnswerWindow,
+
     /// Build a ConversationRequest ready to send to the API.
     /// Clones, prunes old tool results, repairs dangling calls, injects the memory reminder.
     BuildConversationRequest {

@@ -5344,6 +5344,130 @@ fn cold_load_stamps_identity_exactly_once() {
         agent.remove_session(&sid);
     });
 }
+
+/// Acceptance #15 (C9): `x.ai/session/fork` (`fork_session`) with `new_model_id` on another row
+/// yields a projected history on load (drops foreign hosted discovery; keeps complete client pair).
+#[tokio::test(flavor = "current_thread")]
+async fn session_fork_new_model_projects() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+        use crate::session::fork::{ForkSessionRequest, fork_session};
+        use crate::session::storage::StorageAdapter;
+        use crate::session::storage::jsonl::JsonlStorageAdapter;
+        use xai_grok_sampling_types::conversation::ConversationItem;
+        use xai_grok_sampling_types::conversation::tool_search::{ToolSearchItem, ToolSearchKind};
+
+        let agent = build_minimal_agent_for_tests();
+        let cwd = tempfile::tempdir().unwrap();
+        let source_sid = new_root_session(&agent, cwd.path()).await;
+
+        // Register a Responses target row on the agent's ModelsManager.
+        let mut target_entry = crate::agent::config::ModelEntry::fallback(
+            "gpt-fork-target",
+            &crate::agent::config::EndpointsConfig::default(),
+        );
+        target_entry.info.api_backend = xai_grok_sampling_types::ApiBackend::Responses;
+        target_entry.info.supports_search_tool = true;
+        target_entry.info.tool_search = xai_grok_sampling_types::ToolSearchMode::Client;
+        agent
+            .models_manager
+            .insert_test_entry("gpt-fork-target", target_entry);
+
+        // Append a Messages hosted pair (foreign on Responses) + a complete M2 client pair to source.
+        let source_info = crate::session::info::Info {
+            id: source_sid.clone(),
+            cwd: cwd.path().to_string_lossy().into_owned(),
+        };
+        let storage = JsonlStorageAdapter::with_root(
+            crate::session::persistence::effective_grok_home(),
+        );
+        let hosted_call = ConversationItem::Discovery {
+            item: ToolSearchItem::from_wire(serde_json::json!({
+                "type": "server_tool_use",
+                "id": "srvtoolu_fork_1",
+                "name": "tool_search_tool_bm25",
+                "input": { "query": "shipping" }
+            }))
+            .unwrap(),
+        };
+        let hosted_out = ConversationItem::Discovery {
+            item: ToolSearchItem::from_wire(serde_json::json!({
+                "type": "tool_search_tool_result",
+                "tool_use_id": "srvtoolu_fork_1",
+                "content": {
+                    "type": "tool_search_tool_search_result",
+                    "tool_references": [{ "tool_name": "lookup" }]
+                }
+            }))
+            .unwrap(),
+        };
+        let client_call = ConversationItem::Discovery {
+            item: ToolSearchItem::client_call(
+                "toolu_fork_keep",
+                serde_json::json!({ "query": "lookup", "max_results": 3 }),
+            ),
+        };
+        let client_out = ConversationItem::Discovery {
+            item: ToolSearchItem::client_answer("toolu_fork_keep", vec![]),
+        };
+        for item in [
+            ConversationItem::user("before fork"),
+            hosted_call,
+            hosted_out,
+            client_call,
+            ConversationItem::assistant(""),
+            client_out,
+        ] {
+            storage.append_chat_message(&source_info, &item).await.unwrap();
+        }
+        agent.remove_session(&source_sid);
+
+        let fork_resp = fork_session(
+            ForkSessionRequest {
+                source_session_id: source_sid.0.to_string(),
+                source_cwd: source_info.cwd.clone(),
+                new_cwd: source_info.cwd.clone(),
+                new_session_id: None,
+                new_model_id: Some("gpt-fork-target".to_owned()),
+                target_prompt_index: None,
+                session_kind: None,
+                source_workspace_dir: None,
+            },
+            "test-agent",
+            None,
+        )
+        .await
+        .expect("fork_session succeeds");
+
+        let forked_sid = acp::SessionId::new(fork_resp.new_session_id.clone());
+        agent
+            .load_session_inner(acp::LoadSessionRequest::new(
+                forked_sid.clone(),
+                cwd.path().to_path_buf(),
+            ))
+            .await
+            .expect("forked session loads");
+
+        let loaded_conv = agent
+            .resident_handle(&forked_sid)
+            .expect("forked session is resident")
+            .chat_state_handle
+            .get_conversation()
+            .await;
+        let kinds: Vec<ToolSearchKind> = loaded_conv
+            .iter()
+            .filter_map(ConversationItem::discovery)
+            .map(|d| d.kind())
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![ToolSearchKind::Call, ToolSearchKind::Output],
+            "fork with new_model_id must yield projected history on load (foreign hosted dropped, complete client pair kept): {kinds:?}"
+        );
+        agent.remove_session(&forked_sid);
+    })
+    .await;
+}
 #[test]
 fn failed_identity_stamp_fails_the_cold_load_closed() {
     run_local_for_bridge_test(|| async {

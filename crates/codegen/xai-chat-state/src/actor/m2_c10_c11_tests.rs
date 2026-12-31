@@ -1,0 +1,618 @@
+//! M2 C10/C11 & native execution acceptance tests (#16, #17, #18, #19, #20, #23, #26, #29, #30).
+
+use std::collections::HashMap;
+use std::num::NonZeroU64;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
+
+use serde_json::json;
+use tokio::sync::mpsc;
+use xai_grok_sampling_types::conversation::native_search_history::{
+    NativeHistoryExecution, NativeHistoryRequirement, NativeProjectionOwner,
+};
+use xai_grok_sampling_types::conversation::projection::{NativeReplayDialect, NativeReplayDomain};
+use xai_grok_sampling_types::conversation::tool_search::ToolSearchItem;
+use xai_grok_sampling_types::{
+    ApiBackend, ContentPart, ConversationItem, DanglingToolCallReason, ResponsesReplayDialect,
+    SamplingConfig, SyntheticReason, ToolExposure, ToolSearchMode, ToolSpec, UserItem,
+};
+
+use super::{ChatStateActor, NativeTimeouts};
+use crate::actor::state::ChatState;
+use crate::events::ChatStateEvent;
+use crate::persistence::MockChatPersistence;
+use crate::PruningConfig;
+
+fn user_text(u: &UserItem) -> String {
+    u.content
+        .iter()
+        .filter_map(|p| match p {
+            ContentPart::Text { text } => Some(text.as_ref()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("")
+}
+
+fn m2_messages_config(tool_search: ToolSearchMode) -> SamplingConfig {
+    SamplingConfig {
+        base_url: "https://api.example.com".to_string(),
+        model: "claude-m2-test".to_string(),
+        api_backend: ApiBackend::Messages,
+        supports_search_tool: tool_search.legacy_admission_bit(ApiBackend::Messages),
+        tool_search,
+        context_window: NonZeroU64::new(128_000).expect("non-zero"),
+        ..Default::default()
+    }
+}
+
+fn responses_config() -> SamplingConfig {
+    SamplingConfig {
+        base_url: "https://api.example.com".to_string(),
+        model: "gpt-5.6-codex".to_string(),
+        api_backend: ApiBackend::Responses,
+        supports_search_tool: true,
+        tool_search: ToolSearchMode::Client,
+        responses_dialect: Some(ResponsesReplayDialect::Codex),
+        context_window: NonZeroU64::new(128_000).expect("non-zero"),
+        ..Default::default()
+    }
+}
+
+fn m2_call(call_id: &str) -> ConversationItem {
+    ConversationItem::Discovery {
+        item: ToolSearchItem::client_call(
+            call_id,
+            json!({ "query": "lookup_shipping_eta", "max_results": 5 }),
+        ),
+    }
+}
+
+fn m2_output(call_id: &str, hits: &[&str]) -> ConversationItem {
+    let tools: Vec<serde_json::Value> = hits
+        .iter()
+        .map(|name| {
+            json!({
+                "type": "function",
+                "name": name,
+                "description": format!("{name} desc"),
+                "parameters": { "type": "object", "properties": {} }
+            })
+        })
+        .collect();
+    ConversationItem::Discovery {
+        item: ToolSearchItem::client_answer(call_id, tools),
+    }
+}
+
+fn spawn_actor(
+    items: Vec<ConversationItem>,
+    config: SamplingConfig,
+) -> (
+    crate::handle::ChatStateHandle,
+    mpsc::UnboundedReceiver<ChatStateEvent>,
+    tokio_util::sync::CancellationToken,
+) {
+    let (mock, _persistence_rx) = MockChatPersistence::new();
+    let (event_tx, event_rx) = mpsc::unbounded_channel();
+    let token = tokio_util::sync::CancellationToken::new();
+    let handle = ChatStateActor::spawn(items, config, Box::new(mock), event_tx, token.clone());
+    (handle, event_rx, token)
+}
+
+/// Acceptance #16: C10 defers user pushes while the client Call answer_window is open,
+/// does not run repair in the window, and flushes all deferred pushes in FIFO order after
+/// the answer Output lands.
+#[tokio::test]
+async fn c10_pushes_deferred_until_answer_output() {
+    let (handle, _events, _token) = spawn_actor(
+        vec![ConversationItem::user("initial prompt")],
+        m2_messages_config(ToolSearchMode::Client),
+    );
+
+    // Commit client Call + Assistant — opens answer_window for "toolu_c10_1".
+    handle.push_model_output(m2_call("toolu_c10_1"));
+    handle.push_assistant_response(ConversationItem::assistant("searching"));
+
+    // Send user pushes during the window: plain push, reminder, repair-reason push, ack'd push.
+    handle.push_user_message(ConversationItem::user("deferred-1-plain"));
+    handle.push_user_message(ConversationItem::system_reminder("deferred-2-reminder"));
+    handle.push_user_message_with_repair_reason(
+        ConversationItem::user("deferred-3-reason"),
+        DanglingToolCallReason::UserCancelled,
+    );
+    let ack_handle = handle.clone();
+    let ack_task = tokio::spawn(async move {
+        ack_handle
+            .push_user_message_and_ack(ConversationItem::user("deferred-4-ack"))
+            .await
+    });
+
+    // While window is open: query returns immediately, none of the deferred pushes landed yet,
+    // no zero-hit Output was inserted, and the ack has not fired yet.
+    let mid_conv = handle.get_conversation().await;
+    assert_eq!(
+        mid_conv.len(),
+        3,
+        "only [initial, Call, Assistant] before Output: {mid_conv:#?}"
+    );
+    assert!(
+        !ack_task.is_finished(),
+        "acked push must stay pending until answer_window closes"
+    );
+
+    // Close the window by pushing the real-hit answer Output.
+    handle.push_unreported_model_output(m2_output("toolu_c10_1", &["lookup_shipping_eta"]));
+
+    tokio::time::timeout(Duration::from_secs(2), ack_task)
+        .await
+        .expect("ack must fire on flush")
+        .expect("ack task ok");
+
+    let final_conv = handle.get_conversation().await;
+    assert_eq!(
+        final_conv.len(),
+        8,
+        "initial + Call + A + Output + 4 deferred: {final_conv:#?}"
+    );
+    match &final_conv[3] {
+        ConversationItem::Discovery { item } => {
+            assert!(item.is_client_output());
+            assert_eq!(item.call_id(), Some("toolu_c10_1"));
+            assert_eq!(item.tools().len(), 1, "real hits must survive (AnswerNotLost)");
+        }
+        other => panic!("index 3 must be real-hit Output, got {other:?}"),
+    }
+    let trailing_texts: Vec<String> = final_conv[4..]
+        .iter()
+        .map(|item| match item {
+            ConversationItem::User(u) => user_text(u),
+            other => panic!("expected deferred user item, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        trailing_texts,
+        vec![
+            "deferred-1-plain",
+            "deferred-2-reminder",
+            "deferred-3-reason",
+            "deferred-4-ack",
+        ],
+        "deferred pushes must flush in exact FIFO order after Output"
+    );
+}
+
+/// Acceptance #17: with C10 on, inject-then-answer keeps real hits and never hits the backstop;
+/// a direct duplicate Discovery Output for an already-answered call_id is caught by the backstop
+/// (debug_assert in debug, dropped without appending a second Output).
+#[tokio::test]
+async fn answer_arm_skip_is_backstop_only() {
+    // Part 1: C10 prevents the inject-then-answer sequence from reaching the backstop at all.
+    let (handle, _events, _token) = spawn_actor(
+        vec![ConversationItem::user("prompt")],
+        m2_messages_config(ToolSearchMode::Client),
+    );
+    handle.push_model_output(m2_call("toolu_17"));
+    handle.push_assistant_response(ConversationItem::assistant(""));
+    handle.push_user_message(ConversationItem::user("mid-window interjection"));
+    handle.push_unreported_model_output(m2_output("toolu_17", &["lookup_shipping_eta"]));
+
+    let conv = handle.get_conversation().await;
+    let outputs: Vec<_> = conv
+        .iter()
+        .filter_map(ConversationItem::discovery)
+        .filter(|d| d.is_client_output())
+        .collect();
+    assert_eq!(outputs.len(), 1, "exactly one Output");
+    assert_eq!(
+        outputs[0].tools().len(),
+        1,
+        "real hits survived because C10 deferred the user push (AnswerNotLost)"
+    );
+
+    // Part 2: Backstop check directly on ChatStateActor for a duplicate Output.
+    let (mock, _rx) = MockChatPersistence::new();
+    let (event_tx, _event_rx) = mpsc::unbounded_channel();
+    let (_cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    let mut actor = ChatStateActor {
+        state: ChatState::new(
+            vec![
+                ConversationItem::user("prompt"),
+                m2_call("toolu_dup"),
+                ConversationItem::assistant(""),
+                m2_output("toolu_dup", &[]),
+            ],
+            m2_messages_config(ToolSearchMode::Client),
+        ),
+        pruning_config: PruningConfig::default(),
+        persistence: Box::new(mock),
+        cmd_rx,
+        event_tx,
+        cancellation_token: tokio_util::sync::CancellationToken::new(),
+        native_build_sequence: 0,
+        hosted_mcp_drop_ledger: crate::HostedMcpDropLedger::default(),
+        actor_nonce: 1,
+        native_timeouts: NativeTimeouts::PRODUCTION,
+    };
+    let dup = m2_output("toolu_dup", &["lookup_shipping_eta"]);
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        actor.push_unreported_model_output(dup);
+    }));
+    if cfg!(debug_assertions) {
+        assert!(
+            outcome.is_err(),
+            "backstop must fire debug_assert! in debug builds"
+        );
+    } else {
+        assert!(outcome.is_ok(), "backstop skips cleanly in release builds");
+    }
+    let dup_outputs = actor
+        .state
+        .conversation
+        .iter()
+        .filter_map(ConversationItem::discovery)
+        .filter(|d| d.is_client_output() && d.call_id() == Some("toolu_dup"))
+        .count();
+    assert_eq!(dup_outputs, 1, "second Output must never be appended");
+}
+
+/// Acceptance #18: C11 cancel repair inserts one zero-hit Output per dangling client Call.
+#[tokio::test]
+async fn c11_cancel_repairs_dangling_client_call() {
+    let (handle, _events, _token) = spawn_actor(
+        vec![ConversationItem::user("search")],
+        m2_messages_config(ToolSearchMode::Client),
+    );
+    handle.push_model_output(m2_call("toolu_cancel_1"));
+    handle.push_model_output(m2_call("toolu_cancel_2"));
+    handle.push_assistant_response(ConversationItem::assistant(""));
+    handle.repair_dangling_after_harness_halt("user_cancel", HashMap::new());
+
+    let conv = handle.get_conversation().await;
+    let output_ids: Vec<&str> = conv
+        .iter()
+        .filter_map(ConversationItem::discovery)
+        .filter(|d| d.is_client_output() && d.tools().is_empty())
+        .filter_map(|d| d.call_id())
+        .collect();
+    assert_eq!(output_ids, vec!["toolu_cancel_1", "toolu_cancel_2"]);
+}
+
+/// Acceptance #19: C11 load repair (`ChatState::new`) on history ending `U, C, A` inserts Output.
+#[test]
+fn c11_load_repairs_dangling_client_call() {
+    let state = ChatState::new(
+        vec![
+            ConversationItem::user("search"),
+            m2_call("toolu_load_1"),
+            ConversationItem::assistant(""),
+        ],
+        m2_messages_config(ToolSearchMode::Client),
+    );
+    assert_eq!(state.conversation.len(), 4, "load must repair dangling Call");
+    assert!(
+        matches!(
+            state.conversation.last(),
+            Some(ConversationItem::Discovery { item })
+                if item.is_client_output()
+                    && item.call_id() == Some("toolu_load_1")
+                    && item.tools().is_empty()
+        ),
+        "expected zero-hit Output at tail: {:#?}",
+        state.conversation
+    );
+}
+
+/// Acceptance #20: C11 repairs dangling client Call before building a Responses request so no lone
+/// `tool_search_call` reaches the wire.
+#[tokio::test]
+async fn c11_request_build_repairs_before_send() {
+    let (handle, _events, _token) =
+        spawn_actor(vec![ConversationItem::user("search")], responses_config());
+    handle.push_model_output(m2_call("toolu_reqbuild_1"));
+    handle.push_assistant_response(ConversationItem::assistant(""));
+
+    let req = handle
+        .build_request(vec![], None, false, None, "conv-1".into(), "req-1".into())
+        .await
+        .expect("request built");
+    let replacements = req.raw_responses_input_replacements(ResponsesReplayDialect::Codex);
+    let types: Vec<&str> = replacements
+        .iter()
+        .filter_map(|r| r.value.get("type").and_then(serde_json::Value::as_str))
+        .collect();
+    assert_eq!(
+        types,
+        vec!["tool_search_call", "tool_search_output"],
+        "Responses body must carry paired call + output, never a lone tool_search_call"
+    );
+}
+
+/// Acceptance #23: C11 placement after kill+load + NoteInterruptedTurn — Output sits before reminder.
+#[tokio::test]
+async fn c11_not_after_interrupted_reminder() {
+    let (handle, _events, _token) = spawn_actor(
+        vec![
+            ConversationItem::user("search"),
+            m2_call("toolu_kill_1"),
+            ConversationItem::assistant(""),
+        ],
+        m2_messages_config(ToolSearchMode::Client),
+    );
+    handle.push_user_message(ConversationItem::system_reminder(
+        "The previous turn was interrupted.",
+    ));
+
+    let conv = handle.get_conversation().await;
+    assert_eq!(conv.len(), 5, "U, C, A, O, interrupted-reminder: {conv:#?}");
+    assert!(
+        matches!(
+            &conv[3],
+            ConversationItem::Discovery { item }
+                if item.is_client_output() && item.call_id() == Some("toolu_kill_1")
+        ),
+        "Output must sit at index 3, before the interrupted reminder: {conv:#?}"
+    );
+    assert!(
+        matches!(
+            &conv[4],
+            ConversationItem::User(u)
+                if u.synthetic_reason == SyntheticReason::SystemReminder
+                    && user_text(u).contains("interrupted")
+        ),
+        "interrupted reminder must sit after Output: {conv:#?}"
+    );
+}
+
+/// Acceptance #26: native-history execution mode selects Client on Messages+Client,
+/// Server on Messages+Server.
+#[tokio::test]
+async fn m2_native_execution_client_on_messages_client_row() {
+    let spec = ToolSpec {
+        name: "read_file".to_owned(),
+        description: Some("Read file".to_owned()),
+        parameters: json!({"type": "object"}),
+        exposure: ToolExposure::Deferred,
+        namespace: None,
+    };
+
+    for (mode, expected) in [
+        (ToolSearchMode::Client, NativeHistoryExecution::Client),
+        (ToolSearchMode::Server, NativeHistoryExecution::Server),
+    ] {
+        let mut config = m2_messages_config(mode);
+        config.supports_search_tool = true;
+        let (handle, _events, _token) =
+            spawn_actor(vec![ConversationItem::user("hi")], config.clone());
+        let active = Arc::new(AtomicBool::new(true));
+        let domain = NativeReplayDomain {
+            backend: config.api_backend.clone(),
+            dialect: NativeReplayDialect::Messages,
+            model: config.model.clone(),
+            row: config.model.clone(),
+            provider: "offline".into(),
+            deployment: "unit".into(),
+            deployment_revision: "1".into(),
+            endpoint: format!("{}/messages", config.base_url),
+            principal: "nonsecret-unit".into(),
+        };
+        let guard = handle
+            .register_native_history_owner(
+                "mock".into(),
+                format!("owner-{mode:?}"),
+                domain,
+                NativeProjectionOwner::OwningPrimary,
+                active,
+            )
+            .await
+            .expect("register native owner");
+        let entry = crate::NativeHistoryEntry::captured(
+            NativeHistoryRequirement::Selected,
+            crate::NativeHistoryEntryIntent::OwningPrimary(guard.token()),
+        );
+        let candidates = crate::NativeToolCandidates::builtins_only(vec![spec.clone()])
+            .with_history_entry(entry)
+            .expect("history entry");
+        let (request, _binding) = handle
+            .build_request_with_binding(
+                candidates,
+                None,
+                false,
+                None,
+                "mock".into(),
+                format!("req-{mode:?}"),
+            )
+            .await
+            .expect("bound build succeeded");
+        let prep = request
+            .native_bound_preparation
+            .expect("Selected build produced NativeBoundPreparation");
+        let capture = prep
+            .seal()
+            .expect("Selected build has seal")
+            .capture()
+            .expect("OwningPrimary produces capture");
+        assert_eq!(
+            capture.execution, expected,
+            "Messages + {mode:?} must select {expected:?}"
+        );
+    }
+}
+
+/// Acceptance #29 (chat-state half): every exit path closes answer_window and flushes deferred items
+/// after any C11 Outputs: cancel repair, rewind truncate, ReleaseAnswerWindow, and request build.
+#[tokio::test]
+async fn c10_window_released_on_every_exit() {
+    // 1. Cancel repair
+    {
+        let (handle, _events, _token) = spawn_actor(
+            vec![ConversationItem::user("p1")],
+            m2_messages_config(ToolSearchMode::Client),
+        );
+        handle.push_model_output(m2_call("toolu_rel_cancel"));
+        handle.push_assistant_response(ConversationItem::assistant(""));
+        handle.push_user_message(ConversationItem::user("after-cancel"));
+        handle.repair_dangling_after_harness_halt("user_cancel", HashMap::new());
+        let conv = handle.get_conversation().await;
+        assert!(matches!(&conv[3], ConversationItem::Discovery { item } if item.is_client_output()));
+        assert!(matches!(&conv[4], ConversationItem::User(u) if user_text(u) == "after-cancel"));
+    }
+
+    // 2. Rewind (`TruncateToPromptIndex`): flushes deferred items first (acking them), then truncates.
+    {
+        let (handle, _events, _token) = spawn_actor(
+            vec![ConversationItem::user("p1")],
+            m2_messages_config(ToolSearchMode::Client),
+        );
+        handle.increment_prompt_index();
+        handle.push_model_output(m2_call("toolu_rel_rewind"));
+        handle.push_assistant_response(ConversationItem::assistant(""));
+        let ack_h = handle.clone();
+        let ack_task = tokio::spawn(async move {
+            ack_h
+                .push_user_message_and_ack(ConversationItem::user("deferred-before-rewind"))
+                .await
+        });
+        let _ = handle.get_conversation().await;
+        assert!(!ack_task.is_finished(), "deferred until rewind flushes");
+        handle.truncate_to_prompt_index(0).await;
+        tokio::time::timeout(Duration::from_secs(2), ack_task)
+            .await
+            .expect("rewind flush must ack deferred push")
+            .expect("ack ok");
+        let conv = handle.get_conversation().await;
+        assert!(
+            conv.is_empty(),
+            "truncate to prompt 0 clears flushed items too: {conv:#?}"
+        );
+    }
+
+    // 3. `ReleaseAnswerWindow` (sent by turn drop guard)
+    {
+        let (handle, _events, _token) = spawn_actor(
+            vec![ConversationItem::user("p1")],
+            m2_messages_config(ToolSearchMode::Client),
+        );
+        handle.push_model_output(m2_call("toolu_rel_drop"));
+        handle.push_assistant_response(ConversationItem::assistant(""));
+        handle.push_user_message(ConversationItem::user("after-drop"));
+        handle.release_answer_window();
+        let conv = handle.get_conversation().await;
+        assert_eq!(conv.len(), 5, "U, C, A, O, after-drop: {conv:#?}");
+        assert!(matches!(&conv[3], ConversationItem::Discovery { item } if item.is_client_output()));
+        assert!(matches!(&conv[4], ConversationItem::User(u) if user_text(u) == "after-drop"));
+    }
+
+    // 4. Request build (`BuildConversationRequest` and `BuildConversationRequestWithBinding`)
+    {
+        let (handle, _events, _token) = spawn_actor(
+            vec![ConversationItem::user("p1")],
+            m2_messages_config(ToolSearchMode::Client),
+        );
+        handle.push_model_output(m2_call("toolu_rel_build"));
+        handle.push_assistant_response(ConversationItem::assistant(""));
+        handle.push_user_message(ConversationItem::user("after-build-flush"));
+        let req = handle
+            .build_request(vec![], None, false, None, "conv".into(), "req".into())
+            .await
+            .expect("request built");
+        assert_eq!(
+            req.items.len(),
+            5,
+            "C11 Output + flushed user item in built request"
+        );
+        assert!(matches!(&req.items[3], ConversationItem::Discovery { item } if item.is_client_output()));
+        assert!(matches!(&req.items[4], ConversationItem::User(u) if user_text(u) == "after-build-flush"));
+    }
+    {
+        let (handle, _events, _token) = spawn_actor(
+            vec![ConversationItem::user("p1")],
+            m2_messages_config(ToolSearchMode::Client),
+        );
+        handle.push_model_output(m2_call("toolu_rel_bound"));
+        handle.push_assistant_response(ConversationItem::assistant(""));
+        handle.push_user_message(ConversationItem::user("after-bound-flush"));
+        let candidates = crate::NativeToolCandidates::builtins_only(vec![])
+            .with_history_entry(crate::NativeHistoryEntry::captured(
+                NativeHistoryRequirement::Inactive,
+                crate::NativeHistoryEntryIntent::SendOnly,
+            ))
+            .expect("history entry");
+        let (req, _binding) = handle
+            .build_request_with_binding(
+                candidates,
+                None,
+                false,
+                None,
+                "conv".into(),
+                "req".into(),
+            )
+            .await
+            .expect("bound request built");
+        assert_eq!(req.items.len(), 5);
+        assert!(matches!(&req.items[3], ConversationItem::Discovery { item } if item.is_client_output()));
+        assert!(matches!(&req.items[4], ConversationItem::User(u) if user_text(u) == "after-bound-flush"));
+    }
+}
+
+/// Acceptance #30: control commands, queries, repairs, TruncateToPromptIndex, the turn's own pushes,
+/// and the empty batch-ack fence are NEVER deferred while answer_window is open.
+#[tokio::test]
+async fn c10_control_commands_not_deferred() {
+    let (handle, _events, _token) = spawn_actor(
+        vec![ConversationItem::user("p1")],
+        m2_messages_config(ToolSearchMode::Client),
+    );
+    handle.push_model_output(m2_call("toolu_scope_1"));
+
+    // Queue a real user push so we can prove it stays deferred while control commands run.
+    let deferred_h = handle.clone();
+    let deferred_ack = tokio::spawn(async move {
+        deferred_h
+            .push_user_message_and_ack(ConversationItem::user("must-wait"))
+            .await
+    });
+
+    // Turn's own push (`PushAssistantResponse`) is served immediately.
+    handle.push_assistant_response(ConversationItem::assistant("still in window"));
+
+    // Queries are served immediately.
+    let conv = tokio::time::timeout(Duration::from_secs(2), handle.get_conversation())
+        .await
+        .expect("query must not block");
+    assert_eq!(
+        conv.len(),
+        3,
+        "Call + Assistant committed; deferred push still held"
+    );
+
+    let _snap = tokio::time::timeout(Duration::from_secs(2), handle.snapshot())
+        .await
+        .expect("snapshot must not block");
+
+    // Empty batch-ack fence (`interjection.rs:1406`) MUST ack immediately even while window is open.
+    let fence = tokio::time::timeout(
+        Duration::from_secs(2),
+        handle.push_user_messages_batch_and_ack(Vec::new()),
+    )
+    .await
+    .expect("empty batch-ack fence must never be deferred");
+    assert!(fence.is_some());
+
+    // RepairHistory (dry_run) is served immediately.
+    let repair_res = tokio::time::timeout(Duration::from_secs(2), handle.repair_history(true, None))
+        .await
+        .expect("RepairHistory must not block");
+    assert!(repair_res.is_some());
+
+    // The deferred real user push is STILL waiting until Output closes the window.
+    assert!(!deferred_ack.is_finished(), "real push still deferred");
+
+    // Close window -> deferred push now flushes and acks.
+    handle.push_unreported_model_output(m2_output("toolu_scope_1", &[]));
+    tokio::time::timeout(Duration::from_secs(2), deferred_ack)
+        .await
+        .expect("deferred push acks on close")
+        .expect("ack ok");
+}

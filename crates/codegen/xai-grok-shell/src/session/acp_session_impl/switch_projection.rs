@@ -524,18 +524,29 @@ pub(crate) fn production_native_replay_domain(
 }
 
 /// The Messages bridge pair the turn strip drops before the selector reads the
-/// surface. One list for the primary turn and `current_row_native_history`.
+/// surface on server-search rows. One list for the primary turn and `current_row_native_history`.
 pub(crate) const MESSAGES_BRIDGE_TOOL_NAMES: &[&str] = &["search_tool", "use_tool"];
 
-/// Names to drop before `has_searchable_tools`. Empty unless the row is
-/// Messages with the catalog search flag, which is the only row that strips
-/// the bridge pair.
+/// On Messages M2 client-search rows (`ToolSearchMode::Client`), `search_tool` is
+/// the declared carrier and stays (C5); only `use_tool` is stripped.
+pub(crate) const MESSAGES_CLIENT_BRIDGE_STRIP_NAMES: &[&str] = &["use_tool"];
+
+/// Names to drop before `has_searchable_tools`. Single C5 predicate shared by
+/// `switch_projection.rs`, `turn.rs`, and `sampler_turn.rs`:
+/// - Messages + `supports_search_tool` + `ToolSearchMode::Client`: strip `use_tool` only (keep `search_tool`).
+/// - Messages + `supports_search_tool` + non-Client (`Server`): strip both `search_tool` and `use_tool`.
+/// - Every other row: empty.
 pub(crate) fn messages_bridge_strip_names(
     backend: &xai_grok_sampling_types::ApiBackend,
     supports_search_tool: bool,
+    tool_search: xai_grok_sampling_types::ToolSearchMode,
 ) -> &'static [&'static str] {
     if *backend == xai_grok_sampling_types::ApiBackend::Messages && supports_search_tool {
-        MESSAGES_BRIDGE_TOOL_NAMES
+        if tool_search == xai_grok_sampling_types::ToolSearchMode::Client {
+            MESSAGES_CLIENT_BRIDGE_STRIP_NAMES
+        } else {
+            MESSAGES_BRIDGE_TOOL_NAMES
+        }
     } else {
         &[]
     }
@@ -598,13 +609,14 @@ impl NativeModeVote {
 pub(crate) fn vote_native_history<T>(
     backend: &xai_grok_sampling_types::ApiBackend,
     supports_search_tool: bool,
+    tool_search: xai_grok_sampling_types::ToolSearchMode,
     declared: &[T],
     name_of: impl Fn(&T) -> &str,
 ) -> NativeModeVote
 where
     T: xai_grok_sampling_types::DeclaredToolSurface + Clone,
 {
-    let strip = messages_bridge_strip_names(backend, supports_search_tool);
+    let strip = messages_bridge_strip_names(backend, supports_search_tool, tool_search);
     let has_searchable_tools = if strip.is_empty() {
         xai_grok_sampling_types::SearchAdmission::for_row(supports_search_tool, declared)
             .has_searchable_tools
@@ -872,6 +884,7 @@ impl SessionActor {
         let vote = vote_native_history(
             &config.api_backend,
             config.supports_search_tool,
+            config.tool_search,
             &declared_tools,
             |tool| tool.function.name.as_str(),
         );

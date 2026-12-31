@@ -763,7 +763,7 @@ fn image_source_or_fallback(url: &str) -> Result<crate::messages::ImageSource, S
 /// against the built registry's `client_name`
 /// (`xai-grok-tools/src/registry/types.rs:1398`). No such test exists yet, so
 /// that leg stays open and this value is a manual mirror of `SEARCH_TOOL_NAME`.
-pub(super) const TOOL_SEARCH_CARRIER_NAME: &str = "search_tool";
+pub const TOOL_SEARCH_CARRIER_NAME: &str = "search_tool";
 
 /// R-2 (apex-waj.36 cut 2; SPEC-W2 R-2.1, G-7): the fixed advertisement
 /// sentence, VERBATIM — the dash is U+2014 (an ASCII `-` is the T-2.1
@@ -991,7 +991,7 @@ pub(super) fn generated_messages_declarations(
         input_schema: serde_json::json!({"type":"object","properties":{}}),
         cache_control: None, defer_loading: Some(true),
     }));
-    let fallbacks = if admitted {
+    let fallbacks = if admitted && req.tool_search != crate::ToolSearchMode::Client {
         if let Some(variants) = &req.tool_search_variants {
             // An explicit list owns the native search subset, not other server tools.
             configured.retain(|tool| {
@@ -1689,16 +1689,22 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
                     | tool_search::ToolSearchKind::ToolSearchToolResult
                     | tool_search::ToolSearchKind::InteractionsOutput => {
                         // ANSWER half: the tool_result with the
-                        // tool_reference list.
+                        // tool_reference list (or paired text result for C4 zero-hit client output).
                         let names = d2_answer_reference_names(item);
                         let native_answer =
                             item.kind() == tool_search::ToolSearchKind::ToolSearchToolResult;
-                        let backed = !names.is_empty()
-                            && if native_answer {
-                                names.iter().any(|n| d2_declared.contains(n))
-                            } else {
-                                names.iter().all(|n| d2_declared.contains(n))
-                            };
+                        let zero_hit_client_answer = req
+                            .search_admission
+                            .is_some_and(SearchAdmission::admitted)
+                            && item.is_client_output()
+                            && names.is_empty();
+                        let backed = zero_hit_client_answer
+                            || (!names.is_empty()
+                                && if native_answer {
+                                    names.iter().any(|n| d2_declared.contains(n))
+                                } else {
+                                    names.iter().all(|n| d2_declared.contains(n))
+                                });
                         let paired_id = (backed)
                             .then(|| item.call_id().map(str::to_owned))
                             .flatten()
@@ -1716,20 +1722,34 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
                             });
                         match paired_id {
                             Some(tool_use_id) => {
-                                let names = if native_answer {
-                                    let (names, dropped_names): (Vec<_>, Vec<_>) = names
-                                        .into_iter()
-                                        .partition(|name| d2_declared.contains(name));
-                                    if !dropped_names.is_empty() {
-                                        tracing::warn!(
-                                            n_dropped = dropped_names.len(),
-                                            ?dropped_names,
-                                            "D2 discovery answer references filtered"
-                                        );
-                                    }
-                                    names
+                                let content = if zero_hit_client_answer {
+                                    ToolResultContent::Text(
+                                        "No matching deferred tools found.".to_owned(),
+                                    )
                                 } else {
-                                    names
+                                    let names = if native_answer {
+                                        let (names, dropped_names): (Vec<_>, Vec<_>) = names
+                                            .into_iter()
+                                            .partition(|name| d2_declared.contains(name));
+                                        if !dropped_names.is_empty() {
+                                            tracing::warn!(
+                                                n_dropped = dropped_names.len(),
+                                                ?dropped_names,
+                                                "D2 discovery answer references filtered"
+                                            );
+                                        }
+                                        names
+                                    } else {
+                                        names
+                                    };
+                                    ToolResultContent::Blocks(
+                                        names
+                                            .into_iter()
+                                            .map(|tool_name| ContentBlock::ToolReference {
+                                                tool_name,
+                                            })
+                                            .collect(),
+                                    )
                                 };
                                 // Close the assistant message carrying the
                                 // tool_use BEFORE the tool_result opens, so
@@ -1738,14 +1758,7 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
                                 flush_assistant(&mut pending_assistant, &mut messages);
                                 pending_user.push(ContentBlock::ToolResult {
                                     tool_use_id,
-                                    content: ToolResultContent::Blocks(
-                                        names
-                                            .into_iter()
-                                            .map(|tool_name| ContentBlock::ToolReference {
-                                                tool_name,
-                                            })
-                                            .collect(),
-                                    ),
+                                    content,
                                     is_error: false,
                                     cache_control: None,
                                 });

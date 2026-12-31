@@ -1063,7 +1063,7 @@ impl MvpAgent {
         drop(persistence_timer);
         let crate::session::persistence::PersistedInfo {
             summary,
-            chat_history,
+            mut chat_history,
             plan_state: _,
             plan_mode_state: persisted_plan_mode,
             updates_file_path,
@@ -1075,6 +1075,67 @@ impl MvpAgent {
         } = persistence_info;
         let persisted_sampling = self
             .resolve_sampling_config_for_model(&summary.current_model_id, origin_client.clone())?;
+        // C9 bypass fix: if the session directory carries a `pending_switch_projection`
+        // marker (for example from `x.ai/session/fork` with `new_model_id` on another row),
+        // project `chat_history` on load for the loaded row, persist the projected history,
+        // and clear the marker once persisted.
+        {
+            let marker_path = crate::session::persistence::session_dir(&session_info).join(
+                crate::session::acp_session::switch_projection::PENDING_SWITCH_PROJECTION_FILE,
+            );
+            if marker_path.is_file() {
+                let target_pin = persisted_sampling
+                    .extra_headers
+                    .get(xai_grok_sampling_types::ENC_AFFINITY_PIN_HEADER)
+                    .map(String::as_str)
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_owned);
+                let row_supports_search_tool = self
+                    .models_manager
+                    .model_supports_search_tool(&persisted_sampling.model);
+                let route = crate::session::acp_session::model_switch::target_route_from_row(
+                    &persisted_sampling,
+                    row_supports_search_tool,
+                    &[],
+                );
+                let projected =
+                    xai_grok_sampling_types::conversation::projection::project_switch_history(
+                        &chat_history,
+                        &persisted_sampling.model,
+                        route.boundary(),
+                        target_pin.as_deref(),
+                        &route,
+                    );
+                let mut persisted_ok = true;
+                if !projected.drops.is_empty()
+                    || serde_json::to_vec(&projected.items).ok()
+                        != serde_json::to_vec(&chat_history).ok()
+                {
+                    chat_history = projected.items;
+                    #[cfg(test)]
+                    let root_dir = crate::session::persistence::effective_grok_home();
+                    #[cfg(not(test))]
+                    let root_dir = crate::util::grok_home::grok_home();
+                    let storage =
+                        crate::session::storage::jsonl::JsonlStorageAdapter::with_root(root_dir);
+                    use crate::session::storage::StorageAdapter as _;
+                    if let Err(err) = storage
+                        .replace_chat_history(&session_info, &chat_history)
+                        .await
+                    {
+                        persisted_ok = false;
+                        tracing::warn!(
+                            session_id = %session_id.0,
+                            error = %err,
+                            "pending fork switch projection failed to persist on load; leaving marker armed"
+                        );
+                    }
+                }
+                if persisted_ok {
+                    let _ = std::fs::remove_file(&marker_path);
+                }
+            }
+        }
         let persisted_base_url = persisted_sampling.base_url;
         spawn_sampler_transport_prewarm(&persisted_base_url);
         let restored =

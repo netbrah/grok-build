@@ -157,6 +157,44 @@ impl ToolSearchIndex for Bm25ToolSearchIndex {
             };
         }
 
+        // F8 `select:<name>[,<name>...]` grammar (shared by M1 `search_tool` and
+        // M2 answer arm via `search_snapshot`, C3): exact trimmed names, unknown
+        // names dropped, nothing selected -> zero hits (C4).
+        let trimmed_query = query.trim();
+        if let Some(selected_csv) = trimmed_query.strip_prefix("select:") {
+            let mut results = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            for raw_name in selected_csv.split(',') {
+                let name = raw_name.trim();
+                if name.is_empty() {
+                    continue;
+                }
+                if let Some(exact) = snapshot
+                    .tools
+                    .iter()
+                    .find(|t| t.qualified_name == name || t.tool_name == name)
+                    && seen.insert(exact.qualified_name.clone())
+                {
+                    results.push(ToolSearchResult {
+                        tool_name: exact.qualified_name.clone(),
+                        server_name: exact.server_name.clone(),
+                        description: exact.description.clone(),
+                        score: 1.0,
+                        parameters: exact.parameters.clone(),
+                        input_schema: exact.input_schema.clone(),
+                    });
+                    if results.len() >= limit {
+                        break;
+                    }
+                }
+            }
+            return SearchSnapshot {
+                results,
+                total_hidden_tools,
+                is_ready,
+            };
+        }
+
         // Fast path: exact match on qualified name or bare tool name.
         // When the model already knows the tool name (e.g. "grafana-ai__SearchDashboards" or "SearchDashboards"), skip BM25 entirely.
         let query_lower = query.trim().to_lowercase();

@@ -4193,3 +4193,55 @@ async fn redacted_thinking_does_not_emit_first_token() {
         Some("opaque-no-first-token")
     );
 }
+
+/// Acceptance #4 (C1): `stream/messages.rs` never classifies `search_tool` — it yields
+/// an ordinary ToolCall on the Assistant item, with no Discovery item.
+#[tokio::test]
+async fn m2_stream_does_not_classify() {
+    let events = vec![
+        Ok(message_start()),
+        Ok(tool_use_start_with_input(
+            0,
+            "toolu_m2_stream_1",
+            xai_grok_sampling_types::TOOL_SEARCH_CARRIER_NAME,
+            serde_json::json!({ "query": "select:lookup_shipping_eta", "max_results": 3 }),
+        )),
+        Ok(block_stop(0)),
+        Ok(message_delta_with_stop(messages::StopReason::ToolUse)),
+        Ok(MessageStreamEvent::MessageStop),
+    ];
+    let output = collect(stream_messages(
+        stream::iter(events).boxed(),
+        None,
+        rid(),
+        Duration::from_secs(30),
+    ))
+    .await;
+    assert!(
+        !output.iter().any(|event| matches!(
+            event,
+            SamplingEvent::ToolSearchCallReceived { .. }
+                | SamplingEvent::MessagesToolSearchDisplay { .. }
+        )),
+        "stream must not emit discovery events for client search_tool"
+    );
+    let response = output
+        .iter()
+        .find_map(|event| match event {
+            SamplingEvent::Completed { response, .. } => Some(response),
+            _ => None,
+        })
+        .expect("stream must complete");
+    assert!(
+        response.items.iter().all(|item| item.discovery().is_none()),
+        "stream must not mint ConversationItem::Discovery for search_tool: {:#?}",
+        response.items
+    );
+    let calls = response.tool_calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].id.as_ref(), "toolu_m2_stream_1");
+    assert_eq!(
+        calls[0].name,
+        xai_grok_sampling_types::TOOL_SEARCH_CARRIER_NAME
+    );
+}

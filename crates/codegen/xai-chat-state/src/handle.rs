@@ -739,6 +739,12 @@ impl ChatStateHandle {
             .send(ChatStateCommand::PopStrandedContinueReminder);
     }
 
+    /// Release any open C10 client-discovery answer window (fire-and-forget;
+    /// safe from sync `Drop`).
+    pub fn release_answer_window(&self) {
+        let _ = self.cmd_tx.send(ChatStateCommand::ReleaseAnswerWindow);
+    }
+
     // ═══ Async queries (via oneshot) ═══
 
     /// Send a query to the actor and await the reply.

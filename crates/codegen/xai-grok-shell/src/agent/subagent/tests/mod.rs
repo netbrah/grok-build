@@ -1715,6 +1715,126 @@ async fn bootstrap_in_place_resume_reads_existing_transcript() {
         }
     }
 }
+
+/// Acceptance #14 (C9): subagent `resume_from` onto a different row runs the switch projection
+/// (drops foreign hosted discovery; keeps complete client pairs).
+#[tokio::test]
+async fn subagent_resume_from_projects_on_row_change() {
+    use crate::session::storage::StorageAdapter;
+    use crate::session::storage::jsonl::JsonlStorageAdapter;
+    use xai_grok_sampling_types::conversation::ConversationItem;
+    use xai_grok_sampling_types::conversation::tool_search::ToolSearchItem;
+
+    let temp = tempfile::TempDir::new().unwrap();
+    let child = SessionInfo {
+        id: acp::SessionId::new("resume-row-change-child"),
+        cwd: temp.path().to_string_lossy().into_owned(),
+    };
+    let child_dir = temp.path().join("child-session");
+    let storage = JsonlStorageAdapter::with_explicit_session_dir(child_dir.clone());
+    storage
+        .init_session(&child, acp::ModelId::new("claude-source"))
+        .await
+        .unwrap();
+    // Seed a Messages hosted server_tool_use/result pair (foreign on Responses) + a complete M2 client pair.
+    let hosted_call = ConversationItem::Discovery {
+        item: ToolSearchItem::from_wire(serde_json::json!({
+            "type": "server_tool_use",
+            "id": "srvtoolu_sub_1",
+            "name": "tool_search_tool_bm25",
+            "input": { "query": "shipping" }
+        }))
+        .unwrap(),
+    };
+    let hosted_out = ConversationItem::Discovery {
+        item: ToolSearchItem::from_wire(serde_json::json!({
+            "type": "tool_search_tool_result",
+            "tool_use_id": "srvtoolu_sub_1",
+            "content": {
+                "type": "tool_search_tool_search_result",
+                "tool_references": [{ "tool_name": "lookup" }]
+            }
+        }))
+        .unwrap(),
+    };
+    let client_call = ConversationItem::Discovery {
+        item: ToolSearchItem::client_call(
+            "toolu_sub_keep",
+            serde_json::json!({ "query": "lookup", "max_results": 3 }),
+        ),
+    };
+    let client_out = ConversationItem::Discovery {
+        item: ToolSearchItem::client_answer("toolu_sub_keep", vec![]),
+    };
+    for item in [
+        ConversationItem::user("source prompt"),
+        hosted_call,
+        hosted_out,
+        client_call,
+        ConversationItem::assistant(""),
+        client_out,
+    ] {
+        storage.append_chat_message(&child, &item).await.unwrap();
+    }
+
+    let mut ctx = ctx_with_toggle(HashMap::new());
+    let mut target_entry = crate::agent::config::ModelEntry::fallback(
+        "gpt-target-responses",
+        &crate::agent::config::EndpointsConfig::default(),
+    );
+    target_entry.info.api_backend = xai_grok_sampling_types::ApiBackend::Responses;
+    target_entry.info.supports_search_tool = true;
+    target_entry.info.tool_search = xai_grok_sampling_types::ToolSearchMode::Client;
+    ctx.models_manager
+        .insert_test_entry("gpt-target-responses", target_entry.clone());
+    ctx.available_models
+        .insert("gpt-target-responses".to_owned(), target_entry);
+
+    let request = bootstrap_test_request(false);
+    let source = xai_grok_subagent_resolution::ResumeSourceData {
+        subagent_id: "resume-row-change-child".to_owned(),
+        child_session_id: "resume-row-change-child".to_owned(),
+        child_cwd: child.cwd.clone(),
+        worktree_path: None,
+        snapshot_ref: None,
+        subagent_type: "general-purpose".to_owned(),
+        persona: None,
+        model_id: Some("claude-source".to_owned()),
+    };
+    let out = bootstrap_initial_context(
+        &request,
+        Some(&source),
+        &ctx,
+        &child,
+        &child_dir,
+        "gpt-target-responses",
+        "gpt-target-responses",
+        super::resume_window::ResumeWindowPolicy {
+            context_window: 128_000,
+            auto_compact_threshold_percent: 85,
+        },
+    )
+    .await;
+    match out {
+        BootstrapInitialContext::Ready(initial) => {
+            let kinds: Vec<_> = initial
+                .conversation
+                .iter()
+                .filter_map(ConversationItem::discovery)
+                .map(|d| d.kind())
+                .collect();
+            assert_eq!(
+                kinds,
+                vec![
+                    xai_grok_sampling_types::conversation::tool_search::ToolSearchKind::Call,
+                    xai_grok_sampling_types::conversation::tool_search::ToolSearchKind::Output,
+                ],
+                "resume_from onto Responses must drop hosted Messages discovery and keep complete client pair: {kinds:?}"
+            );
+        }
+        BootstrapInitialContext::ResumeAbort(msg) => panic!("unexpected abort: {msg}"),
+    }
+}
 #[tokio::test]
 async fn bootstrap_no_fork_is_new() {
     let req = bootstrap_test_request(false);

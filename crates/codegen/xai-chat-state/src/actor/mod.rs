@@ -158,7 +158,7 @@ impl ChatStateActor {
     /// The Inactive route returns no preparation, matching the legacy build byte
     /// for byte; only Selected carries the tentative preparation, whose counters
     /// are actor-local issuance evidence rather than durable readiness (waj2-U9).
-    fn bound_build(
+    async fn bound_build(
         &mut self,
         tool_candidates: crate::NativeToolCandidates,
         memory_reminder: Option<String>,
@@ -192,6 +192,8 @@ impl ChatStateActor {
         }
         self.state.native.last_bound_requirement = Some(captured_entry.requirement());
         self.ensure_conversation_integrity();
+        self.state.answer_window.clear();
+        self.flush_deferred_pushes().await;
         let before_builder = if captured_entry.requirement() == NativeHistoryRequirement::Selected {
             Some(crate::persistence::native::history_boundary(&self.state.conversation).ok()?)
         } else {
@@ -300,6 +302,8 @@ impl ChatStateActor {
                         target,
                         execution: if binding.config.api_backend
                             == xai_grok_sampling_types::ApiBackend::Messages
+                            && binding.config.tool_search
+                                != xai_grok_sampling_types::ToolSearchMode::Client
                         {
                             NativeHistoryExecution::Server
                         } else {
@@ -638,62 +642,67 @@ impl ChatStateActor {
 
             // ═══ Mutations ═══
             ChatStateCommand::PushUserMessage { item } => {
-                self.push_user_message(item);
+                if !self.state.answer_window.is_empty() {
+                    self.state
+                        .deferred_pushes
+                        .push_back(state::DeferredUserPush::PushUserMessage { item });
+                } else {
+                    self.push_user_message(item);
+                }
             }
             ChatStateCommand::PushUserMessagesBatch { items } => {
-                for item in items {
-                    self.push_user_message(item);
+                if !self.state.answer_window.is_empty() {
+                    if !items.is_empty() {
+                        self.state
+                            .deferred_pushes
+                            .push_back(state::DeferredUserPush::PushUserMessagesBatch { items });
+                    }
+                } else {
+                    self.push_user_messages_batch(items);
                 }
             }
             ChatStateCommand::PushUserMessagesBatchAndAck { items, reply } => {
-                for item in items {
-                    self.push_user_message(item);
+                // Never defer an empty batch-ack: it is a fence (`interjection.rs:1406`).
+                if !items.is_empty() && !self.state.answer_window.is_empty() {
+                    self.state.deferred_pushes.push_back(
+                        state::DeferredUserPush::PushUserMessagesBatchAndAck { items, reply },
+                    );
+                } else {
+                    self.push_user_messages_batch(items);
+                    let _ = reply.send(());
                 }
-                let _ = reply.send(());
             }
             ChatStateCommand::PushUserMessageAndAck { item, reply } => {
-                self.push_user_message(item);
-                let _ = reply.send(());
+                if !self.state.answer_window.is_empty() {
+                    self.state
+                        .deferred_pushes
+                        .push_back(state::DeferredUserPush::PushUserMessageAndAck { item, reply });
+                } else {
+                    self.push_user_message(item);
+                    let _ = reply.send(());
+                }
             }
             ChatStateCommand::AppendWorkingDirectorySwitchAndAck {
                 content,
                 cwd_generation,
                 reply,
             } => {
-                let generation = cwd_generation.get();
-                let candidate = ConversationItem::working_directory_switch(content, generation);
-                // Pop a crash-stranded reminder BEFORE the strict append: the
-                // pop rewrites history from the in-memory image, which must
-                // not yet contain the acked append, or the rewrite erases it.
-                self.pop_stranded_continue_reminder();
-                let persist_rx = self
-                    .persistence
-                    .persist_working_directory_switch_and_ack(&candidate);
-                let result = persist_rx.await.unwrap_or_else(|_| {
-                    Err(crate::commands::StrictAppendError::Indeterminate(
-                        std::io::Error::new(
-                            std::io::ErrorKind::BrokenPipe,
-                            "working-directory switch acknowledgement dropped; retry by generation",
-                        ),
-                    ))
-                });
-                let authoritative = match &result {
-                    Ok(StrictAppendAck::Appended)
-                    | Err(crate::commands::StrictAppendError::Committed {
-                        acknowledgement: StrictAppendAck::Appended,
-                        ..
-                    }) => Some(&candidate),
-                    Ok(StrictAppendAck::AlreadyPresent(authoritative))
-                    | Err(crate::commands::StrictAppendError::Committed {
-                        acknowledgement: StrictAppendAck::AlreadyPresent(authoritative),
-                        ..
-                    }) => Some(authoritative),
-                    Err(_) => None,
-                };
-                if let Some(authoritative) = authoritative {
-                    self.converge_working_directory_switch(generation, authoritative.clone());
+                if !self.state.answer_window.is_empty() {
+                    self.state.deferred_pushes.push_back(
+                        state::DeferredUserPush::AppendWorkingDirectorySwitchAndAck {
+                            content,
+                            cwd_generation,
+                            reply,
+                        },
+                    );
+                } else {
+                    self.handle_append_working_directory_switch_and_ack(
+                        content,
+                        cwd_generation,
+                        reply,
+                    )
+                    .await;
                 }
-                let _ = reply.send(result);
             }
             ChatStateCommand::BeginNativeCapture {
                 lineage,
@@ -820,19 +829,37 @@ impl ChatStateActor {
                 let _ = reply.send(result);
             }
             ChatStateCommand::PushUserMessageWithRepairReason { item, reason } => {
-                self.push_user_message_with_repair_reason(item, reason);
+                if !self.state.answer_window.is_empty() {
+                    self.state.deferred_pushes.push_back(
+                        state::DeferredUserPush::PushUserMessageWithRepairReason { item, reason },
+                    );
+                } else {
+                    self.push_user_message_with_repair_reason(item, reason);
+                }
             }
             ChatStateCommand::PushAssistantResponse { item } => {
                 self.push_message(item);
             }
             ChatStateCommand::PushToolResult { item } => {
+                let was_open = !self.state.answer_window.is_empty();
                 self.push_tool_result(item);
+                if was_open && self.state.answer_window.is_empty() {
+                    self.flush_deferred_pushes().await;
+                }
             }
             ChatStateCommand::PushModelOutput { item } => {
+                let was_open = !self.state.answer_window.is_empty();
                 self.push_model_output(item);
+                if was_open && self.state.answer_window.is_empty() {
+                    self.flush_deferred_pushes().await;
+                }
             }
             ChatStateCommand::PushUnreportedModelOutput { item } => {
+                let was_open = !self.state.answer_window.is_empty();
                 self.push_unreported_model_output(item);
+                if was_open && self.state.answer_window.is_empty() {
+                    self.flush_deferred_pushes().await;
+                }
             }
             ChatStateCommand::RecordTokenUsage { total_tokens } => {
                 self.record_token_usage(total_tokens);
@@ -1126,9 +1153,18 @@ impl ChatStateActor {
             }
             ChatStateCommand::RepairDanglingAfterHarnessHalt { class, answers } => {
                 self.repair_dangling_after_harness_halt(class, answers);
+                self.state.answer_window.clear();
+                self.flush_deferred_pushes().await;
             }
             ChatStateCommand::PopStrandedContinueReminder => {
                 self.pop_stranded_continue_reminder();
+            }
+            ChatStateCommand::ReleaseAnswerWindow => {
+                if !self.state.answer_window.is_empty() || !self.state.deferred_pushes.is_empty() {
+                    self.repair_dangling_client_discovery_only();
+                    self.state.answer_window.clear();
+                    self.flush_deferred_pushes().await;
+                }
             }
 
             // Queries are pure reads — repair only at write boundaries
@@ -1144,6 +1180,8 @@ impl ChatStateActor {
                 reply,
             } => {
                 self.ensure_conversation_integrity();
+                self.state.answer_window.clear();
+                self.flush_deferred_pushes().await;
                 let request = self
                     .build_conversation_request(
                         tool_definitions,
@@ -1166,14 +1204,16 @@ impl ChatStateActor {
                 req_id,
                 reply,
             } => {
-                let built = self.bound_build(
-                    tool_candidates,
-                    memory_reminder,
-                    persist_memory_reminder,
-                    trace,
-                    conv_id,
-                    req_id,
-                );
+                let built = self
+                    .bound_build(
+                        tool_candidates,
+                        memory_reminder,
+                        persist_memory_reminder,
+                        trace,
+                        conv_id,
+                        req_id,
+                    )
+                    .await;
                 // A refusal drops the reply: the handle's query resolves to
                 // None, so the unchanged public signature reports it without a
                 // new error type.
@@ -1236,6 +1276,10 @@ impl ChatStateActor {
                 target_prompt_index,
                 reply,
             } => {
+                // C10 release on rewind: flush deferred pushes first (acking any waiters),
+                // then truncate to `target_prompt_index`.
+                self.state.answer_window.clear();
+                self.flush_deferred_pushes().await;
                 self.truncate_to_prompt_index(target_prompt_index);
                 self.state.turn_capture = None;
                 self.state.prompt_usage = None;
@@ -2172,4 +2216,93 @@ impl ChatStateActor {
             .await
             .map(Some)
     }
+
+    async fn handle_append_working_directory_switch_and_ack(
+        &mut self,
+        content: String,
+        cwd_generation: std::num::NonZeroU64,
+        reply: tokio::sync::oneshot::Sender<
+            Result<StrictAppendAck, crate::commands::StrictAppendError>,
+        >,
+    ) {
+        let generation = cwd_generation.get();
+        let candidate = ConversationItem::working_directory_switch(content, generation);
+        // Pop a crash-stranded reminder BEFORE the strict append: the
+        // pop rewrites history from the in-memory image, which must
+        // not yet contain the acked append, or the rewrite erases it.
+        self.pop_stranded_continue_reminder();
+        let persist_rx = self
+            .persistence
+            .persist_working_directory_switch_and_ack(&candidate);
+        let result = persist_rx.await.unwrap_or_else(|_| {
+            Err(crate::commands::StrictAppendError::Indeterminate(
+                std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "working-directory switch acknowledgement dropped; retry by generation",
+                ),
+            ))
+        });
+        let authoritative = match &result {
+            Ok(StrictAppendAck::Appended)
+            | Err(crate::commands::StrictAppendError::Committed {
+                acknowledgement: StrictAppendAck::Appended,
+                ..
+            }) => Some(&candidate),
+            Ok(StrictAppendAck::AlreadyPresent(authoritative))
+            | Err(crate::commands::StrictAppendError::Committed {
+                acknowledgement: StrictAppendAck::AlreadyPresent(authoritative),
+                ..
+            }) => Some(authoritative),
+            Err(_) => None,
+        };
+        if let Some(authoritative) = authoritative {
+            self.converge_working_directory_switch(generation, authoritative.clone());
+        }
+        let _ = reply.send(result);
+    }
+
+    /// C10 FIFO flush: replays every deferred user push through its original path,
+    /// in order, once `state.answer_window` is closed.
+    async fn flush_deferred_pushes(&mut self) {
+        debug_assert!(
+            self.state.answer_window.is_empty(),
+            "flush_deferred_pushes must only run after answer_window is closed"
+        );
+        while let Some(deferred) = self.state.deferred_pushes.pop_front() {
+            match deferred {
+                state::DeferredUserPush::PushUserMessage { item } => {
+                    self.push_user_message(item);
+                }
+                state::DeferredUserPush::PushUserMessagesBatch { items } => {
+                    self.push_user_messages_batch(items);
+                }
+                state::DeferredUserPush::PushUserMessagesBatchAndAck { items, reply } => {
+                    self.push_user_messages_batch(items);
+                    let _ = reply.send(());
+                }
+                state::DeferredUserPush::PushUserMessageAndAck { item, reply } => {
+                    self.push_user_message(item);
+                    let _ = reply.send(());
+                }
+                state::DeferredUserPush::AppendWorkingDirectorySwitchAndAck {
+                    content,
+                    cwd_generation,
+                    reply,
+                } => {
+                    self.handle_append_working_directory_switch_and_ack(
+                        content,
+                        cwd_generation,
+                        reply,
+                    )
+                    .await;
+                }
+                state::DeferredUserPush::PushUserMessageWithRepairReason { item, reason } => {
+                    self.push_user_message_with_repair_reason(item, reason);
+                }
+            }
+        }
+    }
 }
+
+#[cfg(test)]
+mod m2_c10_c11_tests;

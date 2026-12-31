@@ -20,8 +20,9 @@ pub use gemini::{
     build_generate_content_request, is_thinking_level_model, rewrite_const_as_enum,
     same_gemini_model, thinking_config,
 };
+pub use tool_search::classify_messages_client_search_calls;
 pub use messages::{
-    build_messages_request, has_non_raw_messages_discovery,
+    TOOL_SEARCH_CARRIER_NAME, build_messages_request, has_non_raw_messages_discovery,
     messages_server_discovery_raw_round_trips,
 };
 pub use responses::{
@@ -2961,7 +2962,7 @@ impl ConversationRequest {
     ) -> Vec<RawInputItemReplacement> {
         let mut replacements = Vec::new();
         let mut input_item_index = 0usize;
-        for item in &self.items {
+        for (item_idx, item) in self.items.iter().enumerate() {
             let value = match item {
                 ConversationItem::BackendToolCall(backend) => match (dialect, &backend.kind) {
                     (
@@ -3036,7 +3037,23 @@ impl ConversationRequest {
                                     self.search_admission,
                                     self.tool_search,
                                 );
-                            if undeclared_server {
+                            let cross_family_m2 = (discovery.is_client_call()
+                                || discovery.is_client_output())
+                                && discovery
+                                    .call_id()
+                                    .is_some_and(|cid| cid.starts_with("toolu_"));
+                            let m2_c8_ok = !cross_family_m2
+                                || (discovery.id().is_none()
+                                    && projection::client_discovery_complete_adj(
+                                        &self.items,
+                                        item_idx,
+                                    ));
+                            debug_assert!(
+                                m2_c8_ok,
+                                "C8+/C9 violation: cross-family M2 client discovery item at index {item_idx} \
+                                 reached Responses splice without a complete, adjacent, id-less pair"
+                            );
+                            if undeclared_server || !m2_c8_ok {
                                 None
                             } else {
                                 Some(discovery.responses_replay_value())
@@ -3418,12 +3435,128 @@ pub fn repair_dangling_tool_calls_with(
     repair_dangling_tool_calls_stamped(conversation, |id, name| (resolve(id, name), None))
 }
 
+/// C11 dedicated discovery repair pass (binding condition 1).
+///
+/// Separate from the Assistant-anchored scan in [`repair_dangling_tool_calls_stamped`]:
+/// scans committed client-executed `ToolSearchKind::Call` items directly (including
+/// carrier-only responses where the Call sits before an Assistant with no `tool_calls`,
+/// or where the Assistant was never committed). Every dangling client Call receives the
+/// C4 zero-hit `ToolSearchItem::client_answer(call_id, [])` inserted after the last item
+/// of that Call's response group (its Calls, its Assistant, and any Outputs already
+/// pushed) and BEFORE any `ToolResult` of that response (synthetic or real).
+pub fn repair_dangling_client_discovery_calls(conversation: &mut Vec<ConversationItem>) -> usize {
+    use tool_search::{ToolSearchItem, ToolSearchKind};
+
+    // Collect every call_id that already has a Discovery Output anywhere in history
+    // (matches `tool_search.rs` discovery_groups keying).
+    let answered: std::collections::HashSet<String> = conversation
+        .iter()
+        .filter_map(|item| match item {
+            ConversationItem::Discovery { item }
+                if item.kind() == ToolSearchKind::Output =>
+            {
+                item.call_id().map(str::to_owned)
+            }
+            _ => None,
+        })
+        .collect();
+
+    let mut repairs: Vec<(usize, Vec<ConversationItem>)> = Vec::new();
+    let mut i = 0;
+    while i < conversation.len() {
+        let is_client_call = matches!(
+            conversation.get(i),
+            Some(ConversationItem::Discovery { item })
+                if item.kind() == ToolSearchKind::Call && item.is_client_executed()
+        );
+        if is_client_call {
+            let mut pending_ids: Vec<String> = Vec::new();
+            let mut seen_assistant = false;
+            let mut seen_output = false;
+            let mut j = i;
+            while j < conversation.len() {
+                match conversation.get(j) {
+                    Some(ConversationItem::Discovery { item })
+                        if item.kind() == ToolSearchKind::Call && item.is_client_executed() =>
+                    {
+                        if seen_assistant || seen_output {
+                            break;
+                        }
+                        if let Some(cid) = item.call_id()
+                            && !answered.contains(cid)
+                            && !pending_ids.iter().any(|existing| existing == cid)
+                        {
+                            pending_ids.push(cid.to_owned());
+                        }
+                        j += 1;
+                    }
+                    Some(ConversationItem::Discovery { item })
+                        if item.kind() == ToolSearchKind::Output =>
+                    {
+                        seen_output = true;
+                        j += 1;
+                    }
+                    Some(ConversationItem::Discovery { .. }) => {
+                        if seen_output {
+                            break;
+                        }
+                        j += 1;
+                    }
+                    Some(ConversationItem::Assistant(_)) => {
+                        if seen_assistant || seen_output {
+                            break;
+                        }
+                        seen_assistant = true;
+                        j += 1;
+                    }
+                    Some(
+                        ConversationItem::Reasoning(_) | ConversationItem::BackendToolCall(_),
+                    ) => {
+                        if seen_assistant || seen_output {
+                            break;
+                        }
+                        j += 1;
+                    }
+                    Some(
+                        ConversationItem::ToolResult(_)
+                        | ConversationItem::User(_)
+                        | ConversationItem::System(_),
+                    )
+                    | None => break,
+                }
+            }
+            if !pending_ids.is_empty() {
+                let outputs: Vec<ConversationItem> = pending_ids
+                    .into_iter()
+                    .map(|cid| ConversationItem::Discovery {
+                        item: ToolSearchItem::client_answer(&cid, Vec::new()),
+                    })
+                    .collect();
+                repairs.push((j, outputs));
+            }
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+
+    let total: usize = repairs.iter().map(|(_, s)| s.len()).sum();
+    for (insert_at, outputs) in repairs.into_iter().rev() {
+        conversation.splice(insert_at..insert_at, outputs);
+    }
+    total
+}
+
 /// [`repair_dangling_tool_calls_with`] where `resolve` also returns the
 /// provenance stamp for the result it supplies (`None` for a supplied answer).
 pub fn repair_dangling_tool_calls_stamped(
     conversation: &mut Vec<ConversationItem>,
     mut resolve: impl FnMut(&str, &str) -> (String, Option<ToolResultRepair>),
 ) -> usize {
+    // C11 dedicated discovery pass runs BEFORE the ordinary Assistant-anchored
+    // repair so zero-hit discovery Outputs always precede synthetic ToolResults.
+    let discovery_repaired = repair_dangling_client_discovery_calls(conversation);
+
     // Phase 1: forward scan to find every assistant with unanswered tool calls.
     // We record (insert_position, synthetic_items) for each repair site.
     let mut repairs: Vec<(usize, Vec<ConversationItem>)> = Vec::new();
@@ -3495,11 +3628,11 @@ pub fn repair_dangling_tool_calls_stamped(
     }
 
     // Phase 2: apply repairs in reverse index order so earlier indices stay valid.
-    let total: usize = repairs.iter().map(|(_, s)| s.len()).sum();
+    let ordinary_repaired: usize = repairs.iter().map(|(_, s)| s.len()).sum();
     for (insert_at, synthetic) in repairs.into_iter().rev() {
         conversation.splice(insert_at..insert_at, synthetic);
     }
-    total
+    discovery_repaired + ordinary_repaired
 }
 
 /// Read-only counterpart to [`repair_dangling_tool_calls`].
@@ -8714,3 +8847,6 @@ mod kp_port_b_stamp_tests {
         assert!(matches!(&legacy[1], ConversationItem::ToolResult(result) if result.repair.is_none()));
     }
 }
+
+#[cfg(test)]
+mod m2_tool_search_tests;

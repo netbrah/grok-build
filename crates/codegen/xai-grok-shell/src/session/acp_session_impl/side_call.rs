@@ -215,6 +215,7 @@ impl SessionActor {
         let vote = super::switch_projection::vote_native_history(
             &call.backend,
             call.supports_search_tool,
+            tool_search,
             &tools,
             |spec| spec.name.as_str(),
         );
