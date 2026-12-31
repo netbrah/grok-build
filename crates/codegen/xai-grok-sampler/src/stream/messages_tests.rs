@@ -3713,3 +3713,483 @@ async fn mss_u5_ping_does_not_reset_meaningful_idle() {
         "MSS_U5_PING_IDLE_NO_COMPLETED"
     );
 }
+
+fn redacted_test_message_start(model: &str) -> MessageStreamEvent {
+    MessageStreamEvent::MessageStart {
+        message: MessagesResponse {
+            id: "msg_redacted_test".into(),
+            r#type: "message".into(),
+            role: "assistant".into(),
+            content: vec![],
+            model: model.into(),
+            stop_reason: WirePresence::null(),
+            stop_sequence: WirePresence::missing(),
+            usage: MessagesUsage {
+                input_tokens: 10,
+                output_tokens: 0,
+                server_tool_use: Default::default(),
+                extra: Default::default(),
+                cache_creation_input_tokens: WirePresence::missing(),
+                cache_read_input_tokens: WirePresence::missing(),
+                output_tokens_details: WirePresence::missing(),
+                cache_creation: WirePresence::missing(),
+            },
+            container: WirePresence::missing(),
+            stop_details: WirePresence::missing(),
+        },
+    }
+}
+
+async fn run_redacted_stream(events: Vec<MessageStreamEvent>) -> Vec<ConversationItem> {
+    let raw = stream::iter(events.into_iter().map(Ok)).boxed();
+    let out = collect(stream_messages(raw, None, rid(), Duration::from_secs(60))).await;
+    let response = out
+        .into_iter()
+        .find_map(|event| match event {
+            SamplingEvent::Completed { response, .. } => Some(response),
+            _ => None,
+        })
+        .expect("stream must complete");
+    let json = serde_json::to_string(&response.items).expect("serialize items");
+    serde_json::from_str(&json).expect("deserialize items")
+}
+
+fn assistant_messages_blocks(
+    req: &xai_grok_sampling_types::ConversationRequest,
+) -> Vec<Vec<serde_json::Value>> {
+    let built = xai_grok_sampling_types::build_messages_request(req);
+    let body = serde_json::to_value(&built).expect("serialize MessagesRequest");
+    body["messages"]
+        .as_array()
+        .expect("messages array")
+        .iter()
+        .filter(|m| m["role"] == "assistant")
+        .map(|m| {
+            m["content"]
+                .as_array()
+                .expect("assistant content blocks")
+                .iter()
+                .map(|b| {
+                    let mut b = b.clone();
+                    if let Some(obj) = b.as_object_mut() {
+                        obj.remove("cache_control");
+                    }
+                    b
+                })
+                .collect()
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn redacted_thinking_replay_latest_tool_result() {
+    let model = "claude-sonnet-4-6";
+    let streamed = run_redacted_stream(vec![
+        redacted_test_message_start(model),
+        MessageStreamEvent::ContentBlockStart {
+            index: 0,
+            content_block: ContentBlock::Thinking {
+                thinking: "step one".into(),
+                signature: "sig-one".into(),
+            },
+        },
+        MessageStreamEvent::ContentBlockStop { index: 0 },
+        MessageStreamEvent::ContentBlockStart {
+            index: 1,
+            content_block: ContentBlock::RedactedThinking {
+                data: "opaque-redacted-latest".into(),
+            },
+        },
+        MessageStreamEvent::ContentBlockStop { index: 1 },
+        MessageStreamEvent::ContentBlockStart {
+            index: 2,
+            content_block: ContentBlock::ToolUse {
+                id: "toolu_1".into(),
+                name: "probe".into(),
+                input: serde_json::json!({"value": "a"}),
+                caller: None,
+                cache_control: None,
+            },
+        },
+        MessageStreamEvent::ContentBlockStop { index: 2 },
+        message_delta_with_stop(messages::StopReason::ToolUse),
+        MessageStreamEvent::MessageStop,
+    ])
+    .await;
+
+    let mut items = vec![ConversationItem::user("run probe")];
+    items.extend(streamed);
+    items.push(ConversationItem::tool_result("toolu_1", "ok"));
+
+    let req = xai_grok_sampling_types::ConversationRequest {
+        model: Some(model.into()),
+        items,
+        ..Default::default()
+    };
+    let assistants = assistant_messages_blocks(&req);
+    assert_eq!(assistants.len(), 1);
+    assert_eq!(
+        assistants[0],
+        vec![
+            serde_json::json!({"type": "thinking", "thinking": "step one", "signature": "sig-one"}),
+            serde_json::json!({"type": "redacted_thinking", "data": "opaque-redacted-latest"}),
+            serde_json::json!({"type": "tool_use", "id": "toolu_1", "name": "probe", "input": {"value": "a"}}),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn redacted_thinking_replay_older_message() {
+    let model = "claude-sonnet-4-6";
+    let streamed = run_redacted_stream(vec![
+        redacted_test_message_start(model),
+        MessageStreamEvent::ContentBlockStart {
+            index: 0,
+            content_block: ContentBlock::Thinking {
+                thinking: "older think".into(),
+                signature: "sig-old".into(),
+            },
+        },
+        MessageStreamEvent::ContentBlockStop { index: 0 },
+        MessageStreamEvent::ContentBlockStart {
+            index: 1,
+            content_block: ContentBlock::RedactedThinking {
+                data: "opaque-redacted-older".into(),
+            },
+        },
+        MessageStreamEvent::ContentBlockStop { index: 1 },
+        MessageStreamEvent::ContentBlockStart {
+            index: 2,
+            content_block: ContentBlock::ToolUse {
+                id: "toolu_older".into(),
+                name: "probe".into(),
+                input: serde_json::json!({"value": "b"}),
+                caller: None,
+                cache_control: None,
+            },
+        },
+        MessageStreamEvent::ContentBlockStop { index: 2 },
+        message_delta_with_stop(messages::StopReason::ToolUse),
+        MessageStreamEvent::MessageStop,
+    ])
+    .await;
+
+    let mut items = vec![ConversationItem::user("first")];
+    items.extend(streamed);
+    items.push(ConversationItem::tool_result("toolu_older", "ok"));
+    items.push(ConversationItem::assistant_with_model("later reply", model));
+    items.push(ConversationItem::user("follow up"));
+
+    let req = xai_grok_sampling_types::ConversationRequest {
+        model: Some(model.into()),
+        items,
+        ..Default::default()
+    };
+    let assistants = assistant_messages_blocks(&req);
+    assert_eq!(assistants.len(), 2);
+    assert_eq!(
+        assistants[0],
+        vec![
+            serde_json::json!({"type": "thinking", "thinking": "older think", "signature": "sig-old"}),
+            serde_json::json!({"type": "redacted_thinking", "data": "opaque-redacted-older"}),
+            serde_json::json!({"type": "tool_use", "id": "toolu_older", "name": "probe", "input": {"value": "b"}}),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn redacted_thinking_replay_off_legacy() {
+    let model = "claude-sonnet-4-6";
+    let older = run_redacted_stream(vec![
+        redacted_test_message_start(model),
+        MessageStreamEvent::ContentBlockStart {
+            index: 0,
+            content_block: ContentBlock::Thinking {
+                thinking: "older think".into(),
+                signature: "sig-old".into(),
+            },
+        },
+        MessageStreamEvent::ContentBlockStop { index: 0 },
+        MessageStreamEvent::ContentBlockStart {
+            index: 1,
+            content_block: ContentBlock::RedactedThinking {
+                data: "opaque-old".into(),
+            },
+        },
+        MessageStreamEvent::ContentBlockStop { index: 1 },
+        MessageStreamEvent::ContentBlockStart {
+            index: 2,
+            content_block: ContentBlock::Text {
+                text: "older reply".into(),
+                citations: WirePresence::missing(),
+                cache_control: None,
+            },
+        },
+        MessageStreamEvent::ContentBlockStop { index: 2 },
+        message_delta_with_stop(messages::StopReason::EndTurn),
+        MessageStreamEvent::MessageStop,
+    ])
+    .await;
+
+    let latest = run_redacted_stream(vec![
+        redacted_test_message_start(model),
+        MessageStreamEvent::ContentBlockStart {
+            index: 0,
+            content_block: ContentBlock::Thinking {
+                thinking: "latest think".into(),
+                signature: "sig-latest".into(),
+            },
+        },
+        MessageStreamEvent::ContentBlockStop { index: 0 },
+        MessageStreamEvent::ContentBlockStart {
+            index: 1,
+            content_block: ContentBlock::RedactedThinking {
+                data: "opaque-latest".into(),
+            },
+        },
+        MessageStreamEvent::ContentBlockStop { index: 1 },
+        MessageStreamEvent::ContentBlockStart {
+            index: 2,
+            content_block: ContentBlock::ToolUse {
+                id: "toolu_latest".into(),
+                name: "probe".into(),
+                input: serde_json::json!({"value": "c"}),
+                caller: None,
+                cache_control: None,
+            },
+        },
+        MessageStreamEvent::ContentBlockStop { index: 2 },
+        message_delta_with_stop(messages::StopReason::ToolUse),
+        MessageStreamEvent::MessageStop,
+    ])
+    .await;
+
+    let mut items = vec![ConversationItem::user("q1")];
+    items.extend(older);
+    items.push(ConversationItem::user("q2"));
+    items.extend(latest);
+    items.push(ConversationItem::tool_result("toolu_latest", "ok"));
+
+    let req = xai_grok_sampling_types::ConversationRequest {
+        model: Some(model.into()),
+        thinking_replay: Some("off".into()),
+        items,
+        ..Default::default()
+    };
+    let assistants = assistant_messages_blocks(&req);
+    assert_eq!(assistants.len(), 2);
+    assert_eq!(
+        assistants[0],
+        vec![serde_json::json!({"type": "text", "text": "older reply"})],
+        "non-latest assistant loses both thinking and redacted when thinking_replay=off"
+    );
+    assert_eq!(
+        assistants[1],
+        vec![
+            serde_json::json!({"type": "thinking", "thinking": "latest think", "signature": "sig-latest"}),
+            serde_json::json!({"type": "redacted_thinking", "data": "opaque-latest"}),
+            serde_json::json!({"type": "tool_use", "id": "toolu_latest", "name": "probe", "input": {"value": "c"}}),
+        ],
+        "latest assistant keeps its redacted block when thinking_replay=off"
+    );
+}
+
+#[tokio::test]
+async fn redacted_thinking_only_block_replayed() {
+    let model = "claude-sonnet-4-6";
+    let streamed = run_redacted_stream(vec![
+        redacted_test_message_start(model),
+        MessageStreamEvent::ContentBlockStart {
+            index: 0,
+            content_block: ContentBlock::RedactedThinking {
+                data: "opaque_encrypted_data_xyz".into(),
+            },
+        },
+        MessageStreamEvent::ContentBlockStop { index: 0 },
+        MessageStreamEvent::ContentBlockStart {
+            index: 1,
+            content_block: ContentBlock::ToolUse {
+                id: "toolu_only".into(),
+                name: "probe".into(),
+                input: serde_json::json!({"value": "only"}),
+                caller: None,
+                cache_control: None,
+            },
+        },
+        MessageStreamEvent::ContentBlockStop { index: 1 },
+        message_delta_with_stop(messages::StopReason::ToolUse),
+        MessageStreamEvent::MessageStop,
+    ])
+    .await;
+
+    let mut items = vec![ConversationItem::user("only redacted")];
+    items.extend(streamed);
+    items.push(ConversationItem::tool_result("toolu_only", "ok"));
+
+    let req = xai_grok_sampling_types::ConversationRequest {
+        model: Some(model.into()),
+        items,
+        ..Default::default()
+    };
+    let assistants = assistant_messages_blocks(&req);
+    assert_eq!(assistants.len(), 1);
+    assert_eq!(
+        assistants[0],
+        vec![
+            serde_json::json!({"type": "redacted_thinking", "data": "opaque_encrypted_data_xyz"}),
+            serde_json::json!({"type": "tool_use", "id": "toolu_only", "name": "probe", "input": {"value": "only"}}),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn redacted_thinking_empty_data_is_not_pushed() {
+    let model = "claude-sonnet-4-6";
+    let streamed = run_redacted_stream(vec![
+        redacted_test_message_start(model),
+        MessageStreamEvent::ContentBlockStart {
+            index: 0,
+            content_block: ContentBlock::RedactedThinking {
+                data: String::new(),
+            },
+        },
+        MessageStreamEvent::ContentBlockStop { index: 0 },
+        MessageStreamEvent::ContentBlockStart {
+            index: 1,
+            content_block: ContentBlock::Text {
+                text: "done".into(),
+                citations: WirePresence::missing(),
+                cache_control: None,
+            },
+        },
+        MessageStreamEvent::ContentBlockStop { index: 1 },
+        message_delta_with_stop(messages::StopReason::EndTurn),
+        MessageStreamEvent::MessageStop,
+    ])
+    .await;
+
+    assert!(
+        !streamed
+            .iter()
+            .any(|item| matches!(item, ConversationItem::Reasoning(_))),
+        "empty redacted_thinking data must not push a Reasoning item"
+    );
+}
+
+#[tokio::test]
+async fn redacted_thinking_swallows_non_citation_deltas_and_rejects_citations_delta() {
+    let model = "claude-sonnet-4-6";
+    // Non-citation deltas on a redacted_thinking block are swallowed without corrupting data.
+    let streamed = run_redacted_stream(vec![
+        redacted_test_message_start(model),
+        MessageStreamEvent::ContentBlockStart {
+            index: 0,
+            content_block: ContentBlock::RedactedThinking {
+                data: "opaque-intact".into(),
+            },
+        },
+        thinking_delta(0, "ignored-delta"),
+        MessageStreamEvent::ContentBlockStop { index: 0 },
+        MessageStreamEvent::ContentBlockStart {
+            index: 1,
+            content_block: ContentBlock::Text {
+                text: "ok".into(),
+                citations: WirePresence::missing(),
+                cache_control: None,
+            },
+        },
+        MessageStreamEvent::ContentBlockStop { index: 1 },
+        message_delta_with_stop(messages::StopReason::EndTurn),
+        MessageStreamEvent::MessageStop,
+    ])
+    .await;
+    let redacted = streamed
+        .iter()
+        .find_map(|item| match item {
+            ConversationItem::Reasoning(r) => Some(r),
+            _ => None,
+        })
+        .expect("redacted_thinking carrier must still be pushed");
+    assert!(redacted.summary.is_empty());
+    assert_eq!(redacted.encrypted_content, None);
+    assert_eq!(redacted.redacted_thinking.as_deref(), Some("opaque-intact"));
+
+    // CitationsDelta on a redacted_thinking block must fail with invalid_citation_index.
+    let citation: messages::TextCitation = serde_json::from_value(serde_json::json!({
+        "type": "char_location",
+        "cited_text": "x",
+        "document_index": 0,
+        "document_title": "doc",
+        "file_id": null,
+        "start_char_index": 0,
+        "end_char_index": 1
+    }))
+    .expect("deserialize TextCitation");
+    let events = vec![
+        redacted_test_message_start(model),
+        MessageStreamEvent::ContentBlockStart {
+            index: 0,
+            content_block: ContentBlock::RedactedThinking {
+                data: "opaque-cit".into(),
+            },
+        },
+        MessageStreamEvent::ContentBlockDelta {
+            index: 0,
+            delta: StreamDelta::CitationsDelta { citation },
+        },
+    ];
+    let raw = stream::iter(events.into_iter().map(Ok)).boxed();
+    let out = collect(stream_messages(raw, None, rid(), Duration::from_secs(60))).await;
+    assert!(
+        out.iter().any(|ev| matches!(
+            ev,
+            SamplingEvent::Failed { error, .. }
+                if error.message.contains("invalid_citation_index")
+                    && error.message.contains("citations_delta requires an open text index 0")
+        )),
+        "CitationsDelta on redacted_thinking must fail with invalid_citation_index: {out:?}"
+    );
+}
+
+#[tokio::test]
+async fn redacted_thinking_does_not_emit_first_token() {
+    let model = "claude-sonnet-4-6";
+    let events = vec![
+        redacted_test_message_start(model),
+        MessageStreamEvent::ContentBlockStart {
+            index: 0,
+            content_block: ContentBlock::RedactedThinking {
+                data: "opaque-no-first-token".into(),
+            },
+        },
+        MessageStreamEvent::ContentBlockStop { index: 0 },
+        message_delta_with_stop(messages::StopReason::EndTurn),
+        MessageStreamEvent::MessageStop,
+    ];
+    let raw = stream::iter(events.into_iter().map(Ok)).boxed();
+    let out = collect(stream_messages(raw, None, rid(), Duration::from_secs(60))).await;
+    assert!(
+        !out.iter()
+            .any(|ev| matches!(ev, SamplingEvent::FirstToken { .. })),
+        "redacted_thinking must not emit FirstToken: {out:?}"
+    );
+    let response = out
+        .iter()
+        .find_map(|ev| match ev {
+            SamplingEvent::Completed { response, .. } => Some(response),
+            _ => None,
+        })
+        .expect("stream must complete");
+    let carrier = response
+        .items
+        .iter()
+        .find_map(|item| match item {
+            ConversationItem::Reasoning(r) => Some(r),
+            _ => None,
+        })
+        .expect("redacted_thinking must still be recorded");
+    assert_eq!(
+        carrier.redacted_thinking.as_deref(),
+        Some("opaque-no-first-token")
+    );
+}

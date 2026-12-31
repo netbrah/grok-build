@@ -668,6 +668,9 @@ fn build_interactions_request_with_options(
                 }
             }
             ConversationItem::Reasoning(r) => {
+                if r.redacted_thinking.is_some() {
+                    continue;
+                }
                 seen_non_system = true;
                 let (owner, turn_has_fc) = forward_assistant.get(idx).copied().unwrap_or((None, false));
                 let sig = r
@@ -1897,6 +1900,7 @@ mod tests {
                 },
                 mint_tag: None,
                 source_backend: Some(ApiBackend::Interactions),
+                redacted_thinking: None,
             }),
             ConversationItem::BackendToolCall(BackendToolCallItem {
                 kind: BackendToolKind::GeminiCodeExecution(GeminiCodeExecutionItem {
@@ -2092,6 +2096,7 @@ mod tests {
                 },
                 mint_tag: None,
                 source_backend: Some(ApiBackend::Interactions),
+                redacted_thinking: None,
             }),
             ConversationItem::Assistant(AssistantItem {
                 content: Arc::from("ok"),
@@ -2902,6 +2907,7 @@ mod tests {
             },
             mint_tag: None,
             source_backend: Some(ApiBackend::Interactions),
+            redacted_thinking: None,
         });
         let gc_reasoning = ConversationItem::Reasoning(crate::conversation::ReasoningItemStore {
             item: crate::rs::ReasoningItem {
@@ -2913,6 +2919,7 @@ mod tests {
             },
             mint_tag: None,
             source_backend: None,
+            redacted_thinking: None,
         });
         let owner_assistant = ConversationItem::Assistant(AssistantItem {
             content: "ok".into(),
@@ -3174,6 +3181,7 @@ mod tests {
                 },
                 mint_tag: None,
                 source_backend: Some(ApiBackend::Interactions),
+                redacted_thinking: None,
             }),
             ConversationItem::Discovery { item: i_call },
             // Text-free Turn-1 Assistant shell emitted by stream_interactions carrying model_id
@@ -3356,6 +3364,7 @@ mod tests {
                 },
                 mint_tag: None,
                 source_backend: Some(ApiBackend::Interactions),
+                redacted_thinking: None,
             }),
             ConversationItem::Discovery { item: i_call },
             ConversationItem::Assistant(crate::conversation::AssistantItem {

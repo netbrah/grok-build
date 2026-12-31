@@ -1167,13 +1167,12 @@ impl AttemptCapture {
                     });
             for (ordinal, raw) in completed.content.into_iter().enumerate() {
                 let role = match raw.get("type").and_then(Value::as_str) {
-                    Some("thinking") => self
+                    Some("thinking" | "redacted_thinking") => self
                         .native_coordinates
                         .get(ordinal)
                         .and_then(|(_, close_ordinal)| *close_ordinal)
                         .and_then(|close_ordinal| reasoning.clone().nth(close_ordinal))
                         .map(|item| (item as u64, "Reasoning")),
-                    Some("redacted_thinking") => None,
                     Some("server_tool_use" | "tool_search_tool_result") => {
                         discovery.next().map(|item| (item as u64, "Discovery"))
                     }
@@ -1410,8 +1409,10 @@ impl AttemptCapture {
                 block.close(self.native.as_ref())?;
                 if matches!(&block.typed, ContentBlock::Thinking { thinking, signature }
                     if !thinking.is_empty() || !signature.is_empty())
+                    || matches!(&block.typed, ContentBlock::RedactedThinking { data }
+                        if !data.is_empty())
                 {
-                    // Ordinary reasoning is emitted in block-close order.
+                    // Ordinary reasoning (thinking and redacted_thinking) is emitted in block-close order.
                     block.reasoning_ordinal = Some(self.native_reasoning);
                     self.native_reasoning += 1;
                 }
@@ -3332,6 +3333,7 @@ mod tests {
                     .iter()
                     .position(|closed| *closed == index)
                     .unwrap()
+                    + 1
             });
             assert_eq!(
                 evidence["view_roles"],
@@ -3339,9 +3341,22 @@ mod tests {
                     [positions[0], "Reasoning"],
                     [positions[1], "Reasoning"],
                     null,
-                    null,
-                    [2, "Text"],
+                    [0, "Reasoning"],
+                    [3, "Text"],
                 ])
+            );
+            let redacted_view =
+                &response.items[evidence["view_roles"][3][0].as_u64().unwrap() as usize];
+            let xai_grok_sampling_types::ConversationItem::Reasoning(redacted_reasoning) =
+                redacted_view
+            else {
+                panic!("redacted_thinking source must link to ordinary reasoning");
+            };
+            assert!(redacted_reasoning.summary.is_empty());
+            assert_eq!(redacted_reasoning.encrypted_content, None);
+            assert_eq!(
+                redacted_reasoning.redacted_thinking.as_deref(),
+                Some("opaque")
             );
             for index in [0, 1] {
                 let raw: Value =
@@ -3363,6 +3378,81 @@ mod tests {
                     raw["signature"].as_str()
                 );
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn native_reasoning_views_multiple_redacted_and_empty_redacted_close_order() {
+        let wire = vec![
+            start(),
+            block(0, json!({"type":"redacted_thinking","data":"redacted-0"})),
+            block(
+                1,
+                json!({"type":"thinking","thinking":"think-1","signature":"sig-1"}),
+            ),
+            block(2, json!({"type":"redacted_thinking","data":""})),
+            block(3, json!({"type":"redacted_thinking","data":"redacted-3"})),
+            block(
+                4,
+                json!({"type":"thinking","thinking":"think-4","signature":"sig-4"}),
+            ),
+            // Close out of order: 3 -> 2 (empty, must stay null) -> 4 -> 0 -> 1.
+            stop(3),
+            stop(2),
+            stop(4),
+            stop(0),
+            stop(1),
+            block(5, json!({"type":"text","text":"done"})),
+            stop(5),
+            terminal("end_turn"),
+            json!({"type":"message_stop"}),
+        ];
+        let (evidence, events) = mss_u3_capture_evidence(wire).await;
+        let response = events
+            .iter()
+            .find_map(|event| match event {
+                SamplingEvent::Completed { response, .. } => Some(response),
+                _ => None,
+            })
+            .expect("completed response");
+        // Close order of retained reasoning items:
+        // item 0 <- block 3 (redacted-3)
+        // item 1 <- block 4 (think-4)
+        // item 2 <- block 0 (redacted-0)
+        // item 3 <- block 1 (think-1)
+        // item 4 <- block 5 (Assistant text)
+        // block 2 (empty redacted_thinking) -> null (SourceOnly)
+        assert_eq!(
+            evidence["view_roles"],
+            json!([
+                [2, "Reasoning"],
+                [3, "Reasoning"],
+                null,
+                [0, "Reasoning"],
+                [1, "Reasoning"],
+                [4, "Text"],
+            ])
+        );
+        for (block_idx, expected_redacted) in [(0usize, "redacted-0"), (3usize, "redacted-3")] {
+            let item_idx = evidence["view_roles"][block_idx][0].as_u64().unwrap() as usize;
+            let xai_grok_sampling_types::ConversationItem::Reasoning(r) =
+                &response.items[item_idx]
+            else {
+                panic!("block {block_idx} must link to Reasoning item");
+            };
+            assert!(r.summary.is_empty());
+            assert_eq!(r.encrypted_content, None);
+            assert_eq!(r.redacted_thinking.as_deref(), Some(expected_redacted));
+        }
+        for (block_idx, expected_sig) in [(1usize, "sig-1"), (4usize, "sig-4")] {
+            let item_idx = evidence["view_roles"][block_idx][0].as_u64().unwrap() as usize;
+            let xai_grok_sampling_types::ConversationItem::Reasoning(r) =
+                &response.items[item_idx]
+            else {
+                panic!("block {block_idx} must link to Reasoning item");
+            };
+            assert_eq!(r.redacted_thinking, None);
+            assert_eq!(r.encrypted_content.as_deref(), Some(expected_sig));
         }
     }
 

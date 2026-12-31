@@ -1089,3 +1089,82 @@ fn o2_reasoning_then_neutral_none_then_target_stays_t0() {
          (id + signature kept): {out:?}"
     );
 }
+
+#[test]
+fn switch_projection_redacted_follows_reasoning() {
+    let source_model = "claude-sonnet-4-6";
+    let signed_reasoning: ConversationItem = serde_json::from_value(serde_json::json!({
+        "type": "reasoning",
+        "id": "",
+        "summary": [{"type": "summary_text", "text": "signed step"}],
+        "encrypted_content": "sig-switch-proj"
+    }))
+    .expect("deserialize signed reasoning");
+    let redacted_carrier: ConversationItem = serde_json::from_value(serde_json::json!({
+        "type": "reasoning",
+        "id": "",
+        "summary": [],
+        "redacted_thinking": "opaque-switch-proj"
+    }))
+    .expect("deserialize redacted carrier");
+    let items = vec![
+        ConversationItem::user("q1"),
+        signed_reasoning,
+        redacted_carrier,
+        ConversationItem::assistant_with_model("a1", source_model),
+        ConversationItem::user("q2"),
+    ];
+
+    let same = project_switch_history(
+        &items,
+        source_model,
+        Boundary::Vertex,
+        None,
+        &inert_route(Boundary::Vertex),
+    );
+    let same_reasonings: Vec<&ConversationItem> = proj_items(&same)
+        .iter()
+        .filter(|item| matches!(item, ConversationItem::Reasoning(_)))
+        .collect();
+    assert_eq!(same_reasonings.len(), 2);
+    assert_eq!(
+        as_value(same_reasonings[0])["encrypted_content"],
+        serde_json::json!("sig-switch-proj"),
+        "same-model projection keeps signed reasoning ciphertext verbatim"
+    );
+    assert_eq!(
+        as_value(same_reasonings[1])["redacted_thinking"],
+        serde_json::json!("opaque-switch-proj"),
+        "same-model projection must keep redacted_thinking data verbatim"
+    );
+
+    for (target_model, target_boundary) in [
+        ("gpt-5.6-sol", Boundary::AzStrict),
+        ("claude-opus-4-6", Boundary::Vertex),
+    ] {
+        let cross = project_switch_history(
+            &items,
+            target_model,
+            target_boundary,
+            None,
+            &inert_route(target_boundary),
+        );
+        let cross_reasonings: Vec<&ConversationItem> = proj_items(&cross)
+            .iter()
+            .filter(|item| matches!(item, ConversationItem::Reasoning(_)))
+            .collect();
+        assert_eq!(cross_reasonings.len(), 2);
+        assert!(
+            as_value(cross_reasonings[0]).get("encrypted_content").is_none(),
+            "strip-tier cross-model projection ({target_model}) clears encrypted_content"
+        );
+        assert!(
+            as_value(cross_reasonings[1]).get("redacted_thinking").is_none(),
+            "strip-tier cross-model projection ({target_model}) must clear redacted_thinking"
+        );
+        assert!(
+            as_value(cross_reasonings[1]).get("encrypted_content").is_none(),
+            "strip-tier cross-model projection ({target_model}) keeps encrypted_content absent"
+        );
+    }
+}

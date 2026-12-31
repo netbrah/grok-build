@@ -1781,6 +1781,10 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
                     .as_deref()
                     .map(str::to_owned)
                     .unwrap_or_default();
+                let redacted = r
+                    .redacted_thinking
+                    .as_deref()
+                    .filter(|data| !data.is_empty());
                 // R8 / t4″: see the rule above. The assistant's text +
                 // tool_use always stand.
                 let r8_suppressed = r8_active
@@ -1791,7 +1795,7 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
                                     && projection::model_boundary_class(m)
                                         == projection::Boundary::Vertex)
                         }
-                        None => !signature.is_empty(),
+                        None => !signature.is_empty() || redacted.is_some(),
                     };
                 // Ruling 8 & 14 (kp-u4): positional thinking cut recorded on a
                 // raw -> D2 flip at prompt start. Purely positional — never
@@ -1800,14 +1804,17 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
                     item_idx > cut
                         && req.thinking_cut_before_item.is_none_or(|end| item_idx < end)
                 });
-                if !r8_suppressed
-                    && !cut_suppressed
-                    && (!thinking.is_empty() || !signature.is_empty())
-                {
-                    pending_assistant.push(ContentBlock::Thinking {
-                        thinking,
-                        signature,
-                    });
+                if !r8_suppressed && !cut_suppressed {
+                    if let Some(data) = redacted {
+                        pending_assistant.push(ContentBlock::RedactedThinking {
+                            data: data.to_owned(),
+                        });
+                    } else if !thinking.is_empty() || !signature.is_empty() {
+                        pending_assistant.push(ContentBlock::Thinking {
+                            thinking,
+                            signature,
+                        });
+                    }
                 }
             }
         }

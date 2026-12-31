@@ -237,6 +237,9 @@ pub fn build_generate_content_request(req: &ConversationRequest) -> GenerateCont
                 }
             }
             ConversationItem::Reasoning(r) => {
+                if r.redacted_thinking.is_some() {
+                    continue;
+                }
                 flush_user(&mut pending_user, &mut contents);
                 let owner_model: Option<&str> = match model_buffer.owner_model {
                     Some(m) => m,
