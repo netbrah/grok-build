@@ -841,7 +841,7 @@
               "type": "null"
             }
           ],
-          "description": "Per-row tool search mode (`off` | `server` | `client`).\nAbsent inherits the resolved row. An explicit value replaces it and\nis the switch. Messages `client` is rejected at config load.\n`supports_search_tool = true` still maps when this is absent\n(Messages → server, Responses → client)."
+          "description": "Per-row tool search mode (`off` | `server` | `client`).\nAbsent inherits the resolved row. An explicit value replaces it and\nis the switch. Valid on Responses (`server`/`client`), Gemini\nInteractions (`client`), and Messages (`server`/`client`).\n`supports_search_tool = true` still maps when this is absent\n(Messages → server, Responses → client)."
         },
         "tool_search_variants": {
           "anyOf": [

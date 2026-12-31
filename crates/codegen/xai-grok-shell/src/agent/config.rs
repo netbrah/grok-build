@@ -5373,7 +5373,8 @@ pub struct ConfigModelOverride {
     pub supports_search_tool: Option<bool>,
     /// Per-row tool search mode (`off` | `server` | `client`).
     /// Absent inherits the resolved row. An explicit value replaces it and
-    /// is the switch. Messages `client` is rejected at config load.
+    /// is the switch. Valid on Responses (`server`/`client`), Gemini
+    /// Interactions (`client`), and Messages (`server`/`client`).
     /// `supports_search_tool = true` still maps when this is absent
     /// (Messages → server, Responses → client).
     #[serde(default)]

@@ -862,10 +862,24 @@ async fn c10_m1_handle_rewind_mid_answer_window_releases_window_without_leaking_
                 "prompt-0 must survive rewind to target 1: {conv:#?}"
             );
 
-            // A late drop-guard ReleaseAnswerWindow for the pre-rewind Call is a no-op.
+            // A late drop-guard ReleaseAnswerWindow for the pre-rewind Call is a no-op,
+            // and a late answer-arm Output from an un-aborted turn is dropped as an orphan.
             actor
                 .chat_state_handle
                 .release_answer_window(vec!["toolu_m1_shell_rewind".to_owned()]);
+            actor.chat_state_handle.push_unreported_model_output(
+                ConversationItem::Discovery {
+                    item: xai_grok_sampling_types::conversation::tool_search::ToolSearchItem::client_answer(
+                        "toolu_m1_shell_rewind",
+                        vec![],
+                    ),
+                },
+            );
+            let conv_after_orphan = actor.chat_state_handle.get_conversation().await;
+            assert!(
+                !conv_after_orphan.iter().any(|i| i.discovery().is_some()),
+                "late answer-arm Output after handle_rewind must be dropped: {conv_after_orphan:#?}"
+            );
 
             // Window is closed: a new prompt against the rewound history succeeds immediately.
             assert_eq!(

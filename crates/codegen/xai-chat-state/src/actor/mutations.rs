@@ -264,18 +264,54 @@ impl ChatStateActor {
         }
         let window = &self.state.conversation[snapshot.len..];
         for item in window {
-            let ConversationItem::ToolResult(result) = item else {
-                image.push(item.clone());
-                continue;
-            };
-            let id = result.tool_call_id.as_str();
-            let call_in_image = image.iter().any(|kept| {
-                matches!(kept, ConversationItem::Assistant(assistant)
-                    if assistant.tool_calls.iter().any(|call| call.id.as_ref() == id))
-            });
-            if call_in_image && !xai_grok_sampling_types::tool_call_has_result(image, id) {
-                let at = Self::end_of_call_group(image, id);
-                image.insert(at, item.clone());
+            match item {
+                ConversationItem::ToolResult(result) => {
+                    let id = result.tool_call_id.as_str();
+                    let call_in_image = image.iter().any(|kept| {
+                        matches!(kept, ConversationItem::Assistant(assistant)
+                            if assistant.tool_calls.iter().any(|call| call.id.as_ref() == id))
+                    });
+                    if call_in_image && !xai_grok_sampling_types::tool_call_has_result(image, id) {
+                        let at = Self::end_of_call_group(image, id);
+                        image.insert(at, item.clone());
+                    }
+                }
+                ConversationItem::Discovery { item: discovery } if discovery.is_client_output() => {
+                    use xai_grok_sampling_types::conversation::tool_search::ToolSearchKind;
+                    let call_kind = match discovery.kind() {
+                        ToolSearchKind::Output => ToolSearchKind::Call,
+                        ToolSearchKind::InteractionsOutput => ToolSearchKind::InteractionsCall,
+                        _ => {
+                            image.push(item.clone());
+                            continue;
+                        }
+                    };
+                    if let Some(call_id) = discovery.call_id() {
+                        let call_in_image = image.iter().any(|kept| {
+                            matches!(
+                                kept,
+                                ConversationItem::Discovery { item }
+                                    if item.kind() == call_kind && item.call_id() == Some(call_id)
+                            )
+                        });
+                        let output_in_image = image.iter().any(|kept| {
+                            matches!(
+                                kept,
+                                ConversationItem::Discovery { item }
+                                    if item.kind() == discovery.kind()
+                                        && item.call_id() == Some(call_id)
+                            )
+                        });
+                        if call_in_image && !output_in_image {
+                            image.push(item.clone());
+                        }
+                    } else {
+                        image.push(item.clone());
+                    }
+                }
+                _ => {
+                    image.push(item.clone());
+                }
             }
         }
         true
@@ -1726,6 +1762,10 @@ impl ChatStateActor {
         target_pin: Option<&str>,
         route: &xai_grok_sampling_types::conversation::projection::TargetRoute,
     ) -> Option<(usize, StripAck)> {
+        debug_assert!(
+            self.state.answer_window.is_empty() && self.state.deferred_pushes.is_empty(),
+            "project_switch_history must run through replace_history_releasing_answer_window"
+        );
         let boundary = route.boundary();
         // apex-waj.35 (ruling `map/RULINGS-o1o5.md` §"O3, run 5"): this pass deliberately does
         // NOT persist `route.admission()`. The row's `supports_search_tool` flag belongs to the
@@ -1858,6 +1898,49 @@ impl ChatStateActor {
         })
     }
 
+    fn discovery_call_exists(
+        &self,
+        call_id: &str,
+        call_kind: xai_grok_sampling_types::conversation::tool_search::ToolSearchKind,
+    ) -> bool {
+        self.state.conversation.iter().any(|existing| {
+            matches!(
+                existing,
+                ConversationItem::Discovery { item }
+                    if item.kind() == call_kind && item.call_id() == Some(call_id)
+            )
+        })
+    }
+
+    /// Reject an orphaned client-executed Discovery Output whose matching Call is absent
+    /// from `self.state.conversation` (e.g., an un-aborted turn's answer arm pushing an
+    /// Output after a mid-turn `handle_rewind` removed the Call).
+    fn is_orphan_client_discovery_output(&self, item: &ConversationItem) -> bool {
+        use xai_grok_sampling_types::conversation::tool_search::ToolSearchKind;
+        let ConversationItem::Discovery { item: discovery } = item else {
+            return false;
+        };
+        if !discovery.is_client_output() {
+            return false;
+        }
+        let call_kind = match discovery.kind() {
+            ToolSearchKind::Output => ToolSearchKind::Call,
+            ToolSearchKind::InteractionsOutput => ToolSearchKind::InteractionsCall,
+            _ => return false,
+        };
+        let Some(call_id) = discovery.call_id() else {
+            return false;
+        };
+        if self.discovery_call_exists(call_id, call_kind) {
+            return false;
+        }
+        tracing::warn!(
+            call_id = %call_id,
+            "Dropped an orphaned client Discovery Output: no matching Call in conversation"
+        );
+        true
+    }
+
     /// C10 backstop (mirroring `is_late_tool_result`): detects a second Discovery
     /// Output for a `call_id` that already has an Output in history.
     fn is_late_discovery_output(&self, item: &ConversationItem) -> bool {
@@ -1950,6 +2033,9 @@ impl ChatStateActor {
                 false,
                 "C10 backstop hit: duplicate Discovery Output pushed for an already-answered call_id"
             );
+            return;
+        }
+        if self.is_orphan_client_discovery_output(&item) {
             return;
         }
         self.observe_answer_window_on_committed_item(&item);

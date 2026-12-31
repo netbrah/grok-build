@@ -1053,8 +1053,15 @@ async fn c10_m1_whole_history_replacements_release_window_and_do_not_leak_deferr
     }
 
     // 5. `install_compaction` (`ReplaceConversationForCompactionAcked`):
-    //    PrefixChanged leaves the window untouched; a matching snapshot releases & replaces.
+    //    - `PrefixChanged` leaves the window untouched;
+    //    - Matching snapshot BEFORE Call (with deferred push): repairs Call (C11 Output),
+    //      acks & carries deferred push into compacted image, closes window;
+    //    - Matching snapshot BEFORE Call (with NO deferred pushes): repairs Call so no
+    //      dangling Call is ever left in compacted history with window closed;
+    //    - Matching snapshot INCLUDING Call (summarized away): drops orphaned Output,
+    //      carries acked deferred push, closes window.
     {
+        // 5a: PrefixChanged no-op + snapshot before Call with deferred push
         let base = vec![
             ConversationItem::system("SYS"),
             ConversationItem::user("p0"),
@@ -1103,12 +1110,29 @@ async fn c10_m1_whole_history_replacements_release_window_and_do_not_leak_deferr
             Some(()),
         );
         let conv = handle.get_conversation().await;
+        let has_call = conv.iter().any(|i| {
+            i.discovery().is_some_and(|d| {
+                d.kind() == xai_grok_sampling_types::conversation::tool_search::ToolSearchKind::Call
+                    && d.call_id() == Some("toolu_m1_compact")
+            })
+        });
+        let has_output = conv.iter().any(|i| {
+            i.discovery().is_some_and(|d| {
+                d.kind()
+                    == xai_grok_sampling_types::conversation::tool_search::ToolSearchKind::Output
+                    && d.call_id() == Some("toolu_m1_compact")
+            })
+        });
         assert!(
-            !conv.iter().any(|i| matches!(
+            has_call && has_output,
+            "carried Call after snapshot must be paired with C11 Output (never dangling with window closed): {conv:#?}"
+        );
+        assert!(
+            conv.iter().any(|i| matches!(
                 i,
                 ConversationItem::User(u) if user_text(u) == "deferred-compact"
             )),
-            "deferred push must not leak into compacted history: {conv:#?}"
+            "acked post-snapshot deferred push must be carried into compacted history (kp-compact-window): {conv:#?}"
         );
         assert_eq!(
             tokio::time::timeout(
@@ -1118,6 +1142,84 @@ async fn c10_m1_whole_history_replacements_release_window_and_do_not_leak_deferr
             .await
             .expect("window closed after compaction install"),
             Some(()),
+        );
+
+        // 5b: Snapshot before Call with NO deferred pushes still pairs carried Call with C11 Output.
+        let base_b = vec![
+            ConversationItem::system("SYS"),
+            ConversationItem::user("p0"),
+        ];
+        let (handle_b, _events_b, _token_b) =
+            spawn_actor(base_b.clone(), m2_messages_config(ToolSearchMode::Client));
+        let snap_b = crate::CompactionSnapshot::of(&base_b);
+        handle_b.push_model_output(m2_call("toolu_m1_compact_nodp"));
+        let outcome_b = handle_b
+            .install_compaction(
+                vec![
+                    ConversationItem::system("SYS"),
+                    ConversationItem::user("summary-b"),
+                ],
+                snap_b,
+            )
+            .await;
+        assert_eq!(outcome_b, crate::CompactionInstall::Installed);
+        let conv_b = handle_b.get_conversation().await;
+        assert!(
+            conv_b.iter().any(|i| {
+                i.discovery().is_some_and(|d| {
+                    d.kind()
+                        == xai_grok_sampling_types::conversation::tool_search::ToolSearchKind::Output
+                        && d.call_id() == Some("toolu_m1_compact_nodp")
+                })
+            }),
+            "carried Call must receive C11 Output even when deferred_pushes is empty: {conv_b:#?}"
+        );
+
+        // 5c: Snapshot INCLUDES Call (compaction summarizes Call away) + deferred push:
+        //     C11 Output must NOT be carried as an orphan; deferred push IS carried.
+        let (handle_c, _events_c, _token_c) = spawn_actor(
+            vec![ConversationItem::system("SYS"), ConversationItem::user("p0")],
+            m2_messages_config(ToolSearchMode::Client),
+        );
+        handle_c.push_model_output(m2_call("toolu_m1_compact_summarized"));
+        let conv_with_call = handle_c.get_conversation().await;
+        let snap_with_call = crate::CompactionSnapshot::of(&conv_with_call);
+        let hc = handle_c.clone();
+        let deferred_c = tokio::spawn(async move {
+            hc.push_user_message_and_ack(ConversationItem::user("deferred-after-summarized-call"))
+                .await
+        });
+        let _ = handle_c.get_conversation().await;
+        assert!(!deferred_c.is_finished());
+
+        let outcome_c = handle_c
+            .install_compaction(
+                vec![
+                    ConversationItem::system("SYS"),
+                    ConversationItem::user("summary-c"),
+                ],
+                snap_with_call,
+            )
+            .await;
+        assert_eq!(outcome_c, crate::CompactionInstall::Installed);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), deferred_c)
+                .await
+                .expect("deferred push acks")
+                .expect("join ok"),
+            Some(()),
+        );
+        let conv_c = handle_c.get_conversation().await;
+        assert!(
+            !conv_c.iter().any(|i| i.discovery().is_some()),
+            "Output for a Call summarized away by compaction must not be carried as an orphan: {conv_c:#?}"
+        );
+        assert!(
+            conv_c.iter().any(|i| matches!(
+                i,
+                ConversationItem::User(u) if user_text(u) == "deferred-after-summarized-call"
+            )),
+            "post-snapshot deferred push must survive compaction: {conv_c:#?}"
         );
     }
 
@@ -1240,4 +1342,117 @@ async fn c10_m1_truncate_to_prompt_index_behaviour_unchanged() {
         &conv_after[2],
         ConversationItem::User(u) if user_text(u) == "after-trunc"
     ));
+}
+
+/// M1 follow-up: `ProjectSwitchHistory` while `answer_window` is open (even on a cross-family
+/// target that drops lone/client discovery items) must close `answer_window`, flush & ack
+/// deferred pushes, and never wedge `answer_window` open after the Call is projected away.
+#[tokio::test]
+async fn c10_m1_project_switch_history_releases_open_window_and_acks_deferred_pushes() {
+    use xai_grok_sampling_types::SearchAdmission;
+    use xai_grok_sampling_types::conversation::projection::{Boundary, TargetRoute};
+
+    let (handle, _events, _token) = spawn_actor(
+        vec![ConversationItem::system("SYS"), ConversationItem::user("p0")],
+        m2_messages_config(ToolSearchMode::Client),
+    );
+    handle.push_model_output(m2_call("toolu_m1_proj_switch"));
+    handle.push_assistant_response(ConversationItem::assistant(""));
+
+    let h = handle.clone();
+    let deferred = tokio::spawn(async move {
+        h.push_user_message_and_ack(ConversationItem::user("deferred-before-switch"))
+            .await
+    });
+    let _ = handle.get_conversation().await;
+    assert!(!deferred.is_finished());
+
+    // Target Gemini Interactions: drops Messages/Responses client discovery items.
+    let interactions_route = TargetRoute::new(
+        ApiBackend::Interactions,
+        Boundary::VLLenient,
+        SearchAdmission {
+            supports_search_tool: true,
+            has_searchable_tools: true,
+        },
+    );
+    let outcome = handle
+        .project_switch_history("gemini-3.5-pro", None, &interactions_route)
+        .await;
+    assert!(
+        matches!(outcome, crate::StripOutcome::Applied { .. }),
+        "expected switch projection to drop cross-family discovery pair: {outcome:?}"
+    );
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), deferred)
+            .await
+            .expect("deferred push must ack on project_switch_history")
+            .expect("join ok"),
+        Some(()),
+    );
+    let conv = handle.get_conversation().await;
+    assert!(
+        !conv.iter().any(|i| i.discovery().is_some()),
+        "cross-family discovery items must be projected away on Interactions target: {conv:#?}"
+    );
+    assert!(
+        conv.iter().any(|i| matches!(
+            i,
+            ConversationItem::User(u) if user_text(u) == "deferred-before-switch"
+        )),
+        "acked user push must survive in-place switch projection: {conv:#?}"
+    );
+    // Window is closed: subsequent push completes immediately.
+    assert_eq!(
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            handle.push_user_message_and_ack(ConversationItem::user("after-switch")),
+        )
+        .await
+        .expect("window must be closed after project_switch_history"),
+        Some(()),
+    );
+}
+
+/// M1 follow-up: if an un-aborted turn's answer arm pushes a client `Discovery(Output)`
+/// after a mid-turn rewind (`replace_conversation_guarded` / `restore_snapshot`) already
+/// removed its matching `Call`, `push_unreported_model_output` must drop the orphaned
+/// Output cleanly instead of corrupting the rewound conversation.
+#[tokio::test]
+async fn c10_m1_orphan_client_discovery_output_after_rewind_is_dropped() {
+    let (handle, _events, _token) = spawn_actor(
+        vec![
+            ConversationItem::system("SYS"),
+            ConversationItem::user("prompt-0"),
+            ConversationItem::assistant("reply-0"),
+            ConversationItem::user("prompt-1"),
+        ],
+        m2_messages_config(ToolSearchMode::Client),
+    );
+    handle.push_model_output(m2_call("toolu_m1_orphan_after_rewind"));
+    handle.push_assistant_response(ConversationItem::assistant(""));
+
+    let rewound = vec![
+        ConversationItem::system("SYS"),
+        ConversationItem::user("prompt-0"),
+        ConversationItem::assistant("reply-0"),
+    ];
+    handle.replace_conversation_guarded(rewound.clone());
+
+    // Simulate a still-running turn's answer arm emitting the Output for the removed Call.
+    handle.push_unreported_model_output(m2_output(
+        "toolu_m1_orphan_after_rewind",
+        &["lookup_shipping_eta"],
+    ));
+
+    let conv = handle.get_conversation().await;
+    assert_eq!(
+        conv.len(),
+        rewound.len(),
+        "orphaned client Discovery Output after rewind must be dropped: {conv:#?}"
+    );
+    assert!(
+        !conv.iter().any(|i| i.discovery().is_some()),
+        "rewound conversation must contain no orphaned Discovery Output: {conv:#?}"
+    );
 }

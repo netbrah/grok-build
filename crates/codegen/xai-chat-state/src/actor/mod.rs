@@ -151,6 +151,23 @@ pub struct ChatStateActor {
     native_timeouts: NativeTimeouts,
 }
 
+/// Release mode for [`ChatStateActor::replace_history_releasing_answer_window`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AnswerWindowReleaseMode {
+    /// Whole-history overwrite/truncation (`ReplaceConversation`, `ReplaceConversationGuarded`,
+    /// `ReplaceConversationGuardedAcked`, `RestoreSnapshot`, `TruncateToPromptIndex`).
+    /// Clears `answer_window` and flushes/acks `deferred_pushes` onto the pre-replacement
+    /// history before replacing so deferred pushes never leak into a history they were not
+    /// queued against.
+    Overwrite,
+    /// In-place / carry-tail history transforms (`ReplaceConversationForCompactionAcked`,
+    /// non-dry-run `RepairHistory`, `ProjectSwitchHistory`, `ProjectNativeSwitchHistory`).
+    /// Repairs open `answer_window` client discovery calls first (so retained/carried Calls
+    /// are never left dangling with `answer_window` closed, even when `deferred_pushes` is
+    /// empty), flushes/acks `deferred_pushes`, then runs the transform.
+    TransformExisting,
+}
+
 impl ChatStateActor {
     /// One bound build: check the captured entry, then select and build exactly
     /// once. `None` means the request was refused before any side effect.
@@ -1017,21 +1034,30 @@ impl ChatStateActor {
                 items,
                 is_compaction,
             } => {
-                self.replace_history_releasing_answer_window(|this| {
-                    this.replace_conversation(items, is_compaction);
-                })
+                self.replace_history_releasing_answer_window(
+                    AnswerWindowReleaseMode::Overwrite,
+                    |this| {
+                        this.replace_conversation(items, is_compaction);
+                    },
+                )
                 .await;
             }
             ChatStateCommand::ReplaceConversationGuarded { items } => {
-                self.replace_history_releasing_answer_window(|this| {
-                    this.replace_conversation_guarded(items);
-                })
+                self.replace_history_releasing_answer_window(
+                    AnswerWindowReleaseMode::Overwrite,
+                    |this| {
+                        this.replace_conversation_guarded(items);
+                    },
+                )
                 .await;
             }
             ChatStateCommand::ReplaceConversationGuardedAcked { items, reply } => {
-                self.replace_history_releasing_answer_window(|this| {
-                    this.replace_conversation_guarded(items);
-                })
+                self.replace_history_releasing_answer_window(
+                    AnswerWindowReleaseMode::Overwrite,
+                    |this| {
+                        this.replace_conversation_guarded(items);
+                    },
+                )
                 .await;
                 let installed = if self.state.native.pending_rewrite.is_some() {
                     self.settle_native_rewrite().await
@@ -1045,17 +1071,43 @@ impl ChatStateActor {
                 snapshot,
                 reply,
             } => {
-                // kp-compact-race: the replace's base is the conversation at this command, so
-                // anything processed since the retention read is inside the base. Carry that
-                // window into the image here, for the settling and the plain path alike.
-                if !self.carry_window_after_snapshot(&mut items, &snapshot) {
+                // Fast-path prefix check before touching `answer_window`: a stale
+                // compaction (`PrefixChanged`) does not replace history and must not
+                // prematurely close an active turn's window.
+                if !snapshot.is_prefix_of(&self.state.conversation) {
                     let _ = reply.send(crate::CompactionInstall::PrefixChanged);
                     return;
                 }
-                self.replace_history_releasing_answer_window(|this| {
-                    this.replace_conversation(items, true);
-                })
-                .await;
+                let open_before = self.state.answer_window.clone();
+                let matched = self
+                    .replace_history_releasing_answer_window(
+                        AnswerWindowReleaseMode::TransformExisting,
+                        |this| {
+                            // kp-compact-race: the replace's base is the conversation at this
+                            // command, so anything processed since the retention read (including
+                            // C11 repairs and flushed deferred pushes) is inside the base. Carry
+                            // that window into the image here, for the settling and plain paths alike.
+                            if !this.carry_window_after_snapshot(&mut items, &snapshot) {
+                                return false;
+                            }
+                            if !open_before.is_empty() {
+                                // Backstop for settling-storage non-tail repairs where
+                                // `repair_dangling_client_discovery_only_for` queued a rewrite intent
+                                // instead of mutating memory in place before `carry_window_after_snapshot`.
+                                xai_grok_sampling_types::repair_dangling_client_discovery_calls_for(
+                                    &mut items,
+                                    &open_before,
+                                );
+                            }
+                            this.replace_conversation(items, true);
+                            true
+                        },
+                    )
+                    .await;
+                if !matched {
+                    let _ = reply.send(crate::CompactionInstall::PrefixChanged);
+                    return;
+                }
                 let installed = if self.state.native.pending_rewrite.is_some() {
                     self.settle_native_rewrite().await
                 } else {
@@ -1085,7 +1137,10 @@ impl ChatStateActor {
                     Ok(self.repair_history(true))
                 } else {
                     Ok(self
-                        .replace_history_releasing_answer_window(|this| this.repair_history(false))
+                        .replace_history_releasing_answer_window(
+                            AnswerWindowReleaseMode::TransformExisting,
+                            |this| this.repair_history(false),
+                        )
                         .await)
                 };
                 let _ = reply.send(result);
@@ -1107,8 +1162,14 @@ impl ChatStateActor {
                 route,
                 reply,
             } => {
-                let strip =
-                    self.project_switch_history(&target_model, target_pin.as_deref(), &route);
+                let strip = self
+                    .replace_history_releasing_answer_window(
+                        AnswerWindowReleaseMode::TransformExisting,
+                        |this| {
+                            this.project_switch_history(&target_model, target_pin.as_deref(), &route)
+                        },
+                    )
+                    .await;
                 self.reply_strip(strip, reply).await;
             }
             ChatStateCommand::RewriteHistoryAcked { reply } => {
@@ -1152,9 +1213,12 @@ impl ChatStateActor {
                 self.state.credentials = credentials;
             }
             ChatStateCommand::RestoreSnapshot(snapshot) => {
-                self.replace_history_releasing_answer_window(|this| {
-                    this.restore_snapshot(*snapshot);
-                })
+                self.replace_history_releasing_answer_window(
+                    AnswerWindowReleaseMode::Overwrite,
+                    |this| {
+                        this.restore_snapshot(*snapshot);
+                    },
+                )
                 .await;
             }
             ChatStateCommand::BeginTurnCapture => {
@@ -1307,7 +1371,12 @@ impl ChatStateActor {
                 target_prompt_index,
                 reply,
             } => {
-                self.replace_history_releasing_answer_window(|this| {
+                let mode = if target_prompt_index < self.state.prompt_index {
+                    AnswerWindowReleaseMode::Overwrite
+                } else {
+                    AnswerWindowReleaseMode::TransformExisting
+                };
+                self.replace_history_releasing_answer_window(mode, |this| {
                     this.truncate_to_prompt_index(target_prompt_index);
                 })
                 .await;
@@ -2108,6 +2177,11 @@ impl ChatStateActor {
         if admission != route.admission() {
             return Err(NativeUnavailable::UnknownIdentity);
         }
+        self.replace_history_releasing_answer_window(
+            AnswerWindowReleaseMode::TransformExisting,
+            |_| (),
+        )
+        .await;
         let history = crate::persistence::native::history_boundary(&self.state.conversation)?;
         let checkpoint = match self.state.native.checkpoint.clone() {
             Some(checkpoint) => checkpoint,
@@ -2294,18 +2368,33 @@ impl ChatStateActor {
     /// Shared C10 release gate for every whole-history replacement path
     /// (`ReplaceConversation`, `ReplaceConversationGuarded`, `ReplaceConversationGuardedAcked`,
     /// `ReplaceConversationForCompactionAcked`, `RestoreSnapshot`, `TruncateToPromptIndex`,
-    /// and non-dry-run `RepairHistory`).
+    /// non-dry-run `RepairHistory`, `ProjectSwitchHistory`, and `ProjectNativeSwitchHistory`).
     ///
-    /// Matches `TruncateToPromptIndex` semantics: closes `answer_window` and flushes
-    /// `deferred_pushes` onto the pre-replacement history first (acking every waiter in
-    /// FIFO order), then executes `replace`. The replacement immediately overwrites or
-    /// truncates the old history while `answer_window` and `deferred_pushes` are empty,
-    /// so deferred pushes can never be flushed into a history they were not queued against.
+    /// Matches `TruncateToPromptIndex` semantics:
+    /// - `Overwrite` (rewind/restore/plain replace/truncation): closes `answer_window` and
+    ///   flushes `deferred_pushes` onto the pre-replacement history first (acking every waiter
+    ///   in FIFO order), then overwrites or truncates the old history so deferred pushes can
+    ///   never be flushed into a history they were not queued against.
+    /// - `TransformExisting` (compaction carry-window, history repair, switch projection):
+    ///   repairs any open `answer_window` client discovery calls first (so a retained/carried
+    ///   `Call` is never left dangling with `answer_window` closed, even when `deferred_pushes`
+    ///   is empty), flushes `deferred_pushes` onto the live history, then runs the transform.
     async fn replace_history_releasing_answer_window<R>(
         &mut self,
+        mode: AnswerWindowReleaseMode,
         replace: impl FnOnce(&mut Self) -> R,
     ) -> R {
-        self.state.answer_window.clear();
+        match mode {
+            AnswerWindowReleaseMode::Overwrite => {
+                self.state.answer_window.clear();
+            }
+            AnswerWindowReleaseMode::TransformExisting => {
+                if !self.state.answer_window.is_empty() {
+                    let open = std::mem::take(&mut self.state.answer_window);
+                    self.repair_dangling_client_discovery_only_for(&open);
+                }
+            }
+        }
         self.flush_deferred_pushes().await;
         replace(self)
     }
