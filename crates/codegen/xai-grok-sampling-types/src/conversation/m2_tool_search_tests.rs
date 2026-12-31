@@ -332,6 +332,10 @@ fn m2_client_row_no_bm25() {
     let mut client_req =
         ConversationRequest::from_items(vec![ConversationItem::user("hi")]).with_tools(tools.clone());
     client_req.tool_search = ToolSearchMode::Client;
+    client_req.server_tools = Some(vec![
+        "tool_search_tool_bm25_20251119".to_owned(),
+        "tool_search_tool_regex_20251119".to_owned(),
+    ]);
     client_req.search_admission = Some(SearchAdmission::for_row(true, &client_req.tools));
     let client_body = build_messages_request(&client_req);
     let client_tools = client_body.tools().expect("tools emitted");
@@ -658,5 +662,88 @@ fn c11_carrier_only_response() {
                     && item.id().is_none()
         ),
         "zero-hit Output inserted after Assistant: {history:#?}"
+    );
+}
+
+/// C8/C8+ pair-atomic id check: when one half of an M->R (`toolu_`) client pair carries a
+/// stored `id` and its partner does not, BOTH halves must drop so no lone half crosses to
+/// Responses (400 guard).
+#[test]
+fn m_to_r_mismatched_id_pair_drops_pair_atomically() {
+    let call_no_id = m2_client_call("toolu_mismatch_1");
+    let out_with_id = ConversationItem::Discovery {
+        item: ToolSearchItem::from_wire(json!({
+            "type": "tool_search_output",
+            "id": "tso_forbidden",
+            "call_id": "toolu_mismatch_1",
+            "status": "completed",
+            "execution": "client",
+            "tools": [],
+        }))
+        .unwrap(),
+    };
+    let call_with_id = ConversationItem::Discovery {
+        item: ToolSearchItem::from_wire(json!({
+            "type": "tool_search_call",
+            "id": "tsc_forbidden",
+            "call_id": "toolu_mismatch_2",
+            "status": "completed",
+            "execution": "client",
+            "arguments": { "query": "eta" },
+        }))
+        .unwrap(),
+    };
+    let out_no_id = m2_client_output("toolu_mismatch_2", false);
+
+    let route_r = route_for(ApiBackend::Responses, true);
+    for (label, pair) in [
+        ("call_no_id + out_with_id", vec![call_no_id, out_with_id]),
+        ("call_with_id + out_no_id", vec![call_with_id, out_no_id]),
+    ] {
+        let mut history = vec![ConversationItem::user("switch")];
+        history.extend(pair);
+        let projected = project_switch_history(
+            &history,
+            "gpt-5.6-codex",
+            route_r.boundary(),
+            None,
+            &route_r,
+        );
+        assert!(
+            projected.items.iter().all(|i| i.discovery().is_none()),
+            "{label}: both halves must drop pair-atomically on M->R: {projected:#?}"
+        );
+        assert_eq!(projected.drops.len(), 2, "{label}: both halves recorded as dropped");
+    }
+}
+
+/// F1 scoped C11 pass: `repair_dangling_client_discovery_calls_for` repairs ONLY the targeted
+/// call_ids and leaves another live client Call untouched.
+#[test]
+fn c11_scoped_repair_leaves_other_live_call_untouched() {
+    let mut history = vec![
+        ConversationItem::user("turn A"),
+        m2_client_call("toolu_turn_a"),
+        ConversationItem::assistant(""),
+        ConversationItem::user("turn B"),
+        m2_client_call("toolu_turn_b"),
+        ConversationItem::assistant(""),
+    ];
+    let mut target = std::collections::BTreeSet::new();
+    target.insert("toolu_turn_a".to_owned());
+    let repaired =
+        crate::conversation::repair_dangling_client_discovery_calls_for(&mut history, &target);
+    assert_eq!(repaired, 1, "only turn A's call is repaired");
+    assert!(
+        history.iter().any(|i| i
+            .discovery()
+            .is_some_and(|d| d.is_client_output() && d.call_id() == Some("toolu_turn_a"))),
+        "turn A got its zero-hit Output"
+    );
+    assert!(
+        !history.iter().any(|i| i
+            .discovery()
+            .is_some_and(|d| d.is_client_output() && d.call_id() == Some("toolu_turn_b"))),
+        "turn B's live Call must stay untouched"
     );
 }

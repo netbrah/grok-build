@@ -248,6 +248,10 @@ pub(crate) struct AgentTask {
     pub(super) epoch: TurnEpoch,
     pub(super) identity: TaskIdentity,
     pub(crate) handle: tokio::task::AbortHandle,
+    /// F2: retained so `cancel_running_task` can join the aborted turn task before
+    /// issuing `RepairDanglingAfterHarnessHalt`, closing the cancel-during-answer-arm
+    /// race at its root. `None` for synthetic test tasks constructed via `AgentTask::new`.
+    join_handle: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// Monotonic start of this running turn; complete and cancel both read it.
     pub(crate) started_at: std::time::Instant,
 }
@@ -372,6 +376,7 @@ impl AgentTask {
             epoch,
             identity: TaskIdentity::new(()),
             handle,
+            join_handle: std::sync::Mutex::new(None),
             started_at: std::time::Instant::now(),
         }
     }
@@ -389,20 +394,23 @@ impl AgentTask {
         session.signals_handle().increment_turn();
         *session.turn_start_prompt_mode.lock() = request.prompt_mode;
         *session.turn_prompt_mode.lock() = request.prompt_mode;
+        let prompt_id = request.prompt_id.clone();
         let identity = TaskIdentity::new(());
-        Self {
-            prompt_id: request.prompt_id.clone(),
+        let join_handle = xai_grok_telemetry::session_ctx::spawn_local_in_session_ctx(run_task(
+            session,
+            request,
             epoch,
-            identity: identity.clone(),
-            handle: xai_grok_telemetry::session_ctx::spawn_local_in_session_ctx(run_task(
-                session,
-                request,
-                epoch,
-                identity,
-                completion_tx,
-                started_at,
-            ))
-            .abort_handle(),
+            identity.clone(),
+            completion_tx,
+            started_at,
+        ));
+        let handle = join_handle.abort_handle();
+        Self {
+            prompt_id,
+            epoch,
+            identity,
+            handle,
+            join_handle: std::sync::Mutex::new(Some(join_handle)),
             started_at,
         }
     }
@@ -411,6 +419,15 @@ impl AgentTask {
         if !self.handle.is_finished() {
             self.handle.abort();
         }
+    }
+
+    /// Take the task's `JoinHandle` so cancel teardown can await full drop completion
+    /// after `abort()` and before `repair_dangling_after_harness_halt` (F2).
+    pub(super) fn take_join_handle(&self) -> Option<tokio::task::JoinHandle<()>> {
+        self.join_handle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
     }
 }
 

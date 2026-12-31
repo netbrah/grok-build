@@ -350,8 +350,9 @@ pub fn project_switch_history(
                                     .is_some_and(|cid| cid.starts_with("toolu_")) =>
                         {
                             // C8/C8+ M->R: keep a Messages-origin (`toolu_`) client pair only when
-                            // complete, adjacent, and stored with no `id` key.
-                            discovery.id().is_none() && client_discovery_complete_adj(items, idx)
+                            // complete, adjacent, and BOTH halves are stored with no `id` key
+                            // (pair-atomic drop if either half carries an `id`).
+                            client_discovery_complete_adj_idless(items, idx)
                         }
                         _ => true,
                     }
@@ -432,10 +433,27 @@ pub fn discovery_kind_belongs_on_target(
 /// belongs to a complete, adjacent pair (matching `call_id`, Call before Output,
 /// and no `ConversationItem::User` between the two halves).
 pub(crate) fn client_discovery_complete_adj(items: &[ConversationItem], idx: usize) -> bool {
+    client_discovery_complete_adj_inner(items, idx, false)
+}
+
+/// Pair-atomic M->R variant of [`client_discovery_complete_adj`]: requires BOTH the
+/// item at `idx` and its matching partner half to have `id().is_none()`.
+pub(crate) fn client_discovery_complete_adj_idless(items: &[ConversationItem], idx: usize) -> bool {
+    client_discovery_complete_adj_inner(items, idx, true)
+}
+
+fn client_discovery_complete_adj_inner(
+    items: &[ConversationItem],
+    idx: usize,
+    require_no_id: bool,
+) -> bool {
     use super::tool_search::ToolSearchKind;
     let Some(ConversationItem::Discovery { item }) = items.get(idx) else {
         return false;
     };
+    if require_no_id && item.id().is_some() {
+        return false;
+    }
     let Some(cid) = item.call_id() else {
         return false;
     };
@@ -452,6 +470,7 @@ pub(crate) fn client_discovery_complete_adj(items: &[ConversationItem], idx: usi
                     && out.kind() == ToolSearchKind::Output
                     && out.is_client_output()
                     && out.call_id() == Some(cid)
+                    && (!require_no_id || out.id().is_none())
                 {
                     return true;
                 }
@@ -470,6 +489,7 @@ pub(crate) fn client_discovery_complete_adj(items: &[ConversationItem], idx: usi
                     && call.kind() == ToolSearchKind::Call
                     && call.is_client_call()
                     && call.call_id() == Some(cid)
+                    && (!require_no_id || call.id().is_none())
                 {
                     return true;
                 }

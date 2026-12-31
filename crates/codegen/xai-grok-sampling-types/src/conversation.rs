@@ -3043,11 +3043,10 @@ impl ConversationRequest {
                                     .call_id()
                                     .is_some_and(|cid| cid.starts_with("toolu_"));
                             let m2_c8_ok = !cross_family_m2
-                                || (discovery.id().is_none()
-                                    && projection::client_discovery_complete_adj(
-                                        &self.items,
-                                        item_idx,
-                                    ));
+                                || projection::client_discovery_complete_adj_idless(
+                                    &self.items,
+                                    item_idx,
+                                );
                             debug_assert!(
                                 m2_c8_ok,
                                 "C8+/C9 violation: cross-family M2 client discovery item at index {item_idx} \
@@ -3445,6 +3444,26 @@ pub fn repair_dangling_tool_calls_with(
 /// of that Call's response group (its Calls, its Assistant, and any Outputs already
 /// pushed) and BEFORE any `ToolResult` of that response (synthetic or real).
 pub fn repair_dangling_client_discovery_calls(conversation: &mut Vec<ConversationItem>) -> usize {
+    repair_dangling_client_discovery_calls_filtered(conversation, None)
+}
+
+/// Scoped variant of [`repair_dangling_client_discovery_calls`] used by C10 F1
+/// (`ReleaseAnswerWindow { call_ids }`) so a late drop guard from an aborted turn
+/// repairs ONLY the `call_id`s it opened and never touches another turn's live Call.
+pub fn repair_dangling_client_discovery_calls_for(
+    conversation: &mut Vec<ConversationItem>,
+    target_call_ids: &std::collections::BTreeSet<String>,
+) -> usize {
+    if target_call_ids.is_empty() {
+        return 0;
+    }
+    repair_dangling_client_discovery_calls_filtered(conversation, Some(target_call_ids))
+}
+
+fn repair_dangling_client_discovery_calls_filtered(
+    conversation: &mut Vec<ConversationItem>,
+    target_call_ids: Option<&std::collections::BTreeSet<String>>,
+) -> usize {
     use tool_search::{ToolSearchItem, ToolSearchKind};
 
     // Collect every call_id that already has a Discovery Output anywhere in history
@@ -3483,6 +3502,7 @@ pub fn repair_dangling_client_discovery_calls(conversation: &mut Vec<Conversatio
                             break;
                         }
                         if let Some(cid) = item.call_id()
+                            && target_call_ids.is_none_or(|ids| ids.contains(cid))
                             && !answered.contains(cid)
                             && !pending_ids.iter().any(|existing| existing == cid)
                         {
@@ -3491,7 +3511,7 @@ pub fn repair_dangling_client_discovery_calls(conversation: &mut Vec<Conversatio
                         j += 1;
                     }
                     Some(ConversationItem::Discovery { item })
-                        if item.kind() == ToolSearchKind::Output =>
+                        if item.kind() == ToolSearchKind::Output && item.is_client_executed() =>
                     {
                         seen_output = true;
                         j += 1;

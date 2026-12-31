@@ -1802,17 +1802,23 @@ impl ChatStateActor {
         self.persist_and_push_message(item);
     }
 
-    /// Run only the dedicated C11 discovery repair pass (used by `ReleaseAnswerWindow`
-    /// so dangling client Calls get zero-hit Outputs without pre-empting ordinary
-    /// tool-call handoff answers on cancel).
-    pub(super) fn repair_dangling_client_discovery_only(&mut self) {
+    /// Run only the dedicated C11 discovery repair pass for a scoped set of `call_ids`
+    /// (used by `ReleaseAnswerWindow { call_ids }`, F1, so an aborted turn's late drop
+    /// guard repairs ONLY the calls it opened and never touches another turn's live Call
+    /// or pre-empts ordinary tool-call handoff answers on cancel).
+    pub(super) fn repair_dangling_client_discovery_only_for(
+        &mut self,
+        call_ids: &std::collections::BTreeSet<String>,
+    ) {
         self.rewrite_history(HistoryRewrite::IntegrityRepair, |conversation| {
-            let repaired =
-                xai_grok_sampling_types::repair_dangling_client_discovery_calls(conversation);
+            let repaired = xai_grok_sampling_types::repair_dangling_client_discovery_calls_for(
+                conversation,
+                call_ids,
+            );
             if repaired > 0 {
                 tracing::info!(
                     repaired_count = repaired,
-                    "Repaired dangling client discovery calls on answer window release"
+                    "Repaired dangling client discovery calls on scoped answer window release"
                 );
             }
             repaired
@@ -1955,19 +1961,23 @@ impl ChatStateActor {
         self.push_user_message_with_repair_reason(item, DanglingToolCallReason::UserCancelled);
     }
 
-    /// Push a batch of user-lane items without running integrity repair between items of the same
-    /// batch (prevents mid-batch C11 from splitting a `[Call, Output]` pair delivered together).
+    /// Push a batch of user-lane items without running integrity repair between paired
+    /// non-User items of the same batch (prevents mid-batch C11 from splitting a `[Call, Output]`
+    /// pair delivered together), while still repairing if a `User` item arrives after a
+    /// non-User item pushed earlier in the same batch (e.g. `[Call, User]`).
     pub(super) fn push_user_messages_batch(&mut self, items: Vec<ConversationItem>) {
         if items.is_empty() {
             return;
         }
         let mut repaired = false;
+        let mut pushed_non_user_since_repair = false;
         let mut pushed_any = false;
         for item in items {
             if self.is_late_tool_result(&item) {
                 continue;
             }
-            if !repaired {
+            let is_user_item = matches!(&item, ConversationItem::User(_));
+            if !repaired || (is_user_item && pushed_non_user_since_repair) {
                 use xai_grok_sampling_types::SyntheticReason as R;
                 if matches!(
                     &item,
@@ -1988,6 +1998,7 @@ impl ChatStateActor {
                     DanglingToolCallReason::UserCancelled,
                 );
                 repaired = true;
+                pushed_non_user_since_repair = false;
             }
             let estimated_tokens = super::state::estimate_item_tokens(&item);
             self.state.estimated_tokens_since_model += estimated_tokens;
@@ -2000,6 +2011,9 @@ impl ChatStateActor {
             );
             self.persistence.persist_message(&item);
             self.state.conversation.push(item);
+            if !is_user_item {
+                pushed_non_user_since_repair = true;
+            }
             pushed_any = true;
         }
         if pushed_any {

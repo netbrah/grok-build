@@ -1159,11 +1159,23 @@ impl ChatStateActor {
             ChatStateCommand::PopStrandedContinueReminder => {
                 self.pop_stranded_continue_reminder();
             }
-            ChatStateCommand::ReleaseAnswerWindow => {
-                if !self.state.answer_window.is_empty() || !self.state.deferred_pushes.is_empty() {
-                    self.repair_dangling_client_discovery_only();
-                    self.state.answer_window.clear();
-                    self.flush_deferred_pushes().await;
+            ChatStateCommand::ReleaseAnswerWindow { call_ids } => {
+                // F1 scoped release: close ONLY the call_ids this turn opened that are
+                // still open in `answer_window`. A late drop guard from an aborted earlier
+                // turn whose calls were already closed must never touch a subsequent turn's
+                // live call or flush its deferred pushes.
+                let matched: std::collections::BTreeSet<String> = call_ids
+                    .into_iter()
+                    .filter(|cid| self.state.answer_window.contains(cid))
+                    .collect();
+                if !matched.is_empty() {
+                    self.repair_dangling_client_discovery_only_for(&matched);
+                    for cid in &matched {
+                        self.state.answer_window.remove(cid);
+                    }
+                    if self.state.answer_window.is_empty() {
+                        self.flush_deferred_pushes().await;
+                    }
                 }
             }
 
@@ -2263,6 +2275,10 @@ impl ChatStateActor {
 
     /// C10 FIFO flush: replays every deferred user push through its original path,
     /// in order, once `state.answer_window` is closed.
+    ///
+    /// F3: the FIFO is strictly in-memory (not persisted). A process kill drops any
+    /// deferred reminders/notifications/`NoteInterruptedTurn`, and `ChatState::new`
+    /// load repair restores C10/C11 on restart.
     async fn flush_deferred_pushes(&mut self) {
         debug_assert!(
             self.state.answer_window.is_empty(),

@@ -119,12 +119,17 @@ impl SessionActor {
         }
     }
 
-    fn abort_turn_task(&self, task: &AgentTask, epoch: super::turn_report_slot::TurnEpoch) {
+    fn abort_turn_task(
+        &self,
+        task: &AgentTask,
+        epoch: super::turn_report_slot::TurnEpoch,
+    ) -> Option<tokio::task::JoinHandle<()>> {
         self.turn_phases.emit_pending_latency();
         task.abort();
         self.turn_report.release_aborted(epoch);
         // The aborted task never reaches its turn-end emission; a cancelled turn still counts.
         self.emit_long_reasoning_turn_event();
+        task.take_join_handle()
     }
 
     /// The Ctrl+C teardown, except the running command moves to the background instead of being killed.
@@ -314,12 +319,13 @@ impl SessionActor {
                 return CancelOutcome::noop();
             }
             let poppable = front_is_rewind_poppable(state.pending_inputs.front());
+            let mut rewound_join_handle = None;
             let rewind_disposition = if state.rewindable && poppable {
                 // Drain here; a claimed rewind never reaches the generic sweep
                 self.sweep_monitor_buffer_into_pending(&mut state, "monitor-cancel-drain");
                 let turn_epoch = self.turn_report.epoch();
                 if let Some(task) = state.running_task.take_if(|t| t.prompt_id == requested) {
-                    self.abort_turn_task(&task, turn_epoch);
+                    rewound_join_handle = self.abort_turn_task(&task, turn_epoch);
                     self.cancel_active_sampling_requests();
                 }
                 if let Some(gate) = &self.tool_context.task_wake_suppressed {
@@ -362,6 +368,9 @@ impl SessionActor {
                 "non_user_front"
             };
             drop(state);
+            if let Some(join_handle) = rewound_join_handle {
+                let _ = join_handle.await;
+            }
             self.log_rewind_decision(
                 Some(requested),
                 front_prompt_id.as_deref(),
@@ -442,21 +451,25 @@ impl SessionActor {
 
         // Sample before the abort and the teardown awaits, so the persisted cancel elapsed is turn runtime, not post-abort kill/token work
         // `None` when no running task supplies a start time (do not persist `Some(0)`)
-        let cancel_elapsed_ms = {
+        let (cancel_elapsed_ms, early_aborted_join_handle) = {
             let state = self.state.lock().await;
             let cancel_elapsed_ms = state
                 .running_task
                 .as_ref()
                 .map(|t| elapsed_ms_saturating(t.started_at, std::time::Instant::now()));
+            let mut early_aborted_join_handle = None;
             if cancel_subagents
                 && let Some(epoch) = claimed_turn_epoch
                 && let Some(task) = state.running_task.as_ref()
             {
-                self.abort_turn_task(task, epoch);
+                early_aborted_join_handle = self.abort_turn_task(task, epoch);
                 self.cancel_active_sampling_requests();
             }
-            cancel_elapsed_ms
+            (cancel_elapsed_ms, early_aborted_join_handle)
         };
+        if let Some(join_handle) = early_aborted_join_handle {
+            let _ = join_handle.await;
+        }
 
         if cancel_subagents {
             // Then cancel every non-workflow session child (including prior turns) and close spawn admission until the next turn opens it
@@ -506,6 +519,7 @@ impl SessionActor {
             turn_epoch,
             message_completions,
             captures_cancelled_turn,
+            aborted_join_handle,
         ) = {
             let mut state = self.state.lock().await;
             debug_assert!(
@@ -559,6 +573,7 @@ impl SessionActor {
             let turn_epoch =
                 claimed_turn_epoch.or_else(|| rewind_requested.then(|| self.turn_report.epoch()));
             let mut rewound_task_prompt_id = None;
+            let mut aborted_join_handle = None;
             let rewound_input = if rewind_requested
                 && requested_prompt_id.is_none()
                 && state.rewindable
@@ -567,7 +582,7 @@ impl SessionActor {
                 if let Some(task) = state.running_task.take()
                     && let Some(epoch) = turn_epoch
                 {
-                    self.abort_turn_task(&task, epoch);
+                    aborted_join_handle = self.abort_turn_task(&task, epoch);
                     rewound_task_prompt_id = Some(task.prompt_id);
                 }
                 if let Some(gate) = &self.tool_context.task_wake_suppressed {
@@ -609,7 +624,7 @@ impl SessionActor {
             } else if let CancelFinalization::Keep(_) = &finalization {
                 state.running_task.as_ref().map(|task| {
                     if let Some(epoch) = turn_epoch {
-                        self.abort_turn_task(task, epoch);
+                        aborted_join_handle = self.abort_turn_task(task, epoch);
                     }
                     binding = Some(xai_message_delivery_core::TurnBinding::new(
                         task.prompt_id.clone(),
@@ -620,7 +635,7 @@ impl SessionActor {
             } else {
                 state.running_task.take().map(|task| {
                     if let Some(epoch) = turn_epoch {
-                        self.abort_turn_task(&task, epoch);
+                        aborted_join_handle = self.abort_turn_task(&task, epoch);
                     }
                     binding = Some(xai_message_delivery_core::TurnBinding::new(
                         task.prompt_id.clone(),
@@ -724,6 +739,7 @@ impl SessionActor {
                 turn_epoch,
                 message_completions,
                 captures_cancelled_turn,
+                aborted_join_handle,
             )
         };
         // True iff this cancel aborted a live task: the Keep-with-task rail and
@@ -732,6 +748,12 @@ impl SessionActor {
         let tore_down_task = cancelled_prompt_id.is_some();
         if tore_down_task {
             self.cancel_active_sampling_requests();
+            // F2: join the aborted turn task before cancel repair so the torn-down
+            // task finishes dropping (and can never emit a late answer-arm push after
+            // `repair_dangling_after_harness_halt`).
+            if let Some(join_handle) = aborted_join_handle {
+                let _ = join_handle.await;
+            }
             if rewound_input.is_none() {
                 // Handoff answers must exist before the repair below writes its halt text.
                 let answers =

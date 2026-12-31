@@ -163,6 +163,13 @@ impl ToolSearchIndex for Bm25ToolSearchIndex {
         let trimmed_query = query.trim();
         if let Some(selected_csv) = trimmed_query.strip_prefix("select:") {
             let mut results = Vec::new();
+            if limit == 0 {
+                return SearchSnapshot {
+                    results,
+                    total_hidden_tools,
+                    is_ready,
+                };
+            }
             let mut seen = std::collections::HashSet::new();
             for raw_name in selected_csv.split(',') {
                 let name = raw_name.trim();
@@ -172,7 +179,8 @@ impl ToolSearchIndex for Bm25ToolSearchIndex {
                 if let Some(exact) = snapshot
                     .tools
                     .iter()
-                    .find(|t| t.qualified_name == name || t.tool_name == name)
+                    .find(|t| t.qualified_name == name)
+                    .or_else(|| snapshot.tools.iter().find(|t| t.tool_name == name))
                     && seen.insert(exact.qualified_name.clone())
                 {
                     results.push(ToolSearchResult {

@@ -991,6 +991,19 @@ pub(super) fn generated_messages_declarations(
         input_schema: serde_json::json!({"type":"object","properties":{}}),
         cache_control: None, defer_loading: Some(true),
     }));
+    // C7: never emit hosted tool_search server tools (bm25/regex) on an M2 Client row,
+    // even if pre-configured in `req.server_tools`.
+    if req.tool_search == crate::ToolSearchMode::Client {
+        configured.retain(|tool| {
+            !matches!(
+                tool,
+                ToolParam::Server(
+                    ToolServer::ToolSearchToolBm2520251119 { .. }
+                        | ToolServer::ToolSearchToolRegex20251119 { .. }
+                )
+            )
+        });
+    }
     let fallbacks = if admitted && req.tool_search != crate::ToolSearchMode::Client {
         if let Some(variants) = &req.tool_search_variants {
             // An explicit list owns the native search subset, not other server tools.

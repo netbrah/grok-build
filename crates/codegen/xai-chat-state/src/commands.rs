@@ -403,9 +403,11 @@ pub enum ChatStateCommand {
     /// continuation), so the dead cue does not persist into later turns.
     PopStrandedContinueReminder,
 
-    /// Release an open C10 client-discovery answer window on turn exit/abort.
-    /// Runs the dedicated C11 pass and flushes any deferred user pushes.
-    ReleaseAnswerWindow,
+    /// Release open C10 client-discovery answer window entries owned by an exiting or
+    /// aborted turn (F1 scoped release). Closes ONLY the specified `call_ids` that are
+    /// still open in `answer_window`, runs the scoped C11 pass for those ids, and flushes
+    /// deferred user pushes only once `answer_window` becomes empty.
+    ReleaseAnswerWindow { call_ids: Vec<String> },
 
     /// Build a ConversationRequest ready to send to the API.
     /// Clones, prunes old tool results, repairs dangling calls, injects the memory reminder.

@@ -230,6 +230,11 @@ pub(crate) struct ChatState {
     pub(super) answer_window: BTreeSet<String>,
     /// C10 deferral FIFO: user pushes deferred while `answer_window` is open,
     /// replayed in order on window close or exit release.
+    ///
+    /// F3 (in-memory only, intentionally NOT persisted): a process kill while
+    /// `answer_window` is open loses deferred items (reminders, notifications,
+    /// `NoteInterruptedTurn`) just like any unsent in-memory message; on restart,
+    /// `ChatState::new` load repair runs C11 and restores C10/C11 invariants.
     pub(super) deferred_pushes: VecDeque<DeferredUserPush>,
     // No search-admission state lives here: the row's `supports_search_tool` flag is read straight
     // off `sampling_config` when a request is built (`actor/request_builder.rs`), so the config that

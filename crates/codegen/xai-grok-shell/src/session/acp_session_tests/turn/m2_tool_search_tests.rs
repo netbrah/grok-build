@@ -201,6 +201,11 @@ async fn select_grammar_shared_backing() {
             assert!(empty.results.is_empty(), "unknown-only select must be zero hits");
             let blank = index.search_snapshot("select:   ", 10);
             assert!(blank.results.is_empty(), "blank select must be zero hits");
+            let zero_limit = index.search_snapshot("select:shipping__lookup_eta", 0);
+            assert!(
+                zero_limit.results.is_empty(),
+                "limit == 0 must return zero hits"
+            );
 
             // Shared backing (C3): `tool_search_results` (M2 answer arm) returns identical hits.
             let m2_hits = actor.tool_search_results(
@@ -951,6 +956,167 @@ async fn c10_window_released_on_every_exit_turn_aborts() {
                     .expect("deferred push flushed after second Output");
                 assert!(out2_pos < user_pos);
             }
+        })
+        .await;
+}
+
+/// F1 + F2 shell integration test: abort turn A mid-window, start turn B with a live
+/// client discovery Call, verify that turn A's late scoped `ReleaseAnswerWindowGuard`
+/// never closes turn B's live window and that turn B's real hits survive end-to-end.
+#[tokio::test(flavor = "current_thread")]
+async fn c10_f1_shell_aborted_turn_late_release_preserves_next_turn() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let server = MockInferenceServer::start().await.expect("mock server");
+            // Turn A: commits toolu_shell_a and pauses at after_record_response.
+            server.enqueue_response(
+                "/v1/messages",
+                messages_sse_response(
+                    vec![serde_json::json!({
+                        "type": "tool_use",
+                        "id": "toolu_shell_a",
+                        "name": SEARCH_TOOL_NAME,
+                        "input": { "query": "select:shipping__lookup_eta", "max_results": 3 }
+                    })],
+                    "tool_use",
+                ),
+            );
+            // Turn B: commits toolu_shell_b, answers with shipping__lookup_eta, then finishes.
+            server.enqueue_response(
+                "/v1/messages",
+                messages_sse_response(
+                    vec![serde_json::json!({
+                        "type": "tool_use",
+                        "id": "toolu_shell_b",
+                        "name": SEARCH_TOOL_NAME,
+                        "input": { "query": "select:shipping__lookup_eta", "max_results": 3 }
+                    })],
+                    "tool_use",
+                ),
+            );
+            server.enqueue_response(
+                "/v1/messages",
+                messages_sse_response(
+                    vec![serde_json::json!({ "type": "text", "text": "Turn B done." })],
+                    "end_turn",
+                ),
+            );
+
+            let actor = configure_m2_messages_actor(&server, ToolSearchMode::Client).await;
+            actor
+                .chat_state_handle
+                .push_user_message(ConversationItem::user("turn A"));
+
+            let (ready_a_tx, ready_a_rx) = tokio::sync::oneshot::channel();
+            let (_resume_a_tx, resume_a_rx) = tokio::sync::oneshot::channel();
+            super::turn::M2_WINDOW_ABORT_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some(("after_record_response", ready_a_tx, resume_a_rx));
+            });
+            let actor_a = actor.clone();
+            let handle_a = tokio::task::spawn_local(async move {
+                let _ = actor_a
+                    .process_conversation_turn_with_recovery(
+                        "req-shell-f1-a",
+                        None,
+                        None,
+                        None,
+                        &mut length_salvage::LengthSalvage::new(None),
+                        &mut Default::default(),
+                    )
+                    .await;
+            });
+            tokio::time::timeout(Duration::from_secs(5), ready_a_rx)
+                .await
+                .expect("Turn A reaches after_record_response")
+                .expect("hook A signaled");
+
+            // Simulate cancel repair closing Turn A BEFORE Turn A's future finishes dropping.
+            actor
+                .chat_state_handle
+                .repair_dangling_after_harness_halt("user_cancel", std::collections::HashMap::new());
+            actor
+                .chat_state_handle
+                .push_user_message_and_ack(ConversationItem::user("turn B"))
+                .await;
+
+            // Start Turn B and pause it mid-window with its live Call `toolu_shell_b`.
+            let (ready_b_tx, ready_b_rx) = tokio::sync::oneshot::channel();
+            let (resume_b_tx, resume_b_rx) = tokio::sync::oneshot::channel();
+            super::turn::M2_WINDOW_ABORT_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some(("after_record_response", ready_b_tx, resume_b_rx));
+            });
+            let actor_b = actor.clone();
+            let handle_b = tokio::task::spawn_local(async move {
+                actor_b
+                    .process_conversation_turn_with_recovery(
+                        "req-shell-f1-b",
+                        None,
+                        None,
+                        None,
+                        &mut length_salvage::LengthSalvage::new(None),
+                        &mut Default::default(),
+                    )
+                    .await
+            });
+            tokio::time::timeout(Duration::from_secs(5), ready_b_rx)
+                .await
+                .expect("Turn B reaches after_record_response")
+                .expect("hook B signaled");
+
+            // Queue a deferred user push during Turn B's open window.
+            let ack_h = actor.chat_state_handle.clone();
+            let deferred_b = tokio::task::spawn_local(async move {
+                ack_h
+                    .push_user_message_and_ack(ConversationItem::user("deferred-during-shell-b"))
+                    .await
+            });
+            let _ = actor.chat_state_handle.get_conversation().await;
+            assert!(!deferred_b.is_finished(), "Turn B window is open");
+
+            // NOW abort Turn A so its `ReleaseAnswerWindowGuard` drops asynchronously while
+            // Turn B's live Call `toolu_shell_b` is in flight!
+            handle_a.abort();
+            let _ = handle_a.await;
+            let mid_conv = actor.chat_state_handle.get_conversation().await;
+            assert!(
+                !deferred_b.is_finished(),
+                "Turn A's late drop guard must NOT close Turn B's window"
+            );
+            assert!(
+                !mid_conv.iter().any(|i| i
+                    .discovery()
+                    .is_some_and(|d| d.is_client_output() && d.call_id() == Some("toolu_shell_b"))),
+                "Turn A's late drop guard must NOT zero-hit Turn B's live Call: {mid_conv:#?}"
+            );
+
+            // Resume Turn B and confirm its real hits survive and unblock deferred_b.
+            let _ = resume_b_tx.send(());
+            let outcome_b = tokio::time::timeout(Duration::from_secs(10), handle_b)
+                .await
+                .expect("Turn B finishes")
+                .expect("Turn B join ok");
+            assert!(
+                outcome_b.is_ok(),
+                "Turn B must succeed without hitting C10 backstop: {:?}",
+                outcome_b.err()
+            );
+            tokio::time::timeout(Duration::from_secs(5), deferred_b)
+                .await
+                .expect("deferred push flushed after Turn B's real answer")
+                .expect("ack ok");
+
+            let final_conv = actor.chat_state_handle.get_conversation().await;
+            let b_outputs: Vec<_> = final_conv
+                .iter()
+                .filter_map(ConversationItem::discovery)
+                .filter(|d| d.is_client_output() && d.call_id() == Some("toolu_shell_b"))
+                .collect();
+            assert_eq!(b_outputs.len(), 1);
+            assert_eq!(
+                b_outputs[0].tools().len(),
+                1,
+                "Turn B's real hit (shipping__lookup_eta) must survive"
+            );
         })
         .await;
 }

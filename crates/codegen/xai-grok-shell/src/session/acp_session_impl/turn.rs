@@ -2855,13 +2855,37 @@ impl SessionActor {
             }
         }
         let _clear_turn_span_id = ClearTurnSpanId(&self.current_turn_span_id);
-        struct ReleaseAnswerWindowGuard<'a>(&'a xai_chat_state::ChatStateHandle);
-        impl Drop for ReleaseAnswerWindowGuard<'_> {
-            fn drop(&mut self) {
-                self.0.release_answer_window();
+        struct ReleaseAnswerWindowGuard<'a> {
+            chat_state_handle: &'a xai_chat_state::ChatStateHandle,
+            opened_call_ids: Vec<String>,
+        }
+        impl ReleaseAnswerWindowGuard<'_> {
+            fn track_call_ids(&mut self, ids: impl IntoIterator<Item = String>) {
+                for id in ids {
+                    if !self.opened_call_ids.iter().any(|existing| existing == &id) {
+                        self.opened_call_ids.push(id);
+                    }
+                }
+            }
+            fn mark_answered(&mut self, call_id: &str) {
+                self.opened_call_ids.retain(|existing| existing != call_id);
             }
         }
-        let _release_answer_window = ReleaseAnswerWindowGuard(&self.chat_state_handle);
+        impl Drop for ReleaseAnswerWindowGuard<'_> {
+            fn drop(&mut self) {
+                if !self.opened_call_ids.is_empty() {
+                    // F1 scoped release: send ONLY the call_ids this turn opened and
+                    // did not yet answer so a late drop from an aborted turn can never
+                    // close a subsequent turn's live answer window.
+                    let call_ids = std::mem::take(&mut self.opened_call_ids);
+                    self.chat_state_handle.release_answer_window(call_ids);
+                }
+            }
+        }
+        let mut release_answer_window = ReleaseAnswerWindowGuard {
+            chat_state_handle: &self.chat_state_handle,
+            opened_call_ids: Vec::new(),
+        };
         let mut native_owner_guard: Option<xai_chat_state::NativeHistoryOwnerGuard> = None;
         let conv_turn_start = std::time::Instant::now();
         let conv_turn_clock = DualClock::now();
@@ -4361,6 +4385,14 @@ impl SessionActor {
                         _ => None,
                     })
                     .collect();
+            // Track the client discovery call_ids BEFORE committing them so even an abort
+            // mid-`record_response_items` releases ONLY this turn's opened ids (F1).
+            release_answer_window.track_call_ids(
+                pending_discovery_calls
+                    .iter()
+                    .filter(|(kind, ..)| *kind == ToolSearchKind::Call)
+                    .map(|(_, call_id, ..)| call_id.clone()),
+            );
             let record_response_span = xai_grok_telemetry::region::Region::from_span(
                 tracing::info_span!("turn.record_response", item_count = response_item_count),
             );
@@ -4469,6 +4501,7 @@ impl SessionActor {
                 // Harness-authored definitions are not included in provider token usage.
                 self.chat_state_handle
                     .push_unreported_model_output(ConversationItem::Discovery { item: answer });
+                release_answer_window.mark_answered(call_id);
                 answered_discovery_call_ids.insert(call_id.clone());
                 answered_any = true;
                 self.send_tool_search_close(call_id, acp::ToolCallStatus::Completed, raw_output)

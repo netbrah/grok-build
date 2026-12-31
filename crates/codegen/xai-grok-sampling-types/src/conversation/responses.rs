@@ -535,8 +535,7 @@ impl From<&ConversationRequest> for rs::CreateResponse {
                     || (response.previous_response_id.is_none()
                         && response.conversation.is_none()
                         && response.store != Some(true)
-                        && discovery.id().is_none()
-                        && super::projection::client_discovery_complete_adj(&req.items, idx))
+                        && super::projection::client_discovery_complete_adj_idless(&req.items, idx))
             }),
             "C9 violation: cross-family M2 client discovery item reached Responses body without C8 keep conditions"
         );

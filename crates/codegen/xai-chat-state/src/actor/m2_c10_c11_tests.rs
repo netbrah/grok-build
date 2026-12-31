@@ -497,7 +497,7 @@ async fn c10_window_released_on_every_exit() {
         handle.push_model_output(m2_call("toolu_rel_drop"));
         handle.push_assistant_response(ConversationItem::assistant(""));
         handle.push_user_message(ConversationItem::user("after-drop"));
-        handle.release_answer_window();
+        handle.release_answer_window(vec!["toolu_rel_drop".to_owned()]);
         let conv = handle.get_conversation().await;
         assert_eq!(conv.len(), 5, "U, C, A, O, after-drop: {conv:#?}");
         assert!(matches!(&conv[3], ConversationItem::Discovery { item } if item.is_client_output()));
@@ -615,4 +615,187 @@ async fn c10_control_commands_not_deferred() {
         .await
         .expect("deferred push acks on close")
         .expect("ack ok");
+}
+
+/// F1 (formal r3b, REQUIRED): abort turn A, start turn B with a live client Call, deliver
+/// turn A's late `ReleaseAnswerWindow { call_ids: [call_A] }`, and assert that turn B's
+/// window stays open (deferred pushes remain held) and turn B's real hits survive.
+#[tokio::test]
+async fn c10_f1_late_release_from_aborted_turn_preserves_next_turns_live_window() {
+    let (handle, _events, _token) = spawn_actor(
+        vec![ConversationItem::user("turn A prompt")],
+        m2_messages_config(ToolSearchMode::Client),
+    );
+    // Turn A commits a client discovery Call, then is cancelled via cancel repair
+    // (before Turn A's aborted future drops asynchronously).
+    handle.push_model_output(m2_call("toolu_turn_a"));
+    handle.push_assistant_response(ConversationItem::assistant(""));
+    handle.repair_dangling_after_harness_halt("user_cancel", HashMap::new());
+
+    // Turn B starts, commits its own live client discovery Call, and a user push arrives mid-window.
+    handle
+        .push_user_message_and_ack(ConversationItem::user("turn B prompt"))
+        .await;
+    handle.push_model_output(m2_call("toolu_turn_b"));
+    handle.push_assistant_response(ConversationItem::assistant(""));
+
+    let ack_h = handle.clone();
+    let deferred_b = tokio::spawn(async move {
+        ack_h
+            .push_user_message_and_ack(ConversationItem::user("deferred-during-turn-b"))
+            .await
+    });
+    let _ = handle.get_conversation().await;
+    assert!(
+        !deferred_b.is_finished(),
+        "user push must be deferred while Turn B's window is open"
+    );
+
+    // Turn A's aborted future finally drops and sends its late scoped ReleaseAnswerWindow.
+    handle.release_answer_window(vec!["toolu_turn_a".to_owned()]);
+    let mid_conv = handle.get_conversation().await;
+    assert!(
+        !deferred_b.is_finished(),
+        "Turn A's late ReleaseAnswerWindow must NOT flush Turn B's deferred push"
+    );
+    assert!(
+        !mid_conv.iter().any(|i| i
+            .discovery()
+            .is_some_and(|d| d.is_client_output() && d.call_id() == Some("toolu_turn_b"))),
+        "Turn A's late ReleaseAnswerWindow must NOT insert a zero-hit Output for Turn B: {mid_conv:#?}"
+    );
+
+    // Turn B's answer arm now pushes its real hits; they must survive and unblock deferred_b.
+    handle.push_unreported_model_output(m2_output("toolu_turn_b", &["lookup_shipping_eta"]));
+    tokio::time::timeout(Duration::from_secs(2), deferred_b)
+        .await
+        .expect("Turn B's real answer Output closes Turn B's window and flushes deferred push")
+        .expect("ack ok");
+
+    let final_conv = handle.get_conversation().await;
+    let b_outputs: Vec<_> = final_conv
+        .iter()
+        .filter_map(ConversationItem::discovery)
+        .filter(|d| d.is_client_output() && d.call_id() == Some("toolu_turn_b"))
+        .collect();
+    assert_eq!(b_outputs.len(), 1, "exactly one Output for Turn B");
+    assert_eq!(
+        b_outputs[0].tools().len(),
+        1,
+        "Turn B's real hits must survive Turn A's late ReleaseAnswerWindow"
+    );
+    let out_pos = final_conv
+        .iter()
+        .position(|i| {
+            i.discovery()
+                .is_some_and(|d| d.is_client_output() && d.call_id() == Some("toolu_turn_b"))
+        })
+        .expect("Turn B Output present");
+    let def_pos = final_conv
+        .iter()
+        .position(|i| {
+            matches!(i, ConversationItem::User(u) if user_text(u) == "deferred-during-turn-b")
+        })
+        .expect("deferred push flushed");
+    assert!(
+        out_pos < def_pos,
+        "Turn B's real Output must land before the flushed deferred push"
+    );
+}
+
+/// F1 (formal r3b): a dropped turn releases its window via `ReleaseAnswerWindow { call_ids }`,
+/// so the next turn's acked prompt push never hangs (guarded with a timeout).
+#[tokio::test]
+async fn c10_f1_dropped_turn_releases_window_so_next_prompt_does_not_hang() {
+    let (handle, _events, _token) = spawn_actor(
+        vec![ConversationItem::user("turn 1")],
+        m2_messages_config(ToolSearchMode::Client),
+    );
+    handle.push_model_output(m2_call("toolu_dropped_turn"));
+    handle.push_assistant_response(ConversationItem::assistant(""));
+
+    // Next turn's acked prompt push arrives while the window is open.
+    let next_h = handle.clone();
+    let next_prompt = tokio::spawn(async move {
+        next_h
+            .push_user_message_and_ack(ConversationItem::user("turn 2 prompt"))
+            .await
+    });
+    let _ = handle.get_conversation().await;
+    assert!(
+        !next_prompt.is_finished(),
+        "next prompt waits while dropped turn's window is still open"
+    );
+
+    // Dropped turn's drop guard fires scoped ReleaseAnswerWindow.
+    handle.release_answer_window(vec!["toolu_dropped_turn".to_owned()]);
+    tokio::time::timeout(Duration::from_secs(2), next_prompt)
+        .await
+        .expect("dropped turn release must unblock next turn's acked prompt without hanging")
+        .expect("ack ok");
+
+    let conv = handle.get_conversation().await;
+    let out_pos = conv
+        .iter()
+        .position(|i| {
+            i.discovery()
+                .is_some_and(|d| d.is_client_output() && d.call_id() == Some("toolu_dropped_turn"))
+        })
+        .expect("C11 zero-hit Output inserted");
+    let next_pos = conv
+        .iter()
+        .position(|i| matches!(i, ConversationItem::User(u) if user_text(u) == "turn 2 prompt"))
+        .expect("turn 2 prompt flushed");
+    assert!(out_pos < next_pos);
+}
+
+/// C11 batch integrity: `[Call, User]` in a single user-messages batch still repairs the
+/// dangling Call before the User item, while `[Call, Output]` stays paired without a spurious
+/// zero-hit Output.
+#[tokio::test]
+async fn c11_user_messages_batch_repairs_intra_batch_call_before_user() {
+    let (handle, _events, _token) = spawn_actor(
+        vec![ConversationItem::user("seed")],
+        m2_messages_config(ToolSearchMode::Client),
+    );
+    // Paired batch [Call, Output] must NOT get a spurious zero-hit inserted between them.
+    handle
+        .push_user_messages_batch_and_ack(vec![
+            m2_call("toolu_batch_pair"),
+            m2_output("toolu_batch_pair", &["lookup_shipping_eta"]),
+        ])
+        .await;
+    let conv = handle.get_conversation().await;
+    let pair_outputs: Vec<_> = conv
+        .iter()
+        .filter_map(ConversationItem::discovery)
+        .filter(|d| d.is_client_output() && d.call_id() == Some("toolu_batch_pair"))
+        .collect();
+    assert_eq!(pair_outputs.len(), 1);
+    assert_eq!(pair_outputs[0].tools().len(), 1);
+
+    // Unpaired intra-batch [Call, User] MUST repair the Call before the User item lands.
+    handle
+        .push_user_messages_batch_and_ack(vec![
+            m2_call("toolu_batch_dangling"),
+            ConversationItem::user("after-dangling"),
+        ])
+        .await;
+    let conv = handle.get_conversation().await;
+    let out_pos = conv
+        .iter()
+        .position(|i| {
+            i.discovery().is_some_and(|d| {
+                d.is_client_output() && d.call_id() == Some("toolu_batch_dangling")
+            })
+        })
+        .expect("intra-batch dangling Call must be repaired before User item");
+    let user_pos = conv
+        .iter()
+        .position(|i| matches!(i, ConversationItem::User(u) if user_text(u) == "after-dangling"))
+        .expect("User item present");
+    assert!(
+        out_pos < user_pos,
+        "repaired zero-hit Output must precede the trailing User item in the batch"
+    );
 }
