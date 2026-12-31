@@ -216,6 +216,9 @@ pub fn conversation_to_chat_messages(items: Vec<ConversationItem>) -> Vec<ChatRe
     for item in items {
         match item {
             ConversationItem::Reasoning(r) => {
+                if r.redacted_thinking.is_some() {
+                    continue;
+                }
                 let text = reasoning_item_text(&r);
                 if !text.is_empty() {
                     pending_reasoning.push(text);

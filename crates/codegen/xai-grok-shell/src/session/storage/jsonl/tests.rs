@@ -3016,3 +3016,59 @@ fn chat_history_parse_counts_dropped_discovery_lines() {
     assert_eq!(healthy.dropped_discovery_lines, 0);
     assert_eq!(healthy.skipped_lines, 0);
 }
+
+#[test]
+fn redacted_thinking_chat_history_resume() {
+    let redacted_line = r#"{"type":"reasoning","id":"","summary":[],"redacted_thinking":"opaque-resume-data"}"#;
+    let legacy_line = r#"{"type":"reasoning","id":"","summary":[{"type":"summary_text","text":"legacy thought"}],"encrypted_content":"sig-legacy"}"#;
+
+    let raw_bytes = format!("{redacted_line}\n{legacy_line}\n");
+    let parsed = parse_chat_history_lines(raw_bytes.as_bytes(), CHAT_FORMAT_VERSION);
+    assert_eq!(parsed.skipped_lines, 0);
+    assert_eq!(parsed.items.len(), 2);
+
+    let ConversationItem::Reasoning(parsed_redacted) = &parsed.items[0] else {
+        panic!("expected Reasoning item for redacted line");
+    };
+    assert!(parsed_redacted.summary.is_empty());
+    assert_eq!(parsed_redacted.encrypted_content, None);
+    assert_eq!(
+        parsed_redacted.redacted_thinking.as_deref(),
+        Some("opaque-resume-data"),
+        "redacted_thinking field and data must survive parse_chat_history_lines"
+    );
+
+    let ConversationItem::Reasoning(parsed_legacy) = &parsed.items[1] else {
+        panic!("expected Reasoning item for legacy line");
+    };
+    assert_eq!(
+        parsed_legacy.redacted_thinking, None,
+        "legacy reasoning line must load with redacted_thinking: None"
+    );
+
+    let reserialized_legacy_str =
+        serde_json::to_string(&parsed.items[1]).expect("serialize legacy item");
+    assert_eq!(
+        reserialized_legacy_str, legacy_line,
+        "legacy reasoning line must re-serialize byte-identical"
+    );
+    let expected_legacy_val: serde_json::Value = serde_json::from_str(legacy_line).unwrap();
+
+    // Also verify load_chat_history_from_dir round-trip on disk.
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join("chat_history.jsonl"), raw_bytes.as_bytes())
+        .expect("write chat_history.jsonl");
+    let adapter = JsonlStorageAdapter::with_explicit_session_dir(dir.path().to_path_buf());
+    let loaded = adapter
+        .load_chat_history_from_dir(dir.path())
+        .expect("load_chat_history_from_dir");
+    assert_eq!(loaded.len(), 2);
+    assert_eq!(
+        serde_json::to_value(&loaded[0]).unwrap()["redacted_thinking"],
+        serde_json::json!("opaque-resume-data")
+    );
+    assert_eq!(
+        serde_json::to_value(&loaded[1]).unwrap(),
+        expected_legacy_val
+    );
+}

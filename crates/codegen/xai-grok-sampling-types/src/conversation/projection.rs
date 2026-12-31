@@ -512,14 +512,19 @@ fn project_reasoning(
     // (target row pin x item mint tag); Retain / RetainOptimistic keep it,
     // Strip (and every non-AZ -> AZ tier) removes it (the .71 behavior),
     // except Google-to-Google same-backend Interactions switches (`V03`/`V07`).
-    let encrypted_content = if keep_interactions_cross_model_sig
+    let keep_ciphertext = keep_interactions_cross_model_sig
         || (keep_original_id
             && matches!(
                 enc_affinity_gate(target_pin, r.mint_tag.as_deref()),
                 EncAffinityVerdict::Retain | EncAffinityVerdict::RetainOptimistic
-            ))
-    {
+            ));
+    let encrypted_content = if keep_ciphertext {
         r.item.encrypted_content.clone()
+    } else {
+        None
+    };
+    let redacted_thinking = if keep_ciphertext {
+        r.redacted_thinking.clone()
     } else {
         None
     };
@@ -539,6 +544,7 @@ fn project_reasoning(
         },
         mint_tag: r.mint_tag.clone(),
         source_backend,
+        redacted_thinking,
     }
 }
 

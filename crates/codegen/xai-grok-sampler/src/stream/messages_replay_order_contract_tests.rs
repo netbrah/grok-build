@@ -105,6 +105,13 @@ fn signed_alphabet() -> Vec<Kind> {
     ]
 }
 
+// Every kind except OmittedThinking (F-D, out of scope for the redacted fix).
+fn redacted_alphabet() -> Vec<Kind> {
+    let mut kinds = signed_alphabet();
+    kinds.push(Kind::RedactedThinking);
+    kinds
+}
+
 fn all_alphabet() -> Vec<Kind> {
     let mut kinds = signed_alphabet();
     kinds.extend([Kind::RedactedThinking, Kind::OmittedThinking]);
@@ -242,7 +249,19 @@ async fn encoded_replay(
     provider: &[Value],
     wire_frames: &[Value],
     chunk_bytes: usize,
+    request: ConversationRequest,
+) -> Value {
+    encoded_replay_with_tail(provider, wire_frames, chunk_bytes, request, Vec::new()).await
+}
+
+// Same as encoded_replay, with items appended after the tool results; a later
+// assistant answer plus a new user turn makes the streamed response an older message.
+async fn encoded_replay_with_tail(
+    provider: &[Value],
+    wire_frames: &[Value],
+    chunk_bytes: usize,
     mut request: ConversationRequest,
+    tail: Vec<ConversationItem>,
 ) -> Value {
     let mut sse = String::new();
     for frame in wire_frames {
@@ -300,6 +319,7 @@ async fn encoded_replay(
             ));
         }
     }
+    items.extend(tail);
     request.items = items;
     assert!(
         request.native_history.is_none() && request.native_bound_preparation.is_none(),
@@ -340,12 +360,33 @@ fn replayed_content(body: &Value) -> Vec<Value> {
 }
 
 async fn replay(case: &Case) -> (Vec<Value>, Vec<Value>) {
+    replay_at(case, Position::Latest).await
+}
+
+/// Where the streamed response sits in the replayed request.
+#[derive(Clone, Copy, Debug)]
+enum Position {
+    /// The latest assistant message (the next tool_result request).
+    Latest,
+    /// An older assistant message: a later answer and a new user turn follow it.
+    Older,
+}
+
+async fn replay_at(case: &Case, position: Position) -> (Vec<Value>, Vec<Value>) {
     let provider = provider_content(case);
-    let body = encoded_replay(
+    let tail = match position {
+        Position::Latest => Vec::new(),
+        Position::Older => vec![
+            ConversationItem::assistant("later-turn answer"),
+            ConversationItem::user("later-turn question"),
+        ],
+    };
+    let body = encoded_replay_with_tail(
         &provider,
         &wire_events(&provider, case.deltas),
         case.chunk_bytes,
         contract_request(&provider),
+        tail,
     )
     .await;
     (provider, replayed_content(&body))
@@ -400,6 +441,16 @@ fn runtime() -> tokio::runtime::Runtime {
 }
 
 fn check_generated(property: Property, alphabet: Vec<Kind>, captured: bool, canonical: bool) {
+    check_generated_at(property, alphabet, captured, canonical, &[Position::Latest]);
+}
+
+fn check_generated_at(
+    property: Property,
+    alphabet: Vec<Kind>,
+    captured: bool,
+    canonical: bool,
+    positions: &[Position],
+) {
     let strategy =
         case_strategy(alphabet, captured).prop_filter("canonical text control", move |case| {
             if !canonical {
@@ -435,17 +486,20 @@ fn check_generated(property: Property, alphabet: Vec<Kind>, captured: bool, cano
     );
     let rt = runtime();
     let outcome = runner.run(&strategy, |case| {
-        let (provider, replayed) = rt.block_on(replay(&case));
-        let expected = project(&d2_oracle(&provider), property);
-        let observed = project(&replayed, property);
-        prop_assert_eq!(
-            &observed,
-            &expected,
-            "PROPERTY_COUNTEREXAMPLE {:?}: provider={} replay={}",
-            property,
-            serde_json::to_string(&provider).unwrap(),
-            serde_json::to_string(&replayed).unwrap()
-        );
+        for &position in positions {
+            let (provider, replayed) = rt.block_on(replay_at(&case, position));
+            let expected = project(&d2_oracle(&provider), property);
+            let observed = project(&replayed, property);
+            prop_assert_eq!(
+                &observed,
+                &expected,
+                "PROPERTY_COUNTEREXAMPLE {:?} {:?}: provider={} replay={}",
+                property,
+                position,
+                serde_json::to_string(&provider).unwrap(),
+                serde_json::to_string(&replayed).unwrap()
+            );
+        }
         Ok(())
     });
     if let Err(counterexample) = outcome {
@@ -657,7 +711,53 @@ fn p3_canonical_order() {
 }
 
 #[test]
-#[ignore = "F-A/F-D: protected redacted or omitted thinking is dropped; run the verify skill"]
+fn p1_redacted_thinking_blocks() {
+    check_generated_at(
+        Property::P1,
+        redacted_alphabet(),
+        false,
+        false,
+        &[Position::Latest, Position::Older],
+    );
+}
+
+#[test]
+fn p1_redacted_thinking_exhaustive() {
+    let rt = runtime();
+    let (mut shapes_seen, mut with_redacted, mut checked) = (0usize, 0usize, 0usize);
+    shapes(&redacted_alphabet(), 4, |kinds| {
+        shapes_seen += 1;
+        with_redacted += usize::from(kinds.contains(&Kind::RedactedThinking));
+        for deltas in [false, true] {
+            for position in [Position::Latest, Position::Older] {
+                let case = Case {
+                    kinds: kinds.clone(),
+                    payload: "".into(),
+                    deltas,
+                    chunk_bytes: 11,
+                };
+                let (provider, replayed) = rt.block_on(replay_at(&case, position));
+                assert_eq!(
+                    project(&replayed, Property::P1),
+                    project(&d2_oracle(&provider), Property::P1),
+                    "PROPERTY_COUNTEREXAMPLE P1 {position:?}: {case:?}"
+                );
+                checked += 1;
+            }
+        }
+    });
+    println!(
+        "EXHAUSTIVE_REDACTED_P1 alphabet={:?} max_prefix=4 shapes={shapes_seen} with_redacted={with_redacted} checked={checked} feeds=2 positions=[Latest, Older]",
+        redacted_alphabet()
+    );
+    assert!(
+        with_redacted > 0,
+        "the bounded run must contain redacted shapes"
+    );
+}
+
+#[test]
+#[ignore = "F-D: signature-only (omitted) thinking is dropped; out of scope for the redacted_thinking fix (see p1_omitted_thinking). Redacted coverage: p1_redacted_thinking_blocks"]
 fn p1_all_protected_blocks() {
     check_generated(Property::P1, all_alphabet(), false, false);
 }

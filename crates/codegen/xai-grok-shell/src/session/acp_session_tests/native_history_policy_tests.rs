@@ -4013,10 +4013,12 @@ async fn r18_reasoning_observation(shape: R18ReasoningShape) {
             continue;
         }
         reasoning_sources += 1;
-        let retained = raw["type"] == "thinking"
+        let retained = (raw["type"] == "thinking"
             && ["thinking", "signature"]
                 .iter()
-                .any(|field| raw[*field].as_str().is_some_and(|value| !value.is_empty()));
+                .any(|field| raw[*field].as_str().is_some_and(|value| !value.is_empty())))
+            || (raw["type"] == "redacted_thinking"
+                && raw["data"].as_str().is_some_and(|value| !value.is_empty()));
         let coordinate = &block["coordinates"];
         let views: Vec<_> = active["view_links"]
             .as_array()
@@ -4043,24 +4045,30 @@ async fn r18_reasoning_observation(shape: R18ReasoningShape) {
             let ConversationItem::Reasoning(reasoning) = item else {
                 panic!("committed thinking source must link to reasoning");
             };
-            let expected_summary = if raw["thinking"]
-                .as_str()
-                .is_some_and(|text| !text.is_empty())
-            {
-                json!([{"type":"summary_text","text":raw["thinking"]}])
+            if raw["type"] == "redacted_thinking" {
+                assert!(reasoning.summary.is_empty());
+                assert_eq!(reasoning.encrypted_content, None);
+                assert_eq!(reasoning.redacted_thinking.as_deref(), raw["data"].as_str());
             } else {
-                json!([])
-            };
-            assert_eq!(
-                serde_json::to_value(&reasoning.summary).unwrap(),
-                expected_summary
-            );
-            assert_eq!(
-                reasoning.encrypted_content.as_deref(),
-                raw["signature"]
+                let expected_summary = if raw["thinking"]
                     .as_str()
-                    .filter(|signature| !signature.is_empty())
-            );
+                    .is_some_and(|text| !text.is_empty())
+                {
+                    json!([{"type":"summary_text","text":raw["thinking"]}])
+                } else {
+                    json!([])
+                };
+                assert_eq!(
+                    serde_json::to_value(&reasoning.summary).unwrap(),
+                    expected_summary
+                );
+                assert_eq!(
+                    reasoning.encrypted_content.as_deref(),
+                    raw["signature"]
+                        .as_str()
+                        .filter(|signature| !signature.is_empty())
+                );
+            }
         } else {
             assert!(
                 views.is_empty(),
@@ -4080,10 +4088,11 @@ async fn r18_reasoning_observation(shape: R18ReasoningShape) {
     );
     assert_eq!(
         linked_reasoning,
-        2 * usize::from(matches!(
-            shape,
-            R18ReasoningShape::Discarded | R18ReasoningShape::CloseOrder
-        ))
+        match shape {
+            R18ReasoningShape::Discarded | R18ReasoningShape::CloseOrder => 2,
+            R18ReasoningShape::Redacted => 1,
+            R18ReasoningShape::Empty => 0,
+        }
     );
     assert_eq!(server.messages_request_count(), 1);
 }
@@ -4101,6 +4110,104 @@ fn native_history_inert_reasoning_is_source_only() {
                 for shape in [R18ReasoningShape::Redacted, R18ReasoningShape::Empty] {
                     r18_reasoning_observation(shape).await;
                 }
+            });
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn native_history_redacted_replayed_next_request() {
+    std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            tokio::task::LocalSet::new().block_on(&runtime, async {
+                let first_frames = vec![
+                    json!({"type":"message_start","message":{
+                        "id":"msg_redacted_turn1","type":"message","role":"assistant","model":"test",
+                        "content":[],"stop_reason":null,"usage":{"input_tokens":11,"output_tokens":0,
+                            "cache_read_input_tokens":4,"cache_creation_input_tokens":0,
+                            "cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0}}
+                    }}),
+                    json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"step one","signature":"sig-one"}}),
+                    json!({"type":"content_block_stop","index":0}),
+                    json!({"type":"content_block_start","index":1,"content_block":{"type":"redacted_thinking","data":"opaque-native-replay"}}),
+                    json!({"type":"content_block_stop","index":1}),
+                    json!({"type":"content_block_start","index":2,"content_block":{
+                        "type":"tool_use","id":"toolu_redacted_native","name":"todo_write","input":{
+                            "merge":false,"todos":[{"id":"redacted-1","content":"check replay","status":"completed"}]}
+                    }}),
+                    json!({"type":"content_block_stop","index":2}),
+                    json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{
+                        "input_tokens":11,"output_tokens":7,"thinking_tokens":2,"cache_read_input_tokens":4}}
+                    ),
+                    json!({"type":"message_stop"}),
+                ];
+                let server = MockInferenceServer::start().await.unwrap();
+                server.enqueue_response("/v1/messages", native_history_script(first_frames));
+                server.enqueue_response(
+                    "/v1/messages",
+                    native_history_script(native_history_frames()),
+                );
+                let session = NativeHistorySession::new(&server).await;
+                *session.actor.agent.borrow_mut() = test_grok_build_agent_with_todo().await;
+                session
+                    .actor
+                    .workspace_ops
+                    .bind_local_session(
+                        &session.actor.session_id_string(),
+                        session.actor.tool_context.cwd.as_path().to_path_buf(),
+                        session.actor.tool_context.hunk_tracker_handle.clone(),
+                        session.actor.agent.borrow().tool_bridge().toolset(),
+                        None,
+                    )
+                    .unwrap();
+                let outcome = r17_run_primary_turn(&session, "redacted-native-replay").await;
+                assert!(
+                    matches!(outcome, TurnOutcome::Completed { ref tools_called, .. } if tools_called == &["todo_write"]),
+                    "expected completed tool turn"
+                );
+                r14_flush_native_session(&session).await;
+                assert_eq!(server.messages_request_count(), 2);
+                let second_body = server.requests().last().unwrap().body.clone().unwrap();
+                let messages = second_body["messages"].as_array().unwrap();
+                let assistant = messages
+                    .iter()
+                    .find(|m| m["role"] == "assistant")
+                    .expect("second request must replay the assistant turn");
+                let blocks: Vec<Value> = assistant["content"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|b| {
+                        let mut b = b.clone();
+                        if let Some(obj) = b.as_object_mut() {
+                            obj.remove("cache_control");
+                        }
+                        b
+                    })
+                    .collect();
+                let thinking_pos = blocks
+                    .iter()
+                    .position(|b| b["type"] == "thinking" && b["signature"] == "sig-one")
+                    .expect("thinking block must be present");
+                let redacted_pos = blocks
+                    .iter()
+                    .position(|b| b["type"] == "redacted_thinking" && b["data"] == "opaque-native-replay")
+                    .expect("redacted_thinking block must be replayed in next request body");
+                let tool_use_pos = blocks
+                    .iter()
+                    .position(|b| b["type"] == "tool_use" && b["id"] == "toolu_redacted_native")
+                    .expect("tool_use block must be present");
+                assert!(
+                    thinking_pos < redacted_pos && redacted_pos < tool_use_pos,
+                    "redacted_thinking must remain in place between thinking and tool_use: {blocks:?}"
+                );
             });
         })
         .unwrap()

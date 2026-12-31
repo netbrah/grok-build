@@ -823,6 +823,7 @@ pub fn stream_interactions<'a>(
                             },
                             mint_tag: None,
                             source_backend: Some(ApiBackend::Interactions),
+                            redacted_thinking: None,
                         }));
                     }
                 }
@@ -865,6 +866,7 @@ pub fn stream_interactions<'a>(
                             },
                             mint_tag: None,
                             source_backend: Some(ApiBackend::Interactions),
+                            redacted_thinking: None,
                         }));
                     }
                     if name

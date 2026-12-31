@@ -9683,3 +9683,151 @@ fn regex_legacy_query_only_summary_is_preserved() {
     assert_eq!(item.text_summary(), "[tool_search] \"kinds\"");
     assert_eq!(item.raw(), &raw);
 }
+
+#[test]
+fn model_bound_strip_drops_redacted_with_reasoning() {
+    let redacted_carrier: ConversationItem = serde_json::from_value(serde_json::json!({
+        "type": "reasoning",
+        "id": "",
+        "summary": [],
+        "redacted_thinking": "opaque-model-bound"
+    }))
+    .expect("deserialize redacted carrier");
+    let signed_reasoning: ConversationItem = serde_json::from_value(serde_json::json!({
+        "type": "reasoning",
+        "id": "",
+        "summary": [{"type": "summary_text", "text": "signed thought"}],
+        "encrypted_content": "sig-model-bound"
+    }))
+    .expect("deserialize signed reasoning");
+
+    let mut items = vec![
+        ConversationItem::user("q1"),
+        signed_reasoning,
+        redacted_carrier,
+        ConversationItem::assistant_with_model("a1", "claude-sonnet-4-6"),
+        ConversationItem::user("q2"),
+    ];
+    let dropped = super::drop_model_bound_items(&mut items);
+    assert_eq!(dropped, 2, "both signed reasoning and redacted carrier must drop");
+    assert!(
+        !items.iter().any(|item| matches!(item, ConversationItem::Reasoning(_))),
+        "no Reasoning items remain after drop_model_bound_items"
+    );
+    assert_eq!(items.len(), 3);
+}
+
+#[test]
+fn redacted_thinking_respects_r8_thinking_cut_and_empty_guard() {
+    let make_redacted = |data: &str| -> ConversationItem {
+        serde_json::from_value(serde_json::json!({
+            "type": "reasoning",
+            "id": "",
+            "summary": [],
+            "redacted_thinking": data
+        }))
+        .expect("deserialize redacted carrier")
+    };
+    let assistant_blocks = |req: &ConversationRequest| -> Vec<serde_json::Value> {
+        let built = build_messages_request(req);
+        let body = serde_json::to_value(&built).expect("serialize MessagesRequest");
+        body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["role"] == "assistant")
+            .flat_map(|m| m["content"].as_array().unwrap().clone())
+            .collect()
+    };
+
+    // R8: foreign non-Claude owner is suppressed on a Claude request.
+    let foreign_req = ConversationRequest {
+        model: Some("claude-sonnet-4-6".into()),
+        items: vec![
+            ConversationItem::user("q1"),
+            make_redacted("opaque-foreign"),
+            ConversationItem::assistant_with_model("a1", "gpt-5.4"),
+            ConversationItem::user("q2"),
+        ],
+        ..Default::default()
+    };
+    assert!(
+        !assistant_blocks(&foreign_req)
+            .iter()
+            .any(|b| b["type"] == "redacted_thinking"),
+        "R8 must suppress redacted_thinking owned by a foreign non-Claude model"
+    );
+
+    // R8: ownerless (model_id: None) redacted carrier fails closed on a named model request.
+    let ownerless_req = ConversationRequest {
+        model: Some("claude-sonnet-4-6".into()),
+        items: vec![
+            ConversationItem::user("q1"),
+            make_redacted("opaque-ownerless"),
+            ConversationItem::assistant("a1"),
+            ConversationItem::user("q2"),
+        ],
+        ..Default::default()
+    };
+    assert!(
+        !assistant_blocks(&ownerless_req)
+            .iter()
+            .any(|b| b["type"] == "redacted_thinking"),
+        "R8 must fail closed on ownerless redacted_thinking when request model is set"
+    );
+
+    // R8: sibling Claude model (Vertex boundary) is permitted on a Claude request.
+    let cross_claude_req = ConversationRequest {
+        model: Some("claude-sonnet-4-6".into()),
+        items: vec![
+            ConversationItem::user("q1"),
+            make_redacted("opaque-cross-claude"),
+            ConversationItem::assistant_with_model("a1", "claude-opus-4-6"),
+            ConversationItem::user("q2"),
+        ],
+        ..Default::default()
+    };
+    assert!(
+        assistant_blocks(&cross_claude_req)
+            .iter()
+            .any(|b| b["type"] == "redacted_thinking" && b["data"] == "opaque-cross-claude"),
+        "R8 must permit cross-Claude redacted_thinking on a Claude request"
+    );
+
+    // Positional thinking cut suppresses redacted_thinking inside the cut window.
+    let cut_req = ConversationRequest {
+        model: Some("claude-sonnet-4-6".into()),
+        thinking_cut_after_item: Some(0),
+        items: vec![
+            ConversationItem::user("q1"),
+            make_redacted("opaque-cut"),
+            ConversationItem::assistant_with_model("a1", "claude-sonnet-4-6"),
+            ConversationItem::user("q2"),
+        ],
+        ..Default::default()
+    };
+    assert!(
+        !assistant_blocks(&cut_req)
+            .iter()
+            .any(|b| b["type"] == "redacted_thinking"),
+        "thinking_cut_after_item must suppress redacted_thinking inside the cut window"
+    );
+
+    // Empty redacted_thinking loaded from storage emits no block.
+    let empty_req = ConversationRequest {
+        model: Some("claude-sonnet-4-6".into()),
+        items: vec![
+            ConversationItem::user("q1"),
+            make_redacted(""),
+            ConversationItem::assistant_with_model("a1", "claude-sonnet-4-6"),
+            ConversationItem::user("q2"),
+        ],
+        ..Default::default()
+    };
+    assert!(
+        !assistant_blocks(&empty_req)
+            .iter()
+            .any(|b| b["type"] == "redacted_thinking"),
+        "empty redacted_thinking must not emit a content block"
+    );
+}

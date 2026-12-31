@@ -624,6 +624,9 @@ pub(super) fn conversation_item_to_input_items(item: &ConversationItem) -> Vec<r
             })]
         }
         ConversationItem::Reasoning(r) => {
+            if r.redacted_thinking.is_some() {
+                return vec![];
+            }
             // `status` is output-only and rejected on input.
             let mut r = r.clone();
             r.status = None;
@@ -1559,5 +1562,162 @@ mod member_wire_name_tests {
             namespace: None,
         };
         assert_eq!(member_wire_name(&spec), "bar");
+    }
+
+    #[test]
+    fn responses_builder_skips_redacted_carrier() {
+        let redacted_carrier: ConversationItem = serde_json::from_value(serde_json::json!({
+            "type": "reasoning",
+            "id": "",
+            "summary": [],
+            "redacted_thinking": "opaque-responses-skip"
+        }))
+        .expect("deserialize redacted carrier");
+
+        let req = ConversationRequest {
+            model: Some("gpt-5.4".into()),
+            items: vec![
+                ConversationItem::user("q1"),
+                redacted_carrier,
+                ConversationItem::assistant_with_model("a1", "claude-sonnet-4-6"),
+                ConversationItem::user("q2"),
+            ],
+            ..Default::default()
+        };
+        let built = rs::CreateResponse::from(&req);
+        let rs::InputParam::Items(input_items) = &built.input else {
+            panic!("expected InputParam::Items");
+        };
+        assert!(
+            !input_items
+                .iter()
+                .any(|item| matches!(item, rs::InputItem::Item(rs::Item::Reasoning(_)))),
+            "Responses builder must not emit any reasoning input item for a redacted carrier: {input_items:?}"
+        );
+        let wire = serde_json::to_string(&built).expect("serialize responses request");
+        assert!(
+            !wire.contains("opaque-responses-skip"),
+            "redacted payload must not appear on the Responses wire: {wire}"
+        );
+    }
+
+    #[test]
+    fn non_messages_builders_skip_redacted_carrier() {
+        let redacted_carrier: ConversationItem = serde_json::from_value(serde_json::json!({
+            "type": "reasoning",
+            "id": "",
+            "summary": [],
+            "redacted_thinking": "opaque-non-messages-skip"
+        }))
+        .expect("deserialize redacted carrier");
+
+        let assistant_with_tool = AssistantItem {
+            content: "calling tool".into(),
+            tool_calls: vec![ToolCall {
+                namespace: None,
+                id: "call_1".into(),
+                name: "probe".into(),
+                arguments: "{}".into(),
+            }],
+            model_id: Some("claude-sonnet-4-6".into()),
+            model_fingerprint: None,
+            reasoning_effort: None,
+        };
+
+        let items_without = vec![
+            ConversationItem::user("q1"),
+            ConversationItem::Assistant(assistant_with_tool.clone()),
+            ConversationItem::tool_result("call_1", "ok"),
+            ConversationItem::user("q2"),
+        ];
+        let items_with = vec![
+            ConversationItem::user("q1"),
+            redacted_carrier.clone(),
+            ConversationItem::Assistant(assistant_with_tool),
+            ConversationItem::tool_result("call_1", "ok"),
+            ConversationItem::user("q2"),
+        ];
+
+        // Chat completions: byte-identical with vs without redacted carrier.
+        let chat_with = serde_json::to_string(
+            &super::super::chat_completions::conversation_to_chat_messages(items_with.clone()),
+        )
+        .expect("serialize chat completions with carrier");
+        let chat_without = serde_json::to_string(
+            &super::super::chat_completions::conversation_to_chat_messages(items_without.clone()),
+        )
+        .expect("serialize chat completions without carrier");
+        assert_eq!(chat_with, chat_without);
+        assert!(!chat_with.contains("opaque-non-messages-skip"));
+
+        // Gemini GenerateContent: byte-identical with vs without redacted carrier.
+        let gemini_with = serde_json::to_string(
+            &super::super::gemini::build_generate_content_request(&ConversationRequest {
+                model: Some("gemini-3-pro".into()),
+                items: items_with.clone(),
+                ..Default::default()
+            }),
+        )
+        .expect("serialize gemini with carrier");
+        let gemini_without = serde_json::to_string(
+            &super::super::gemini::build_generate_content_request(&ConversationRequest {
+                model: Some("gemini-3-pro".into()),
+                items: items_without.clone(),
+                ..Default::default()
+            }),
+        )
+        .expect("serialize gemini without carrier");
+        assert_eq!(gemini_with, gemini_without);
+        assert!(!gemini_with.contains("opaque-non-messages-skip"));
+
+        // Gemini Interactions: byte-identical with vs without redacted carrier (both tool-call and text-only turns).
+        let inter_with = serde_json::to_string(
+            &super::super::interactions::build_interactions_request(&ConversationRequest {
+                model: Some("gemini-3-pro".into()),
+                items: items_with,
+                ..Default::default()
+            }),
+        )
+        .expect("serialize interactions with carrier");
+        let inter_without = serde_json::to_string(
+            &super::super::interactions::build_interactions_request(&ConversationRequest {
+                model: Some("gemini-3-pro".into()),
+                items: items_without,
+                ..Default::default()
+            }),
+        )
+        .expect("serialize interactions without carrier");
+        assert_eq!(inter_with, inter_without);
+        assert!(!inter_with.contains("opaque-non-messages-skip"));
+
+        let text_only_with = vec![
+            ConversationItem::user("q1"),
+            redacted_carrier,
+            ConversationItem::assistant_with_model("a1", "claude-sonnet-4-6"),
+            ConversationItem::user("q2"),
+        ];
+        let text_only_without = vec![
+            ConversationItem::user("q1"),
+            ConversationItem::assistant_with_model("a1", "claude-sonnet-4-6"),
+            ConversationItem::user("q2"),
+        ];
+        let inter_text_with = serde_json::to_string(
+            &super::super::interactions::build_interactions_request(&ConversationRequest {
+                model: Some("gemini-3-pro".into()),
+                items: text_only_with,
+                ..Default::default()
+            }),
+        )
+        .expect("serialize interactions text-only with carrier");
+        let inter_text_without = serde_json::to_string(
+            &super::super::interactions::build_interactions_request(&ConversationRequest {
+                model: Some("gemini-3-pro".into()),
+                items: text_only_without,
+                ..Default::default()
+            }),
+        )
+        .expect("serialize interactions text-only without carrier");
+        assert_eq!(inter_text_with, inter_text_without);
+        assert!(!inter_text_with.contains("\"type\":\"thought\""));
     }
 }

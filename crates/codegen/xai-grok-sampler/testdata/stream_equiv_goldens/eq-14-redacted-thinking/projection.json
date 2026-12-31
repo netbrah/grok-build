@@ -3,7 +3,10 @@
   "model": "claude-sonnet-4.6",
   "stop_reason": "stop",
   "text": "done",
-  "reasoning": null,
+  "reasoning": {
+    "text": "",
+    "encrypted_content": null
+  },
   "tool_calls": [],
   "usage": {
     "prompt_tokens": 5,

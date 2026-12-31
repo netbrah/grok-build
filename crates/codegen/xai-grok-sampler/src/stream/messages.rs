@@ -65,6 +65,8 @@ struct BlockState {
     /// A `signature_delta` already arrived for this block (R2
     /// `DuplicateSignatureDelta` guard input; xli `signature_seen`).
     signature_seen: bool,
+    /// Opaque Anthropic `redacted_thinking` payload captured at `content_block_start`.
+    redacted_data: String,
     /// apex-xk51 (R1): the discovery block's start-frame fields, kept so
     /// `ContentBlockStop` can reconstruct the EXACT provider block (with the
     /// accumulated `input` for `server_tool_use`) and hand it to
@@ -77,14 +79,18 @@ enum BlockType {
     Text,
     ToolUse,
     Thinking,
+    /// Opaque Anthropic `redacted_thinking` block: `data` is complete at
+    /// `content_block_start`; pushed as a `ConversationItem::Reasoning` carrier
+    /// at `content_block_stop` when non-empty.
+    RedactedThinking,
     /// D3 phantom (spec G3 ruling): an unknown wire `type` opened a block the
     /// transform does not model — index recorded, deltas swallowed, stop
     /// no-op. A forward-compat stream never hits the fatal unopened-index
     /// classes because of this.
     Unknown,
-    /// A KNOWN wire kind this transform does not model (redacted_thinking /
-    /// image / tool_result in an assistant stream): recorded so its stop is
-    /// not misclassified as the fatal never-started-index class, but inert
+    /// A KNOWN wire kind this transform does not model (image / tool_result /
+    /// tool_reference in an assistant stream): recorded so its stop is not
+    /// misclassified as the fatal never-started-index class, but inert
     /// otherwise (deltas swallowed, stop no-op — pre-MW-3 observable behavior).
     Inert,
     /// apex-xk51 (R1): a provider-minted hosted-tool-search block —
@@ -392,6 +398,7 @@ pub(crate) fn stream_messages_tracked<'a>(
                                 thinking_acc: thinking.clone(),
                                 signature: signature.clone(),
                                 signature_seen: !signature.is_empty(),
+                                redacted_data: String::new(),
                                 discovery_raw: None,
                             },
                         );
@@ -415,6 +422,7 @@ pub(crate) fn stream_messages_tracked<'a>(
                                 thinking_acc: String::new(),
                                 signature: String::new(),
                                 signature_seen: false,
+                                redacted_data: String::new(),
                                 discovery_raw: None,
                             },
                         );
@@ -454,6 +462,7 @@ pub(crate) fn stream_messages_tracked<'a>(
                                 thinking_acc: String::new(),
                                 signature: String::new(),
                                 signature_seen: false,
+                                redacted_data: String::new(),
                                 discovery_raw: None,
                             },
                         );
@@ -505,6 +514,7 @@ pub(crate) fn stream_messages_tracked<'a>(
                                 thinking_acc: String::new(),
                                 signature: String::new(),
                                 signature_seen: false,
+                                redacted_data: String::new(),
                                 discovery_raw: Some(raw),
                             },
                         );
@@ -543,20 +553,36 @@ pub(crate) fn stream_messages_tracked<'a>(
                                 thinking_acc: String::new(),
                                 signature: String::new(),
                                 signature_seen: false,
+                                redacted_data: String::new(),
                                 discovery_raw: Some(raw),
                             },
                         );
                     }
-                        // Encrypted reasoning the model chose to redact; not
-                        // forwarded (no consumer claims redacted_thinking
-                        // support), but RECORDED as inert so its stop is not
-                        // misclassified as the fatal never-started-index class.
+                    ContentBlock::RedactedThinking { data } => {
+                        blocks.insert(
+                            index,
+                            BlockState {
+                                block_type: BlockType::RedactedThinking,
+                                text_acc: String::new(),
+                                tool_name: String::new(),
+                                tool_id: String::new(),
+                                args_acc: String::new(),
+                                authoritative_args: None,
+                                thinking_acc: String::new(),
+                                signature: String::new(),
+                                signature_seen: false,
+                                redacted_data: data.clone(),
+                                discovery_raw: None,
+                            },
+                        );
+                        // No FirstToken: same as the base inert path, so
+                        // recording the block does not move first-token timing.
+                    }
                         // N-4: `ToolReference` is harness-SENT transcript data
                         // (the provider never mints it in a response) — open it
                         // inert (no FirstToken), same as the other non-model
                         // data blocks.
-                        ContentBlock::RedactedThinking { .. }
-                        | ContentBlock::Image { .. }
+                        ContentBlock::Image { .. }
                         | ContentBlock::ToolResult { .. }
                         | ContentBlock::ToolReference { .. }
                         | ContentBlock::Unknown { .. } => {
@@ -585,6 +611,7 @@ pub(crate) fn stream_messages_tracked<'a>(
                                     thinking_acc: String::new(),
                                     signature: String::new(),
                                     signature_seen: false,
+                                    redacted_data: String::new(),
                                     discovery_raw: None,
                                 },
                             );
@@ -639,10 +666,10 @@ pub(crate) fn stream_messages_tracked<'a>(
                     if let Some(state) = blocks.get_mut(&index) {
                         if matches!(
                             state.block_type,
-                            BlockType::Unknown | BlockType::Inert
+                            BlockType::Unknown | BlockType::Inert | BlockType::RedactedThinking
                         ) {
-                            // D3 phantom / inert known-unmodeled kind: deltas
-                            // are swallowed, never fatal.
+                            // D3 phantom / inert / redacted_thinking (payload is
+                            // complete at start): deltas are swallowed, never fatal.
                         } else {
                         match delta {
                             StreamDelta::CitationsDelta { .. } => {}
@@ -849,6 +876,24 @@ pub(crate) fn stream_messages_tracked<'a>(
                                         }
                                         items.push(ConversationItem::Discovery { item });
                                     }
+                                }
+                            }
+                            BlockType::RedactedThinking => {
+                                if !state.redacted_data.is_empty() {
+                                    items.push(ConversationItem::Reasoning(
+                                        xai_grok_sampling_types::ReasoningItemStore {
+                                            item: rs::ReasoningItem {
+                                                id: Some(String::new()),
+                                                summary: vec![],
+                                                content: None,
+                                                encrypted_content: None,
+                                                status: None,
+                                            },
+                                            mint_tag: None,
+                                            source_backend: None,
+                                            redacted_thinking: Some(state.redacted_data),
+                                        },
+                                    ));
                                 }
                             }
                             // D3 phantom / inert: the stop is a no-op.

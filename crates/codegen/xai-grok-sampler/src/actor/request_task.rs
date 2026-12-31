@@ -3431,6 +3431,7 @@ mod tests {
                     },
                     mint_tag: None,
                     source_backend: None,
+                    redacted_thinking: None,
                 }),
                 t::ConversationItem::BackendToolCall(t::BackendToolCallItem {
                     kind: t::BackendToolKind::WebSearch(web_search),
@@ -4010,6 +4011,7 @@ mod enc_boundary_mf6_tests {
                     },
                     mint_tag: Some("East US 2".to_string()),
                     source_backend: None,
+                    redacted_thinking: None,
                 }),
                 t::ConversationItem::assistant("a1"),
                 t::ConversationItem::Reasoning(t::ReasoningItemStore {
@@ -4024,6 +4026,7 @@ mod enc_boundary_mf6_tests {
                     },
                     mint_tag: None,
                     source_backend: None,
+                    redacted_thinking: None,
                 }),
                 t::ConversationItem::BackendToolCall(t::BackendToolCallItem {
                     kind: t::BackendToolKind::CodexRawInput(t::CodexRawInputItem {

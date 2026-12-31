@@ -4298,3 +4298,36 @@ fn kp_port_b_compaction_stub_keeps_the_repair_stamp() {
         );
     }
 }
+
+#[test]
+fn summarization_prep_drops_redacted_with_reasoning() {
+    let signed: ConversationItem = serde_json::from_value(serde_json::json!({
+        "type": "reasoning",
+        "id": "",
+        "summary": [{"type": "summary_text", "text": "signed thought"}],
+        "encrypted_content": "sig-sum"
+    }))
+    .expect("deserialize signed reasoning");
+    let redacted: ConversationItem = serde_json::from_value(serde_json::json!({
+        "type": "reasoning",
+        "id": "",
+        "summary": [],
+        "redacted_thinking": "opaque-sum"
+    }))
+    .expect("deserialize redacted carrier");
+
+    let items = vec![
+        ConversationItem::user("hi"),
+        signed,
+        redacted,
+        ConversationItem::assistant("done"),
+    ];
+    let prepared = prepare_conversation_for_summarization(items);
+    assert!(
+        !prepared
+            .iter()
+            .any(|item| matches!(item, ConversationItem::Reasoning(_))),
+        "prepare_conversation_for_summarization must drop redacted carrier alongside signed reasoning"
+    );
+    assert_eq!(prepared.len(), 2);
+}
