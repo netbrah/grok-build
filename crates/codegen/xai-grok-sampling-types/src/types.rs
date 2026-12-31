@@ -1241,8 +1241,8 @@ impl ApiBackend {
 /// [`ApiBackend`] family, so the enum does not carry an endpoint class or a
 /// search-implementation variant. `Off` advertises nothing. `Server` is
 /// Anthropic bm25 on Messages and hosted Responses search. `Client` is
-/// today's Responses `execution:"client"` declaration. Messages `client`
-/// is rejected at config load; that `tool_reference` arm is unimplemented.
+/// client-executed search (`execution:"client"` on Responses and Interactions,
+/// and opt-in client `tool_reference` search on Messages).
 #[derive(
     Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize, JsonSchema,
 )]
@@ -1253,7 +1253,7 @@ pub enum ToolSearchMode {
     Off,
     /// Server-executed search for this row's wire family.
     Server,
-    /// Client-executed search. Valid on Responses and Gemini Interactions. Rejected on Messages.
+    /// Client-executed search. Valid on Responses, Gemini Interactions, and Messages.
     Client,
 }
 

@@ -799,3 +799,445 @@ async fn c11_user_messages_batch_repairs_intra_batch_call_before_user() {
         "repaired zero-hit Output must precede the trailing User item in the batch"
     );
 }
+
+/// M1 fix: every whole-history replacement path (`replace_conversation_guarded`,
+/// `replace_conversation_guarded_acked`, `restore_snapshot`, `replace_conversation`,
+/// `install_compaction` on matching prefix, and non-dry-run `repair_history`) releases
+/// `answer_window` through the shared `replace_history_releasing_answer_window` helper.
+///
+/// Chosen semantics (matching `TruncateToPromptIndex`): flush & ack deferred pushes onto
+/// the pre-replacement history first, then apply the replacement so deferred pushes can
+/// never land in a history they were not queued against, and close `answer_window` so
+/// subsequent pushes do not block and late `ReleaseAnswerWindow` calls are no-ops.
+#[tokio::test]
+async fn c10_m1_whole_history_replacements_release_window_and_do_not_leak_deferred_pushes() {
+    // 1. `replace_conversation_guarded` (production rewind path #1)
+    {
+        let (handle, _events, _token) = spawn_actor(
+            vec![
+                ConversationItem::system("SYS"),
+                ConversationItem::user("prompt-0"),
+                ConversationItem::assistant("reply-0"),
+                ConversationItem::user("prompt-1"),
+            ],
+            m2_messages_config(ToolSearchMode::Client),
+        );
+        handle.push_model_output(m2_call("toolu_m1_guarded"));
+        handle.push_assistant_response(ConversationItem::assistant(""));
+
+        let h1 = handle.clone();
+        let deferred_1 = tokio::spawn(async move {
+            h1.push_user_message_and_ack(ConversationItem::user("deferred-1"))
+                .await
+        });
+        let h2 = handle.clone();
+        let deferred_2 = tokio::spawn(async move {
+            h2.push_user_messages_batch_and_ack(vec![ConversationItem::user("deferred-2")])
+                .await
+        });
+        let _ = handle.get_conversation().await;
+        assert!(!deferred_1.is_finished(), "push 1 deferred while window open");
+        assert!(!deferred_2.is_finished(), "push 2 deferred while window open");
+
+        let rewound = vec![
+            ConversationItem::system("SYS"),
+            ConversationItem::user("prompt-0"),
+            ConversationItem::assistant("reply-0"),
+        ];
+        handle.replace_conversation_guarded(rewound.clone());
+
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), deferred_1)
+                .await
+                .expect("deferred push 1 must ack on guarded replace")
+                .expect("join ok"),
+            Some(()),
+        );
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), deferred_2)
+                .await
+                .expect("deferred push 2 must ack on guarded replace")
+                .expect("join ok"),
+            Some(()),
+        );
+
+        let conv = handle.get_conversation().await;
+        assert_eq!(
+            conv.len(),
+            rewound.len(),
+            "deferred pushes must not leak into rewound history: {conv:#?}"
+        );
+        assert!(
+            !conv
+                .iter()
+                .any(|i| matches!(i, ConversationItem::User(u) if user_text(u).starts_with("deferred-"))),
+            "deferred pushes must not appear in rewound conversation: {conv:#?}"
+        );
+
+        // Late ReleaseAnswerWindow from an aborted turn must be a no-op.
+        handle.release_answer_window(vec!["toolu_m1_guarded".to_owned()]);
+        // Window is closed: a fresh push against the rewound history completes immediately.
+        let after = tokio::time::timeout(
+            Duration::from_secs(2),
+            handle.push_user_message_and_ack(ConversationItem::user("post-rewind")),
+        )
+        .await
+        .expect("window must be closed after replace_conversation_guarded");
+        assert_eq!(after, Some(()));
+        let conv_after = handle.get_conversation().await;
+        assert_eq!(conv_after.len(), rewound.len() + 1);
+        assert!(matches!(
+            conv_after.last(),
+            Some(ConversationItem::User(u)) if user_text(u) == "post-rewind"
+        ));
+    }
+
+    // 2. `replace_conversation_guarded_acked`
+    {
+        let (handle, _events, _token) = spawn_actor(
+            vec![ConversationItem::user("p0")],
+            m2_messages_config(ToolSearchMode::Client),
+        );
+        handle.push_model_output(m2_call("toolu_m1_guarded_acked"));
+        handle.push_assistant_response(ConversationItem::assistant(""));
+        let h = handle.clone();
+        let deferred = tokio::spawn(async move {
+            h.push_user_message_and_ack(ConversationItem::user("deferred-acked"))
+                .await
+        });
+        let _ = handle.get_conversation().await;
+        assert!(!deferred.is_finished());
+
+        let installed = handle
+            .replace_conversation_guarded_acked(vec![ConversationItem::user("fresh")])
+            .await;
+        assert!(installed);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), deferred)
+                .await
+                .expect("deferred push acks on guarded_acked replace")
+                .expect("join ok"),
+            Some(()),
+        );
+        let conv = handle.get_conversation().await;
+        assert_eq!(conv.len(), 1);
+        assert!(matches!(&conv[0], ConversationItem::User(u) if user_text(u) == "fresh"));
+        assert_eq!(
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                handle.push_user_message_and_ack(ConversationItem::user("after-acked")),
+            )
+            .await
+            .expect("window closed after guarded_acked replace"),
+            Some(()),
+        );
+    }
+
+    // 3. `restore_snapshot` (production rewind path #2 & finish_rewound_cancel)
+    {
+        let (handle, _events, _token) = spawn_actor(
+            vec![
+                ConversationItem::system("SYS"),
+                ConversationItem::user("p0"),
+                ConversationItem::assistant("r0"),
+            ],
+            m2_messages_config(ToolSearchMode::Client),
+        );
+        let pre_turn_snap = handle.snapshot().await.expect("snapshot available");
+
+        handle.push_user_message(ConversationItem::user("p1"));
+        handle.push_model_output(m2_call("toolu_m1_restore"));
+        handle.push_assistant_response(ConversationItem::assistant(""));
+
+        let h1 = handle.clone();
+        let deferred_1 = tokio::spawn(async move {
+            h1.push_user_message_and_ack(ConversationItem::user("deferred-before-restore-1"))
+                .await
+        });
+        let h2 = handle.clone();
+        let deferred_2 = tokio::spawn(async move {
+            h2.push_user_messages_batch_and_ack(vec![ConversationItem::user(
+                "deferred-before-restore-2",
+            )])
+            .await
+        });
+        let _ = handle.get_conversation().await;
+        assert!(!deferred_1.is_finished());
+        assert!(!deferred_2.is_finished());
+
+        handle.restore_snapshot(pre_turn_snap.clone());
+
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), deferred_1)
+                .await
+                .expect("deferred push 1 acks on restore_snapshot")
+                .expect("join ok"),
+            Some(()),
+        );
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), deferred_2)
+                .await
+                .expect("deferred push 2 acks on restore_snapshot")
+                .expect("join ok"),
+            Some(()),
+        );
+
+        let conv = handle.get_conversation().await;
+        assert_eq!(
+            conv.len(),
+            pre_turn_snap.conversation.len(),
+            "restored conversation must contain only snapshot items: {conv:#?}"
+        );
+        assert!(
+            !conv.iter().any(|i| matches!(
+                i,
+                ConversationItem::User(u) if user_text(u).starts_with("deferred-before-restore-")
+            )),
+            "deferred pushes must not leak into restored snapshot: {conv:#?}"
+        );
+
+        // Late ReleaseAnswerWindow is a no-op; window is closed so next push completes immediately.
+        handle.release_answer_window(vec!["toolu_m1_restore".to_owned()]);
+        assert_eq!(
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                handle.push_user_message_and_ack(ConversationItem::user("after-restore")),
+            )
+            .await
+            .expect("window must be closed after restore_snapshot"),
+            Some(()),
+        );
+        let conv_after = handle.get_conversation().await;
+        assert_eq!(conv_after.len(), pre_turn_snap.conversation.len() + 1);
+        assert!(matches!(
+            conv_after.last(),
+            Some(ConversationItem::User(u)) if user_text(u) == "after-restore"
+        ));
+    }
+
+    // 4. Plain `replace_conversation`
+    {
+        let (handle, _events, _token) = spawn_actor(
+            vec![ConversationItem::user("old")],
+            m2_messages_config(ToolSearchMode::Client),
+        );
+        handle.push_model_output(m2_call("toolu_m1_plain"));
+        let h = handle.clone();
+        let deferred = tokio::spawn(async move {
+            h.push_user_message_and_ack(ConversationItem::user("deferred-plain"))
+                .await
+        });
+        let _ = handle.get_conversation().await;
+        assert!(!deferred.is_finished());
+
+        handle.replace_conversation(vec![ConversationItem::user("replaced")]);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), deferred)
+                .await
+                .expect("deferred push acks on replace_conversation")
+                .expect("join ok"),
+            Some(()),
+        );
+        let conv = handle.get_conversation().await;
+        assert_eq!(conv.len(), 1);
+        assert!(matches!(&conv[0], ConversationItem::User(u) if user_text(u) == "replaced"));
+        assert_eq!(
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                handle.push_user_message_and_ack(ConversationItem::user("after-plain")),
+            )
+            .await
+            .expect("window closed after replace_conversation"),
+            Some(()),
+        );
+    }
+
+    // 5. `install_compaction` (`ReplaceConversationForCompactionAcked`):
+    //    PrefixChanged leaves the window untouched; a matching snapshot releases & replaces.
+    {
+        let base = vec![
+            ConversationItem::system("SYS"),
+            ConversationItem::user("p0"),
+        ];
+        let (handle, _events, _token) =
+            spawn_actor(base.clone(), m2_messages_config(ToolSearchMode::Client));
+        let matching_snap = crate::CompactionSnapshot::of(&base);
+        let stale_snap = crate::CompactionSnapshot::of(&[
+            ConversationItem::system("DIFFERENT"),
+            ConversationItem::user("p0"),
+        ]);
+
+        handle.push_model_output(m2_call("toolu_m1_compact"));
+        let h = handle.clone();
+        let deferred = tokio::spawn(async move {
+            h.push_user_message_and_ack(ConversationItem::user("deferred-compact"))
+                .await
+        });
+        let _ = handle.get_conversation().await;
+        assert!(!deferred.is_finished());
+
+        let stale_outcome = handle
+            .install_compaction(vec![ConversationItem::user("summary")], stale_snap)
+            .await;
+        assert_eq!(stale_outcome, crate::CompactionInstall::PrefixChanged);
+        assert!(
+            !deferred.is_finished(),
+            "PrefixChanged did not replace history and must not prematurely close answer_window"
+        );
+
+        let installed_outcome = handle
+            .install_compaction(
+                vec![
+                    ConversationItem::system("SYS"),
+                    ConversationItem::user("summary"),
+                ],
+                matching_snap,
+            )
+            .await;
+        assert_eq!(installed_outcome, crate::CompactionInstall::Installed);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), deferred)
+                .await
+                .expect("deferred push acks on compaction install")
+                .expect("join ok"),
+            Some(()),
+        );
+        let conv = handle.get_conversation().await;
+        assert!(
+            !conv.iter().any(|i| matches!(
+                i,
+                ConversationItem::User(u) if user_text(u) == "deferred-compact"
+            )),
+            "deferred push must not leak into compacted history: {conv:#?}"
+        );
+        assert_eq!(
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                handle.push_user_message_and_ack(ConversationItem::user("after-compact")),
+            )
+            .await
+            .expect("window closed after compaction install"),
+            Some(()),
+        );
+    }
+
+    // 6. Non-dry-run `repair_history` releases window and repairs the live history;
+    //    head-only `replace_system_head` / `replace_system_head_guarded` do NOT close an open window.
+    {
+        let (handle, _events, _token) = spawn_actor(
+            vec![ConversationItem::system("SYS-1"), ConversationItem::user("p0")],
+            m2_messages_config(ToolSearchMode::Client),
+        );
+        handle.push_model_output(m2_call("toolu_m1_sys_and_repair"));
+        handle.push_assistant_response(ConversationItem::assistant(""));
+        let h = handle.clone();
+        let deferred = tokio::spawn(async move {
+            h.push_user_message_and_ack(ConversationItem::user("deferred-for-repair"))
+                .await
+        });
+        let _ = handle.get_conversation().await;
+        assert!(!deferred.is_finished());
+
+        // Mid-turn system-head swaps preserve active turns and must leave answer_window open.
+        assert_eq!(handle.replace_system_head("SYS-2").await, Some(true));
+        assert_eq!(handle.replace_system_head_guarded("SYS-3").await, Some(true));
+        assert!(
+            !deferred.is_finished(),
+            "system-head swap must not prematurely close answer_window"
+        );
+
+        // Non-dry-run repair_history releases the window and flushes deferred pushes.
+        let report = handle.repair_history(false, None).await;
+        assert!(report.is_some());
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), deferred)
+                .await
+                .expect("deferred push acks on non-dry-run repair_history")
+                .expect("join ok"),
+            Some(()),
+        );
+        assert_eq!(
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                handle.push_user_message_and_ack(ConversationItem::user("after-repair")),
+            )
+            .await
+            .expect("window closed after non-dry-run repair_history"),
+            Some(()),
+        );
+    }
+}
+
+/// M1 regression guard: `TruncateToPromptIndex` retains its exact release semantics
+/// (flush & ack deferred pushes in FIFO order first, then truncate so flushed pre-rewind
+/// items are removed and `answer_window` stays closed).
+#[tokio::test]
+async fn c10_m1_truncate_to_prompt_index_behaviour_unchanged() {
+    let (handle, _events, _token) = spawn_actor(
+        vec![
+            ConversationItem::user("prompt-0"),
+            ConversationItem::assistant("reply-0"),
+            ConversationItem::user("prompt-1"),
+        ],
+        m2_messages_config(ToolSearchMode::Client),
+    );
+    handle.increment_prompt_index();
+    handle.increment_prompt_index();
+    handle.push_model_output(m2_call("toolu_m1_trunc"));
+    handle.push_assistant_response(ConversationItem::assistant(""));
+
+    let h1 = handle.clone();
+    let d1 = tokio::spawn(async move {
+        h1.push_user_message_and_ack(ConversationItem::user("deferred-trunc-1"))
+            .await
+    });
+    let h2 = handle.clone();
+    let d2 = tokio::spawn(async move {
+        h2.push_user_messages_batch_and_ack(vec![ConversationItem::user("deferred-trunc-2")])
+            .await
+    });
+    let _ = handle.get_conversation().await;
+    assert!(!d1.is_finished());
+    assert!(!d2.is_finished());
+
+    // Truncate to prompt 1 keeps only prompt-0 + reply-0.
+    handle.truncate_to_prompt_index(1).await;
+
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), d1)
+            .await
+            .expect("deferred push 1 acks on truncate")
+            .expect("join ok"),
+        Some(()),
+    );
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), d2)
+            .await
+            .expect("deferred push 2 acks on truncate")
+            .expect("join ok"),
+        Some(()),
+    );
+
+    let conv = handle.get_conversation().await;
+    assert_eq!(conv.len(), 2, "only prompt-0 + reply-0 survive: {conv:#?}");
+    assert!(matches!(&conv[0], ConversationItem::User(u) if user_text(u) == "prompt-0"));
+    assert!(matches!(&conv[1], ConversationItem::Assistant(_)));
+
+    // Late ReleaseAnswerWindow is a no-op; subsequent push is not blocked.
+    handle.release_answer_window(vec!["toolu_m1_trunc".to_owned()]);
+    assert_eq!(
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            handle.push_user_message_and_ack(ConversationItem::user("after-trunc")),
+        )
+        .await
+        .expect("window closed after truncate_to_prompt_index"),
+        Some(()),
+    );
+    let conv_after = handle.get_conversation().await;
+    assert_eq!(conv_after.len(), 3);
+    assert!(matches!(
+        &conv_after[2],
+        ConversationItem::User(u) if user_text(u) == "after-trunc"
+    ));
+}

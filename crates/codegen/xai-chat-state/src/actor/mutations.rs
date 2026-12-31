@@ -313,6 +313,14 @@ impl ChatStateActor {
     /// guarded plain replace, and memory installs it only on the ack. Without a settling storage
     /// it is the ordinary replace.
     pub(super) fn replace_conversation_guarded(&mut self, items: Vec<ConversationItem>) {
+        debug_assert!(
+            self.state.answer_window.is_empty() && self.state.deferred_pushes.is_empty(),
+            "whole-history replace_conversation_guarded must run through replace_history_releasing_answer_window"
+        );
+        self.replace_conversation_guarded_inner(items);
+    }
+
+    fn replace_conversation_guarded_inner(&mut self, items: Vec<ConversationItem>) {
         if self.rewrites_settle()
             && let Ok(base_boundary) =
                 crate::persistence::native::history_boundary(&self.state.conversation)
@@ -329,7 +337,7 @@ impl ChatStateActor {
                 });
             return;
         }
-        self.replace_conversation(items, false);
+        self.replace_conversation_inner(items, false);
     }
 
     /// Compute a retained prune, stranded-reminder pop or integrity repair without touching
@@ -2298,6 +2306,18 @@ impl ChatStateActor {
         items: Vec<ConversationItem>,
         is_compaction: bool,
     ) {
+        debug_assert!(
+            self.state.answer_window.is_empty() && self.state.deferred_pushes.is_empty(),
+            "whole-history replace_conversation must run through replace_history_releasing_answer_window"
+        );
+        self.replace_conversation_inner(items, is_compaction);
+    }
+
+    fn replace_conversation_inner(
+        &mut self,
+        items: Vec<ConversationItem>,
+        is_compaction: bool,
+    ) {
         if is_compaction
             && self.rewrites_settle()
             && let Ok(base_boundary) =
@@ -2355,7 +2375,7 @@ impl ChatStateActor {
         let changed =
             crate::conversation_util::replace_or_insert_system_head(&mut conversation, prompt);
         debug_assert!(changed, "head mismatch must produce a change");
-        self.replace_conversation(conversation, false);
+        self.replace_conversation_inner(conversation, false);
         changed
     }
 
@@ -2371,12 +2391,16 @@ impl ChatStateActor {
         let changed =
             crate::conversation_util::replace_or_insert_system_head(&mut conversation, prompt);
         debug_assert!(changed, "head mismatch must produce a change");
-        self.replace_conversation_guarded(conversation);
+        self.replace_conversation_guarded_inner(conversation);
         changed
     }
 
     /// Restore all state fields from a snapshot.
     pub(super) fn restore_snapshot(&mut self, snap: ChatStateSnapshot) {
+        debug_assert!(
+            self.state.answer_window.is_empty() && self.state.deferred_pushes.is_empty(),
+            "restore_snapshot must run through replace_history_releasing_answer_window"
+        );
         self.snapshot_turn_slice();
         // Harness trace buffers are transient (not part of the snapshot) and
         // intentionally survive a restore — see `replace_conversation`.

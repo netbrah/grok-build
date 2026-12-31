@@ -1017,13 +1017,22 @@ impl ChatStateActor {
                 items,
                 is_compaction,
             } => {
-                self.replace_conversation(items, is_compaction);
+                self.replace_history_releasing_answer_window(|this| {
+                    this.replace_conversation(items, is_compaction);
+                })
+                .await;
             }
             ChatStateCommand::ReplaceConversationGuarded { items } => {
-                self.replace_conversation_guarded(items);
+                self.replace_history_releasing_answer_window(|this| {
+                    this.replace_conversation_guarded(items);
+                })
+                .await;
             }
             ChatStateCommand::ReplaceConversationGuardedAcked { items, reply } => {
-                self.replace_conversation_guarded(items);
+                self.replace_history_releasing_answer_window(|this| {
+                    this.replace_conversation_guarded(items);
+                })
+                .await;
                 let installed = if self.state.native.pending_rewrite.is_some() {
                     self.settle_native_rewrite().await
                 } else {
@@ -1043,7 +1052,10 @@ impl ChatStateActor {
                     let _ = reply.send(crate::CompactionInstall::PrefixChanged);
                     return;
                 }
-                self.replace_conversation(items, true);
+                self.replace_history_releasing_answer_window(|this| {
+                    this.replace_conversation(items, true);
+                })
+                .await;
                 let installed = if self.state.native.pending_rewrite.is_some() {
                     self.settle_native_rewrite().await
                 } else {
@@ -1069,8 +1081,12 @@ impl ChatStateActor {
                     .unwrap_or(false);
                 let result = if blocked {
                     Err(crate::commands::RepairHistoryBlocked)
+                } else if dry_run {
+                    Ok(self.repair_history(true))
                 } else {
-                    Ok(self.repair_history(dry_run))
+                    Ok(self
+                        .replace_history_releasing_answer_window(|this| this.repair_history(false))
+                        .await)
                 };
                 let _ = reply.send(result);
             }
@@ -1136,7 +1152,10 @@ impl ChatStateActor {
                 self.state.credentials = credentials;
             }
             ChatStateCommand::RestoreSnapshot(snapshot) => {
-                self.restore_snapshot(*snapshot);
+                self.replace_history_releasing_answer_window(|this| {
+                    this.restore_snapshot(*snapshot);
+                })
+                .await;
             }
             ChatStateCommand::BeginTurnCapture => {
                 self.state.turn_capture = Some(state::TurnCaptureState {
@@ -1288,11 +1307,10 @@ impl ChatStateActor {
                 target_prompt_index,
                 reply,
             } => {
-                // C10 release on rewind: flush deferred pushes first (acking any waiters),
-                // then truncate to `target_prompt_index`.
-                self.state.answer_window.clear();
-                self.flush_deferred_pushes().await;
-                self.truncate_to_prompt_index(target_prompt_index);
+                self.replace_history_releasing_answer_window(|this| {
+                    this.truncate_to_prompt_index(target_prompt_index);
+                })
+                .await;
                 self.state.turn_capture = None;
                 self.state.prompt_usage = None;
                 // `harness_trace_buffer` / `harness_trace_turns` survive a rewind: the
@@ -2271,6 +2289,25 @@ impl ChatStateActor {
             self.converge_working_directory_switch(generation, authoritative.clone());
         }
         let _ = reply.send(result);
+    }
+
+    /// Shared C10 release gate for every whole-history replacement path
+    /// (`ReplaceConversation`, `ReplaceConversationGuarded`, `ReplaceConversationGuardedAcked`,
+    /// `ReplaceConversationForCompactionAcked`, `RestoreSnapshot`, `TruncateToPromptIndex`,
+    /// and non-dry-run `RepairHistory`).
+    ///
+    /// Matches `TruncateToPromptIndex` semantics: closes `answer_window` and flushes
+    /// `deferred_pushes` onto the pre-replacement history first (acking every waiter in
+    /// FIFO order), then executes `replace`. The replacement immediately overwrites or
+    /// truncates the old history while `answer_window` and `deferred_pushes` are empty,
+    /// so deferred pushes can never be flushed into a history they were not queued against.
+    async fn replace_history_releasing_answer_window<R>(
+        &mut self,
+        replace: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        self.state.answer_window.clear();
+        self.flush_deferred_pushes().await;
+        replace(self)
     }
 
     /// C10 FIFO flush: replays every deferred user push through its original path,

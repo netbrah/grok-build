@@ -764,3 +764,130 @@ async fn repair_is_refused_while_a_turn_runs() {
         })
         .await;
 }
+
+/// M1 fix: production `SessionActor::handle_rewind` replaces history through
+/// `replace_conversation_guarded` + `restore_snapshot` (not `TruncateToPromptIndex`).
+/// Running `handle_rewind` while an M2 `answer_window` is open with deferred pushes
+/// must close the window, ack deferred pushes before replacement, prevent them from
+/// leaking into the rewound history, and leave subsequent prompts unblocked.
+#[tokio::test(flavor = "current_thread")]
+async fn c10_m1_handle_rewind_mid_answer_window_releases_window_without_leaking_deferred_pushes() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (gateway_tx, _gateway_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (persistence_tx, _persistence_rx) = tokio::sync::mpsc::unbounded_channel();
+            let mut actor = create_test_actor(0, 200_000, 80, gateway_tx, persistence_tx).await;
+            let unique = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            actor.session_info.id = acp::SessionId::new(format!("rw-m1-c10-{unique}"));
+            let session_dir = crate::session::persistence::session_dir(&actor.session_info);
+
+            // Seed two prompts: preamble + prompt 0 + reply 0 + prompt 1.
+            let mut snap = actor
+                .chat_state_handle
+                .snapshot()
+                .await
+                .expect("snapshot available");
+            snap.conversation = vec![
+                ConversationItem::system("SYS"),
+                ConversationItem::user("USER_INFO"),
+                ConversationItem::user("prompt-0"),
+                ConversationItem::assistant("reply-0"),
+                ConversationItem::user("prompt-1"),
+            ];
+            snap.prompt_index = 2;
+            snap.prompt_texts = vec!["prompt-0".into(), "prompt-1".into()];
+            actor.chat_state_handle.restore_snapshot(snap);
+
+            // Open the C10 answer window mid-turn with a client-executed Discovery Call.
+            let call = ConversationItem::Discovery {
+                item: xai_grok_sampling_types::conversation::tool_search::ToolSearchItem::client_call(
+                    "toolu_m1_shell_rewind",
+                    serde_json::json!({ "query": "weather", "limit": 5 }),
+                ),
+            };
+            actor.chat_state_handle.push_model_output(call);
+            actor
+                .chat_state_handle
+                .push_assistant_response(ConversationItem::assistant(""));
+
+            // Queue a deferred user push while the window is open.
+            let h = actor.chat_state_handle.clone();
+            let deferred_ack = tokio::task::spawn_local(async move {
+                h.push_user_message_and_ack(ConversationItem::user("deferred-during-rewind"))
+                    .await
+            });
+            let _ = actor.chat_state_handle.get_conversation().await;
+            assert!(
+                !deferred_ack.is_finished(),
+                "user push must remain deferred while answer_window is open"
+            );
+
+            // Production forced rewind to prompt 1 (keeps preamble + prompt 0 + reply 0).
+            let resp = actor
+                .handle_rewind(RewindRequest {
+                    target_prompt_index: 1,
+                    force: true,
+                    mode: RewindMode::ConversationOnly,
+                })
+                .await
+                .expect("handle_rewind ok");
+            assert!(resp.success, "forced rewind should succeed: {resp:?}");
+
+            // Deferred push was flushed and acked before replacement (no hang).
+            assert_eq!(
+                tokio::time::timeout(std::time::Duration::from_secs(2), deferred_ack)
+                    .await
+                    .expect("deferred push must ack during handle_rewind")
+                    .expect("join ok"),
+                Some(()),
+            );
+
+            // Rewound history has neither the mid-turn Call nor the deferred push.
+            let conv = actor.chat_state_handle.get_conversation().await;
+            assert!(
+                !conv.iter().any(|i| {
+                    (matches!(i, ConversationItem::User(_))
+                        && i.text_content() == "deferred-during-rewind")
+                        || i.discovery().is_some()
+                }),
+                "rewound history must not contain pre-rewind Call or deferred push: {conv:#?}"
+            );
+            assert!(
+                conv.iter()
+                    .any(|i| matches!(i, ConversationItem::User(_)) && i.text_content() == "prompt-0"),
+                "prompt-0 must survive rewind to target 1: {conv:#?}"
+            );
+
+            // A late drop-guard ReleaseAnswerWindow for the pre-rewind Call is a no-op.
+            actor
+                .chat_state_handle
+                .release_answer_window(vec!["toolu_m1_shell_rewind".to_owned()]);
+
+            // Window is closed: a new prompt against the rewound history succeeds immediately.
+            assert_eq!(
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    actor
+                        .chat_state_handle
+                        .push_user_message_and_ack(ConversationItem::user("post-rewind-prompt")),
+                )
+                .await
+                .expect("window must be closed after handle_rewind"),
+                Some(()),
+            );
+            let conv_after = actor.chat_state_handle.get_conversation().await;
+            assert!(
+                conv_after
+                    .last()
+                    .is_some_and(|i| matches!(i, ConversationItem::User(_))
+                        && i.text_content() == "post-rewind-prompt")
+            );
+
+            let _ = std::fs::remove_dir_all(&session_dir);
+        })
+        .await;
+}

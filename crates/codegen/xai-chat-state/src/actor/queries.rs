@@ -35,6 +35,10 @@ impl ChatStateActor {
     /// Walks to the Nth `User` item, drops everything from there on, and emits `ConversationReset`.
     /// `target_prompt_index = N` keeps items up to but not including the (N+1)th `User` message.
     pub(super) fn truncate_to_prompt_index(&mut self, target_prompt_index: usize) {
+        debug_assert!(
+            self.state.answer_window.is_empty() && self.state.deferred_pushes.is_empty(),
+            "truncate_to_prompt_index must run through replace_history_releasing_answer_window"
+        );
         if target_prompt_index >= self.state.prompt_index {
             // Nothing to truncate — already at or before the target.
             return;
