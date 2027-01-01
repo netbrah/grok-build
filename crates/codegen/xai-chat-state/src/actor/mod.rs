@@ -3663,10 +3663,6 @@ impl ChatStateActor {
             );
             return Err(NativeUnavailable::StaleHistory);
         }
-        if self.has_pending_rejected_discovery_slice() {
-            self.resolve_deferred_dangling_rejected_slices_for_selected_plan()
-                .await;
-        }
         if let Some(reason) = self.state.native.unavailable {
             self.record_native_refusal("switch_projection", "native_unavailable", Some(reason));
             return Err(reason);
@@ -3707,8 +3703,14 @@ impl ChatStateActor {
         .await;
         // After validation and the window release (the flush reconciles only when deferred pushes
         // were waiting): roll back any rejected unsettled primary before the projection reads
-        // history, then re-check the latch (L2 check #2), since the reconcile can latch it.
+        // history, then resolve deferred dangling rejected slices (its integrity pass must not
+        // cancel a call the reconcile is about to roll back; formal np-ship item 2), then re-check
+        // the latch (L2 check #2), since either step can latch it.
         self.reconcile_unsettled_if_queued().await;
+        if self.has_pending_rejected_discovery_slice() {
+            self.resolve_deferred_dangling_rejected_slices_for_selected_plan()
+                .await;
+        }
         if let Some(reason) = self.state.native.unavailable {
             self.record_native_refusal("switch_projection", "native_unavailable", Some(reason));
             return Err(reason);
