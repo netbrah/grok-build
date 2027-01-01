@@ -35525,7 +35525,7 @@ async fn reconcile_rollback_removes_server_discovery_call_outside_slice() {
 }
 
 /// apex r3 test 3: the partner is view-linked (protected). Nothing is removed for the entry; under
-/// PartnerSkipPolicy::DropEntry it leaves the set and the reconcile still returns true.
+/// DropEntry it leaves the set and the reconcile still returns true.
 #[tokio::test]
 async fn reconcile_rollback_defers_when_partner_protected() {
     let (_disk, mut actor, _items, _base) = n15w_session().await;

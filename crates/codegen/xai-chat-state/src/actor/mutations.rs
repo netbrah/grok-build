@@ -3430,8 +3430,9 @@ impl ChatStateActor {
         // Call or Output inside a rolled-back slice takes every Discovery item with the same
         // call_id outside the slice with it, in both directions, so the rollback never leaves an
         // orphan Output (NoOrphanOut) or an unanswered Call. If any such partner is protected
-        // (view-linked or ledgered) or below the committed boundary, the whole entry is skipped
-        // and left pending, removing nothing for it, as for a rewrite that does not commit.
+        // (view-linked or ledgered) or below the committed boundary, the whole entry is skipped:
+        // nothing is removed for it and it leaves the unsettled set (DropEntry, formal addendum 2,
+        // harness-lab 758dbc9).
         let mut entry_blocked = vec![false; reconcile_entries.len()];
         let mut partner_indices: BTreeSet<usize> = BTreeSet::new();
         for (entry_idx, slice) in entry_slices.iter().enumerate() {
@@ -3462,11 +3463,8 @@ impl ChatStateActor {
             }
             // A skipped entry never makes this function return false (formal xcheck point 8: a
             // false return turns every later Rejected settle into R3 until compaction).
+            // DropEntry: the entry is not re-queued, so it leaves the set.
             note_partner_skip("reconcile_unsettled_primary_commits", &entry.request);
-            match PARTNER_SKIP_POLICY {
-                PartnerSkipPolicy::LeavePending => keep_pending.push(entry),
-                PartnerSkipPolicy::DropEntry => {}
-            }
         }
         let reconcile_entries = settleable_entries;
         // Also remove any orphaned synthetic `ToolResult` items for `tool_call_id`s belonging to
@@ -3876,8 +3874,8 @@ impl ChatStateActor {
                 ) {
                     Ok(partners) => partners,
                     Err(()) => {
-                        // Disk candidates are re-derived on every boot/reload, so LeavePending and
-                        // DropEntry are the same here: skip the rollback for this candidate now.
+                        // Skip the rollback for this candidate (DropEntry); disk candidates are
+                        // re-derived on every boot or reload.
                         note_partner_skip("reconcile_rejected_primary_slices_from_disk", &cand.request);
                         for offset in 0..len {
                             claimed_indices.insert(start + offset);
@@ -5546,28 +5544,15 @@ mod tests {
     }
 }
 
-/// What a rollback does with an entry whose Discovery partner (same call_id, outside the
-/// rolled-back slice) is protected or below the committed boundary. One place to swap while
-/// formal models skip-and-drop against leave-pending (harness-lead, formal xcheck point 8).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
-enum PartnerSkipPolicy {
-    /// Keep the entry queued. It never resolves until compaction clears the set (EntryResolves V).
-    LeavePending,
-    /// Skip the rollback for the entry and drop it from the unsettled set.
-    DropEntry,
-}
-
-const PARTNER_SKIP_POLICY: PartnerSkipPolicy = PartnerSkipPolicy::DropEntry;
-
 #[cfg(test)]
 thread_local! {
     /// Tests that drive the skip branch on purpose silence its debug assert.
     pub(super) static PARTNER_SKIP_EXPECTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// A partner skip is unreachable under the gates (a split pair needs a non-terminal pause), so it
-/// asserts in debug builds and logs in release.
+/// A partner skip drops the entry (DropEntry). It asserts in debug builds and logs in release. A
+/// split pair cannot arise within one response (pause_turn is terminal), but a request that closes
+/// a live-pending server call committed by the previous request reaches it.
 fn note_partner_skip(site: &str, request: &str) {
     #[cfg(test)]
     let expected = PARTNER_SKIP_EXPECTED.with(std::cell::Cell::get);
@@ -5580,7 +5565,6 @@ fn note_partner_skip(site: &str, request: &str) {
     tracing::warn!(
         site,
         request,
-        policy = ?PARTNER_SKIP_POLICY,
         "Rollback skipped an entry: a Discovery partner is protected or committed"
     );
 }
