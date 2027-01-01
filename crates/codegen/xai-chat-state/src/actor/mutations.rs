@@ -3863,8 +3863,9 @@ impl ChatStateActor {
                     continue;
                 }
                 // Same remove-both-by-call_id partner cleanup as the unsettled rollback (formal
-                // xcheck point 3): a safety net, since a split pair is unreachable (pause_turn is
-                // terminal and seals no evidence), kept so the two rollback paths stay identical.
+                // xcheck point 3, fleet 2c602b201): a server partner outside the window leaves
+                // with it, a server Output whose Call is committed leaves alone (the Call stays
+                // live-pending), and any other committed partner skips the candidate (DropEntry).
                 // Every Discovery item in the window is removed on both arms below.
                 let partners = match discovery_partners_outside(
                     &self.state.conversation,
@@ -3883,6 +3884,15 @@ impl ChatStateActor {
                         continue;
                     }
                 };
+                debug_assert!(
+                    !partners.iter().chain(&(start..start + len).collect::<Vec<_>>()).any(|&idx| {
+                        matches!(
+                            self.state.conversation.get(idx),
+                            Some(ConversationItem::Discovery { item }) if item.is_client_executed()
+                        )
+                    }),
+                    "rejected-slice rollback reached a client-executed Discovery"
+                );
                 rolled_back_leases.push((cand.request.clone(), cand.lease));
                 for offset in 0..len {
                     let idx = start + offset;
@@ -3896,6 +3906,7 @@ impl ChatStateActor {
                         remove_indices.insert(idx);
                     }
                 }
+                claimed_indices.extend(partners.iter().copied());
                 remove_indices.extend(partners);
             }
         }
