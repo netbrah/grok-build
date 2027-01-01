@@ -35754,6 +35754,60 @@ async fn asb_pending_entry_rolls_back_after_reconcile_removed_a_later_slice() {
     assert!(actor.state.native.unsettled_primary_commits.is_empty());
 }
 
+/// formal item 5 (harness-lab 3d9031f): a plain rewrite below the checkpoint's committed boundary
+/// (here an inserted item) leaves checkpoint.record.history_boundary stale. The reconcile must
+/// not trust its item count: committed items now sit at and above it, and a rejected entry whose
+/// digests match one of them must not roll it back.
+#[tokio::test]
+async fn asb_stale_committed_boundary_is_not_trusted() {
+    use crate::persistence::native::history_boundary;
+    let (_disk, mut actor) = asb_session().await;
+    actor.push_user_message(ConversationItem::user("asb committed prompt"));
+    let committed_at = actor.state.conversation.len();
+    actor.push_message(ConversationItem::assistant("asb committed answer"));
+    let committed_len = actor.state.conversation.len();
+    let boundary = history_boundary(&actor.state.conversation[..committed_len]).unwrap();
+    std::sync::Arc::make_mut(actor.state.native.checkpoint.as_mut().unwrap())
+        .record
+        .history_boundary = boundary;
+    // A plain rewrite (no new checkpoint) inserts an item below the boundary, so the committed
+    // answer moves to committed_at + 1 == committed_len, the stale boundary's item count.
+    actor
+        .state
+        .conversation
+        .insert(1, ConversationItem::user("asb plain-rewrite insert"));
+    asb_arm_range(&mut actor, committed_at + 1, committed_at + 2, "stale");
+    let before = actor.state.conversation.len();
+    actor.reconcile_unsettled_primary_commits().await;
+    let conv = actor.state.conversation.clone();
+    assert!(
+        asb_texts(&conv).contains(&"a:asb committed answer".to_string()),
+        "a committed item above a stale boundary must not be rolled back: {conv:?}"
+    );
+    assert_eq!(conv.len(), before, "nothing is rolled back: {conv:?}");
+}
+
+fn asb_arm_range(actor: &mut ChatStateActor, start: usize, end: usize, tag: &str) {
+    use crate::persistence::native::{UnsettledPrimaryCommit, history_boundary};
+    let digests = actor.state.conversation[start..end]
+        .iter()
+        .map(|item| history_boundary(std::slice::from_ref(item)).unwrap().digest)
+        .collect();
+    actor
+        .state
+        .native
+        .unsettled_primary_commits
+        .push(UnsettledPrimaryCommit {
+            request: format!("asb-never-recorded-{tag}"),
+            lease: u64::MAX,
+            attempt: 1,
+            history_start: u64::try_from(start).unwrap(),
+            ordinary_digests: digests,
+            tool_call_ids: Vec::new(),
+            history_end: u64::try_from(actor.state.conversation.len()).unwrap(),
+        });
+}
+
 /// remove-both helper: push a rejected slice, arm an unsettled entry for it, return the slice start.
 fn remove_both_arm(actor: &mut ChatStateActor, slice: Vec<ConversationItem>, tag: &str) -> usize {
     use crate::persistence::native::{UnsettledPrimaryCommit, history_boundary};
@@ -35795,10 +35849,12 @@ fn remove_both_boundary(actor: &ChatStateActor) -> usize {
 
 /// Moves the committed boundary to items, standing in for a landed primary commit.
 fn remove_both_commit_to(actor: &mut ChatStateActor, items: usize) {
+    // formal item 5: a landed commit's boundary describes memory's prefix, digest included.
+    let boundary =
+        crate::persistence::native::history_boundary(&actor.state.conversation[..items]).unwrap();
     std::sync::Arc::make_mut(actor.state.native.checkpoint.as_mut().unwrap())
         .record
-        .history_boundary
-        .items = u64::try_from(items).unwrap();
+        .history_boundary = boundary;
 }
 
 fn remove_both_server_ids(conv: &[ConversationItem], id: &str) -> Vec<usize> {

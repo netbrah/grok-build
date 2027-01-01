@@ -3395,8 +3395,11 @@ impl ChatStateActor {
             }
             true
         };
-        let committed_boundary =
-            usize::try_from(checkpoint.record.history_boundary.items).unwrap_or(usize::MAX);
+        let committed_boundary = trusted_committed_boundary(
+            &self.state.conversation,
+            &checkpoint.record.history_boundary,
+            "reconcile_unsettled_primary_commits",
+        );
         let window_has_discovery = |start: usize, len: usize, conv: &[ConversationItem]| -> bool {
             start
                 .checked_add(len)
@@ -3835,8 +3838,11 @@ impl ChatStateActor {
             .collect();
         let mut claimed_indices = BTreeSet::new();
         let mut remove_indices = BTreeSet::new();
-        let disk_committed_boundary =
-            usize::try_from(checkpoint.record.history_boundary.items).unwrap_or(usize::MAX);
+        let disk_committed_boundary = trusted_committed_boundary(
+            &self.state.conversation,
+            &checkpoint.record.history_boundary,
+            "reconcile_rejected_primary_slices_from_disk",
+        );
         let mut rolled_back_leases: Vec<(String, u64)> = Vec::new();
         let mut deferred_dangling = false;
         let matches_window = |start: usize,
@@ -5703,6 +5709,37 @@ fn retarget_history_end(end: u64, before: &[Option<String>], after: &[Option<Str
         }
     };
     u64::try_from(new_end).unwrap_or(u64::MAX)
+}
+
+/// formal item 5 (harness-lab 3d9031f): the checkpoint's committed item count, trusted only
+/// while memory's prefix still hashes to the checkpoint's history boundary (the same check as
+/// reconcile_projection in actor/mod.rs). A plain rewrite on non-settling storage can change
+/// history below it without a new checkpoint. The boundary is then unknown and this returns
+/// usize::MAX: every index counts as possibly committed, so the rollback only takes slices that
+/// hold an unlinked Discovery and never removes a server partner. That is the safe side: a missed
+/// rollback, never a removed committed item.
+fn trusted_committed_boundary(
+    conversation: &[ConversationItem],
+    boundary: &xai_grok_sampling_types::conversation::native_search_history::NativeHistoryBoundary,
+    site: &'static str,
+) -> usize {
+    let intact = usize::try_from(boundary.items).ok().and_then(|items| {
+        conversation.get(..items).filter(|prefix| {
+            crate::persistence::native::history_boundary(prefix)
+                .is_ok_and(|current| current == *boundary)
+        })
+    });
+    match intact {
+        Some(prefix) => prefix.len(),
+        None => {
+            tracing::debug!(
+                site,
+                items = boundary.items,
+                "checkpoint history boundary no longer describes memory; committed boundary unknown"
+            );
+            usize::MAX
+        }
+    }
 }
 
 /// formal item 6: an unsettled primary entry matched no slice and leaves the unsettled set.
