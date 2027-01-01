@@ -482,6 +482,13 @@ pub mod native {
         /// Items past it belong to later turns and are never rolled back. An append_seq bound
         /// undershot after live removals that do not touch append_seq.
         pub history_end: u64,
+        /// Committed floor: the trusted committed boundary when this entry was built, capped at
+        /// history_start, carried through every later rewrite like history_end (formal Q3,
+        /// harness-lab 5093801). The rollback gate uses min(trusted boundary, committed_floor):
+        /// a settled rewrite writes a checkpoint whose boundary covers the whole rewritten
+        /// history, this entry's still-pending rejected slice included, and must not move the
+        /// gate over it.
+        pub committed_floor: u64,
     }
 
     /// Snapshot of an unacknowledged rewrite retained for C3 late-landing adoption (compound or plain).

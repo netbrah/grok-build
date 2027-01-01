@@ -3215,7 +3215,21 @@ impl ChatStateActor {
             ordinary_digests,
             tool_call_ids,
             history_end: u64::try_from(self.state.conversation.len()).unwrap_or(u64::MAX),
+            committed_floor: self.unsettled_committed_floor(pending.history_start()),
         }
+    }
+
+    /// formal Q3: an entry's committed floor at build, the trusted committed boundary capped at
+    /// the slice's start (an unknown boundary, usize::MAX, leaves the slice start).
+    pub(super) fn unsettled_committed_floor(&self, history_start: u64) -> u64 {
+        let trusted = self.state.native.checkpoint.as_ref().map_or(0, |checkpoint| {
+            trusted_committed_boundary(
+                &self.state.conversation,
+                &checkpoint.record.history_boundary,
+                "unsettled_committed_floor",
+            )
+        });
+        u64::try_from(trusted).unwrap_or(u64::MAX).min(history_start)
     }
 
     /// formal item 6: memory's per-item digests before a rewrite, only while an unsettled
@@ -3246,6 +3260,7 @@ impl ChatStateActor {
                 .filter_map(|owner| owner.unsettled_primary_commit.as_mut()),
         ) {
             entry.history_end = retarget_history_end(entry.history_end, &before, &after);
+            entry.committed_floor = retarget_history_end(entry.committed_floor, &before, &after);
         }
     }
 
@@ -3332,6 +3347,8 @@ impl ChatStateActor {
             let after = unsettled_item_digests(&self.state.conversation);
             for entry in reconcile_entries.iter_mut().chain(keep_pending.iter_mut()) {
                 entry.history_end = retarget_history_end(entry.history_end, &before, &after);
+                entry.committed_floor =
+                    retarget_history_end(entry.committed_floor, &before, &after);
             }
             if !settled {
                 keep_pending.extend(reconcile_entries);
@@ -3429,10 +3446,16 @@ impl ChatStateActor {
                     .checked_add(entry.ordinary_digests.len())
                     .is_some_and(|end| end <= end_limit)
             };
+            // formal Q3 (harness-lab 5093801): the window gate uses the lower of the trusted
+            // boundary and the entry's own committed floor, so a settled rewrite whose checkpoint
+            // now covers this pending slice does not hide it. The partner check below keeps the
+            // global boundary, so committed partners stay protected.
+            let gate_boundary = committed_boundary
+                .min(usize::try_from(entry.committed_floor).unwrap_or(usize::MAX));
             let preferred = usize::try_from(entry.history_start).ok();
             let matched_start = if let Some(start) = preferred
                 && within_limit(start)
-                && (start >= committed_boundary
+                && (start >= gate_boundary
                     || window_has_discovery(
                         start,
                         entry.ordinary_digests.len(),
@@ -3448,7 +3471,7 @@ impl ChatStateActor {
                 Some(start)
             } else if let Some(max_start) = end_limit.checked_sub(entry.ordinary_digests.len()) {
                 (0..=max_start).rev().find(|&start| {
-                    (start >= committed_boundary
+                    (start >= gate_boundary
                         || window_has_discovery(
                             start,
                             entry.ordinary_digests.len(),
@@ -3611,11 +3634,11 @@ impl ChatStateActor {
             // formal item 6: the entries left pending keep their slice end across this rollback
             // (it removed exactly remove_indices from the pre-rollback history).
             for entry in &mut keep_pending {
-                let end = usize::try_from(entry.history_end).unwrap_or(usize::MAX);
-                let below = remove_indices.range(..end).count();
-                entry.history_end = entry
-                    .history_end
-                    .saturating_sub(u64::try_from(below).unwrap_or(u64::MAX));
+                for index in [&mut entry.history_end, &mut entry.committed_floor] {
+                    let bound = usize::try_from(*index).unwrap_or(usize::MAX);
+                    let below = remove_indices.range(..bound).count();
+                    *index = index.saturating_sub(u64::try_from(below).unwrap_or(u64::MAX));
+                }
             }
             self.state.native.unsettled_primary_commits = keep_pending;
             true

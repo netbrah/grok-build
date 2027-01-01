@@ -29096,6 +29096,7 @@ async fn fleet_finding2_reused_tool_call_id_unanswered_rejected_slice_rolls_back
 
             // (B3) Finished lease that still carries a staged `unsettled_primary_commit` (Inactive passive path):
             pending_lease.finish();
+            let committed_floor = actor.unsettled_committed_floor(0);
             if let Some(owner) = actor.state.native.leases.get_mut(&pending_lease.ordinal()) {
                 owner.unsettled_primary_commit = Some(UnsettledPrimaryCommit {
                     request: pending_lease.request().to_owned(),
@@ -29105,6 +29106,7 @@ async fn fleet_finding2_reused_tool_call_id_unanswered_rejected_slice_rolls_back
                     ordinary_digests: Vec::new(),
                     tool_call_ids: Vec::new(),
                     history_end: u64::try_from(actor.state.conversation.len()).unwrap(),
+                    committed_floor,
                 });
             }
             assert_eq!(
@@ -35395,6 +35397,7 @@ fn rc_entry(
             .collect(),
         tool_call_ids: Vec::new(),
         history_end: u64::try_from(start + len).unwrap(),
+        committed_floor: actor.unsettled_committed_floor(u64::try_from(start).unwrap()),
     }
 }
 
@@ -35614,6 +35617,7 @@ async fn reconcile_fallback_does_not_match_live_turn() {
     let mut entry = rc_entry(&actor, "apex-fallback-never-recorded", slice_at, 1);
     // A stale recorded start: the preferred match misses and the fallback search runs.
     entry.history_start = u64::try_from(slice_at + 1).unwrap();
+    entry.committed_floor = actor.unsettled_committed_floor(entry.history_start);
     actor.state.native.unsettled_primary_commits.push(entry);
     actor.push_user_message(ConversationItem::user("live turn prompt"));
     actor.push_message(ConversationItem::assistant("Done."));
@@ -35664,6 +35668,7 @@ fn asb_arm(actor: &mut ChatStateActor, start: usize, tag: &str) {
             ordinary_digests: digests,
             tool_call_ids: Vec::new(),
             history_end: u64::try_from(actor.state.conversation.len()).unwrap(),
+            committed_floor: actor.unsettled_committed_floor(u64::try_from(start).unwrap()),
         });
 }
 
@@ -35754,58 +35759,166 @@ async fn asb_pending_entry_rolls_back_after_reconcile_removed_a_later_slice() {
     assert!(actor.state.native.unsettled_primary_commits.is_empty());
 }
 
-/// formal item 5 (harness-lab 3d9031f): a plain rewrite below the checkpoint's committed boundary
-/// (here an inserted item) leaves checkpoint.record.history_boundary stale. The reconcile must
-/// not trust its item count: committed items now sit at and above it, and a rejected entry whose
-/// digests match one of them must not roll it back.
+/// formal Q3 (harness-lab 5093801, Q3_settle_pop__NoMiss V): the same case on settling storage,
+/// where every rewrite writes a compound checkpoint whose boundary covers the whole rewritten
+/// history, the still-armed rejected slice included. The entry's committed floor keeps the gate
+/// at the boundary it had at build, so the slice still rolls back.
+#[tokio::test]
+async fn q3_settle_rejected_slice_rolls_back_after_stranded_reminder_pop() {
+    let (_disk, mut actor, _items, _base) = n15w_session().await;
+    assert!(actor.rewrites_settle(), "setup: settled rewrites write checkpoints");
+    actor.push_user_message(ConversationItem::user("asb rejected prompt"));
+    let slice_at = actor.state.conversation.len();
+    actor.push_message(ConversationItem::assistant("asb rejected answer"));
+    asb_arm(&mut actor, slice_at, "pop");
+    actor.push_message(ConversationItem::length_continue_reminder("continue"));
+    actor.pop_stranded_continue_reminder();
+    assert!(actor.reconcile_unsettled_primary_commits().await);
+    let conv = actor.state.conversation.clone();
+    assert!(
+        !asb_texts(&conv).contains(&"a:asb rejected answer".to_string()),
+        "the rejected slice must be rolled back after the reminder pop: {conv:?}"
+    );
+    assert_eq!(conv.len(), slice_at, "exactly the rejected slice leaves: {conv:?}");
+    assert!(actor.state.native.unsettled_primary_commits.is_empty());
+}
+
+/// formal Q3 (harness-lab 5093801, Q3_settle_removelive__NoMiss V): the same case on settling storage,
+/// where every rewrite writes a compound checkpoint whose boundary covers the whole rewritten
+/// history, the still-armed rejected slice included. The entry's committed floor keeps the gate
+/// at the boundary it had at build, so the slice still rolls back.
+#[tokio::test]
+async fn q3_settle_pending_entry_rolls_back_after_reconcile_removed_a_later_slice() {
+    let (_disk, mut actor, _items, _base) = n15w_session().await;
+    assert!(actor.rewrites_settle(), "setup: settled rewrites write checkpoints");
+    actor.push_user_message(ConversationItem::user("asb first prompt"));
+    let first_at = actor.state.conversation.len();
+    actor.push_message(ConversationItem::assistant("asb first answer"));
+    asb_arm(&mut actor, first_at, "first");
+    actor.push_user_message(ConversationItem::user("asb second prompt"));
+    let second_at = actor.state.conversation.len();
+    actor.push_message(ConversationItem::assistant("asb second answer"));
+    asb_arm(&mut actor, second_at, "second");
+    let record = |resolution: &str| {
+        serde_json::json!({
+            "primary_resolution": resolution,
+            "request": "asb-never-recorded-first",
+            "lease": u64::MAX,
+            "attempt": 1,
+            "occurrence": 0,
+            "authorized_at_evidence": false,
+            "intended_digest": "0".repeat(64),
+            "ordinary_digest": "1".repeat(64),
+            "intended_members": 0,
+            "ordinary_items": 1,
+            "observed_bytes": 0,
+        })
+    };
+    let set_first = |actor: &mut ChatStateActor, resolution: &str| {
+        let checkpoint = std::sync::Arc::make_mut(actor.state.native.checkpoint.as_mut().unwrap());
+        checkpoint
+            .ledger
+            .transitions
+            .retain(|value| value.get("request").and_then(|v| v.as_str()) != Some("asb-never-recorded-first"));
+        checkpoint.ledger.transitions.push(record(resolution));
+    };
+    set_first(&mut actor, "Pending");
+    assert!(actor.reconcile_unsettled_primary_commits().await);
+    let conv = actor.state.conversation.clone();
+    assert!(
+        !asb_texts(&conv).contains(&"a:asb second answer".to_string()),
+        "precondition: the later rejected slice is rolled back: {conv:?}"
+    );
+    assert_eq!(actor.state.native.unsettled_primary_commits.len(), 1, "the first entry stays pending");
+    set_first(&mut actor, "Rejected");
+    assert!(actor.reconcile_unsettled_primary_commits().await);
+    let conv = actor.state.conversation.clone();
+    assert!(
+        !asb_texts(&conv).contains(&"a:asb first answer".to_string()),
+        "the earlier rejected slice must still be rolled back: {conv:?}"
+    );
+    assert!(actor.state.native.unsettled_primary_commits.is_empty());
+}
+
+/// formal Q3 (harness-lab 5093801, Q3_settle_inslive__NoMiss V): a settled rewrite that inserts
+/// in the live region (past the slice) moves the checkpoint boundary over the rejected slice;
+/// the slice must still roll back and the live item stays.
+#[tokio::test]
+async fn q3_settle_rejected_slice_rolls_back_after_live_insert() {
+    let (_disk, mut actor, _items, _base) = n15w_session().await;
+    assert!(actor.rewrites_settle(), "setup: settled rewrites write checkpoints");
+    actor.push_user_message(ConversationItem::user("asb rejected prompt"));
+    let slice_at = actor.state.conversation.len();
+    actor.push_message(ConversationItem::assistant("asb rejected answer"));
+    asb_arm(&mut actor, slice_at, "inslive");
+    actor.push_user_message(ConversationItem::user("asb live prompt"));
+    // Not a tail-only append (that path writes no checkpoint): the insert lands between the
+    // slice and the live prompt, so it settles as a compound rewrite.
+    actor.rewrite_history(super::mutations::HistoryRewrite::IntegrityRepair, |conversation| {
+        conversation.insert(slice_at + 1, ConversationItem::assistant("asb live insert"));
+        1
+    });
+    assert!(actor.state.native.pending_rewrite.is_some(), "setup: a queued compound rewrite");
+    assert!(actor.reconcile_unsettled_primary_commits().await);
+    let conv = actor.state.conversation.clone();
+    assert!(
+        !asb_texts(&conv).contains(&"a:asb rejected answer".to_string()),
+        "the rejected slice must be rolled back after the settled live insert: {conv:?}"
+    );
+    assert!(
+        asb_texts(&conv).contains(&"a:asb live insert".to_string()),
+        "the live insert stays: {conv:?}"
+    );
+    assert!(actor.state.native.unsettled_primary_commits.is_empty());
+}
+
+/// formal item 5 (harness-lab 3d9031f) with the Q3 floor (harness-lab 5093801): a plain rewrite
+/// below the checkpoint's committed boundary (here an inserted item) leaves
+/// checkpoint.record.history_boundary stale, so the reconcile no longer trusts its item count.
+/// The rejected entry's own committed floor (the trusted boundary when it was built, carried
+/// through the rewrite) still gates the window: the rejected slice rolls back and the committed
+/// answer below the floor stays.
 #[tokio::test]
 async fn asb_stale_committed_boundary_is_not_trusted() {
     use crate::persistence::native::history_boundary;
     let (_disk, mut actor) = asb_session().await;
     actor.push_user_message(ConversationItem::user("asb committed prompt"));
-    let committed_at = actor.state.conversation.len();
     actor.push_message(ConversationItem::assistant("asb committed answer"));
     let committed_len = actor.state.conversation.len();
     let boundary = history_boundary(&actor.state.conversation[..committed_len]).unwrap();
     std::sync::Arc::make_mut(actor.state.native.checkpoint.as_mut().unwrap())
         .record
         .history_boundary = boundary;
-    // A plain rewrite (no new checkpoint) inserts an item below the boundary, so the committed
-    // answer moves to committed_at + 1 == committed_len, the stale boundary's item count.
-    actor
-        .state
-        .conversation
-        .insert(1, ConversationItem::user("asb plain-rewrite insert"));
-    asb_arm_range(&mut actor, committed_at + 1, committed_at + 2, "stale");
+    let slice_at = actor.state.conversation.len();
+    actor.push_message(ConversationItem::assistant("asb rejected answer"));
+    asb_arm(&mut actor, slice_at, "stale");
+    assert_eq!(
+        actor.state.native.unsettled_primary_commits[0].committed_floor,
+        u64::try_from(committed_len).unwrap(),
+        "the floor is the trusted boundary at build"
+    );
+    // A plain rewrite (no new checkpoint) inserts an item below the boundary.
+    actor.rewrite_history(super::mutations::HistoryRewrite::IntegrityRepair, |conversation| {
+        conversation.insert(1, ConversationItem::user("asb plain-rewrite insert"));
+        1
+    });
+    assert_eq!(
+        actor.state.native.unsettled_primary_commits[0].committed_floor,
+        u64::try_from(committed_len + 1).unwrap(),
+        "the floor follows the insert below it"
+    );
     let before = actor.state.conversation.len();
-    actor.reconcile_unsettled_primary_commits().await;
+    assert!(actor.reconcile_unsettled_primary_commits().await);
     let conv = actor.state.conversation.clone();
     assert!(
         asb_texts(&conv).contains(&"a:asb committed answer".to_string()),
-        "a committed item above a stale boundary must not be rolled back: {conv:?}"
+        "the committed answer below the floor stays: {conv:?}"
     );
-    assert_eq!(conv.len(), before, "nothing is rolled back: {conv:?}");
-}
-
-fn asb_arm_range(actor: &mut ChatStateActor, start: usize, end: usize, tag: &str) {
-    use crate::persistence::native::{UnsettledPrimaryCommit, history_boundary};
-    let digests = actor.state.conversation[start..end]
-        .iter()
-        .map(|item| history_boundary(std::slice::from_ref(item)).unwrap().digest)
-        .collect();
-    actor
-        .state
-        .native
-        .unsettled_primary_commits
-        .push(UnsettledPrimaryCommit {
-            request: format!("asb-never-recorded-{tag}"),
-            lease: u64::MAX,
-            attempt: 1,
-            history_start: u64::try_from(start).unwrap(),
-            ordinary_digests: digests,
-            tool_call_ids: Vec::new(),
-            history_end: u64::try_from(actor.state.conversation.len()).unwrap(),
-        });
+    assert!(
+        !asb_texts(&conv).contains(&"a:asb rejected answer".to_string()),
+        "the rejected slice rolls back under a stale boundary: {conv:?}"
+    );
+    assert_eq!(conv.len(), before - 1, "exactly the rejected slice leaves: {conv:?}");
 }
 
 /// remove-both helper: push a rejected slice, arm an unsettled entry for it, return the slice start.
@@ -35831,6 +35944,7 @@ fn remove_both_arm(actor: &mut ChatStateActor, slice: Vec<ConversationItem>, tag
             ordinary_digests: digests,
             tool_call_ids: Vec::new(),
             history_end: u64::try_from(actor.state.conversation.len()).unwrap(),
+            committed_floor: actor.unsettled_committed_floor(u64::try_from(start).unwrap()),
         });
     start
 }
