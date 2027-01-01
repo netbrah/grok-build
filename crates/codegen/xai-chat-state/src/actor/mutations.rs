@@ -1260,7 +1260,11 @@ impl ChatStateActor {
         if snapshots_capture {
             self.snapshot_turn_slice();
         }
+        let ends_before = self.unsettled_end_snapshot();
         let changed = mutate(&mut self.state.conversation);
+        if changed > 0 {
+            self.retarget_unsettled_primary_ends(ends_before);
+        }
         let mut disk_ack = None;
         if changed > 0 {
             self.state.native.loaded_pin = None; // kp-wedge item 1: a whole-file write
@@ -1625,7 +1629,9 @@ impl ChatStateActor {
                 if snapshots_capture {
                     self.snapshot_turn_slice();
                 }
+                let ends_before = self.unsettled_end_snapshot();
                 self.state.conversation = candidate;
+                self.retarget_unsettled_primary_ends(ends_before);
                 self.state.native.loaded_pin = None; // kp-wedge item 1: a whole-file write
                 self.state.native.load_disk_baseline = None;
                 self.note_native_history_change();
@@ -2110,7 +2116,9 @@ impl ChatStateActor {
         }
         let base_estimate = super::state::estimate_conversation_tokens(&items);
         let estimated_tokens = reseed.then(|| self.reseed_total_tokens(base_estimate));
+        let ends_before = self.unsettled_end_snapshot();
         self.state.conversation = items;
+        self.retarget_unsettled_primary_ends(ends_before);
         // The chat file now holds the canonical image (kp-wedge item 1).
         self.state.native.loaded_pin = None;
         self.state.native.load_disk_baseline = None;
@@ -3206,7 +3214,38 @@ impl ChatStateActor {
             history_start: pending.history_start(),
             ordinary_digests,
             tool_call_ids,
-            append_seq_at_build: self.state.native.append_seq,
+            history_end: u64::try_from(self.state.conversation.len()).unwrap_or(u64::MAX),
+        }
+    }
+
+    /// formal item 6: memory's per-item digests before a rewrite, only while an unsettled
+    /// primary entry (armed or staged on a lease) could need its slice end carried across it.
+    pub(super) fn unsettled_end_snapshot(&self) -> Option<Vec<Option<String>>> {
+        let any = !self.state.native.unsettled_primary_commits.is_empty()
+            || self
+                .state
+                .native
+                .leases
+                .values()
+                .any(|owner| owner.unsettled_primary_commit.is_some());
+        any.then(|| unsettled_item_digests(&self.state.conversation))
+    }
+
+    /// formal item 6: carry every unsettled entry's slice end from the snapshot to memory's
+    /// current history.
+    pub(super) fn retarget_unsettled_primary_ends(&mut self, before: Option<Vec<Option<String>>>) {
+        let Some(before) = before else {
+            return;
+        };
+        let after = unsettled_item_digests(&self.state.conversation);
+        let native = &mut self.state.native;
+        for entry in native.unsettled_primary_commits.iter_mut().chain(
+            native
+                .leases
+                .values_mut()
+                .filter_map(|owner| owner.unsettled_primary_commit.as_mut()),
+        ) {
+            entry.history_end = retarget_history_end(entry.history_end, &before, &after);
         }
     }
 
@@ -3285,10 +3324,20 @@ impl ChatStateActor {
         }
         // Settle any pre-existing pending rewrite BEFORE computing protected/item indices so
         // an earlier shift (e.g. prepended System or pruned prefix) cannot misalign `remove_indices`.
-        if self.state.native.pending_rewrite.is_some() && !self.settle_native_rewrite().await {
-            keep_pending.extend(reconcile_entries);
-            self.state.native.unsettled_primary_commits = keep_pending;
-            return false;
+        if self.state.native.pending_rewrite.is_some() {
+            // formal item 6: the entries taken above are out of the actor's list while the
+            // pending rewrite settles, so carry their slice ends across it here.
+            let before = unsettled_item_digests(&self.state.conversation);
+            let settled = self.settle_native_rewrite().await;
+            let after = unsettled_item_digests(&self.state.conversation);
+            for entry in reconcile_entries.iter_mut().chain(keep_pending.iter_mut()) {
+                entry.history_end = retarget_history_end(entry.history_end, &before, &after);
+            }
+            if !settled {
+                keep_pending.extend(reconcile_entries);
+                self.state.native.unsettled_primary_commits = keep_pending;
+                return false;
+            }
         }
         if self.state.native.unavailable.is_some() || self.state.native.reload_after_reject {
             keep_pending.extend(reconcile_entries);
@@ -3365,17 +3414,13 @@ impl ChatStateActor {
                 entry_slices.push(None);
                 continue;
             }
-            // apex fallback bound: the rejected attempt's slice ends no later than the items that
-            // existed when the entry was built; anything appended since (the live turn) is out of
-            // reach for both the preferred match and the latest-match fallback.
-            let appended_since = usize::try_from(
-                self.state
-                    .native
-                    .append_seq
-                    .wrapping_sub(entry.append_seq_at_build),
-            )
-            .unwrap_or(usize::MAX);
-            let end_limit = item_digests.len().saturating_sub(appended_since);
+            // apex fallback bound: the rejected attempt's slice ends no later than its tracked
+            // history_end; anything appended since (the live turn) is out of reach for both the
+            // preferred match and the latest-match fallback. history_end follows live removals
+            // (formal item 6, harness-lab 3d9031f), which an append_seq count could not.
+            let end_limit = usize::try_from(entry.history_end)
+                .unwrap_or(usize::MAX)
+                .min(item_digests.len());
             let within_limit = |start: usize| {
                 start
                     .checked_add(entry.ordinary_digests.len())
@@ -3452,6 +3497,15 @@ impl ChatStateActor {
                         remove_indices.remove(&idx);
                     }
                 }
+            }
+        }
+        // formal item 6: an entry whose slice matched nothing leaves the unsettled set below.
+        // That is expected when its slice is already gone (an earlier adoption removed it, and
+        // its call ids still clear orphan synthetic results), so it is logged and counted, not
+        // asserted.
+        for (entry, slice) in reconcile_entries.iter().zip(&entry_slices) {
+            if !entry.ordinary_digests.is_empty() && slice.is_none() {
+                note_unmatched_unsettled_drop("reconcile_unsettled_primary_commits", entry);
             }
         }
         remove_indices.extend(partner_indices);
@@ -3551,6 +3605,15 @@ impl ChatStateActor {
                 removed_items = remove_indices.len(),
                 "Reconciled uncommitted primary response items after non-landing commit"
             );
+            // formal item 6: the entries left pending keep their slice end across this rollback
+            // (it removed exactly remove_indices from the pre-rollback history).
+            for entry in &mut keep_pending {
+                let end = usize::try_from(entry.history_end).unwrap_or(usize::MAX);
+                let below = remove_indices.range(..end).count();
+                entry.history_end = entry
+                    .history_end
+                    .saturating_sub(u64::try_from(below).unwrap_or(u64::MAX));
+            }
             self.state.native.unsettled_primary_commits = keep_pending;
             true
         } else {
@@ -5560,6 +5623,107 @@ thread_local! {
     /// Tests that drive the skip branch on purpose silence its debug assert.
     pub(super) static PARTNER_SKIP_EXPECTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
+
+/// formal item 6: per-item history digests, the alignment key for carrying slice ends.
+fn unsettled_item_digests(conversation: &[ConversationItem]) -> Vec<Option<String>> {
+    conversation
+        .iter()
+        .map(|item| {
+            crate::persistence::native::history_boundary(std::slice::from_ref(item))
+                .ok()
+                .map(|boundary| boundary.digest)
+        })
+        .collect()
+}
+
+/// formal item 6 (harness-lab 3d9031f, ASB_tracked_live__Bound): carry a slice end from the
+/// history before a rewrite to the history after it. Always errs low: a slice end that lands too
+/// early only misses a rollback (the entry is then dropped and logged), while one too late could
+/// reach the live turn.
+/// - Same length: an in-place rewrite, the end stays.
+/// - Shorter and a subsequence: removal. Each kept item matches the latest possible earlier
+///   item, so removed items count as early as possible; the end is the number of kept items
+///   that were before it.
+/// - Longer and a supersequence: insertion. Each old item matches the earliest possible new
+///   item; the end follows the slice's last item.
+/// - Anything else: assume every removed item was before the end.
+fn retarget_history_end(end: u64, before: &[Option<String>], after: &[Option<String>]) -> u64 {
+    let end = usize::try_from(end).unwrap_or(usize::MAX).min(before.len());
+    let fallback = || {
+        end.min(after.len())
+            .saturating_sub(before.len().saturating_sub(after.len()))
+    };
+    let new_end = if after.len() == before.len() {
+        end
+    } else if after.len() < before.len() {
+        let mut kept_before_end = 0usize;
+        let mut next = before.len();
+        let mut subsequence = true;
+        for digest in after.iter().rev() {
+            match before[..next].iter().rposition(|old| old == digest) {
+                Some(position) => {
+                    if position < end {
+                        kept_before_end += 1;
+                    }
+                    next = position;
+                }
+                None => {
+                    subsequence = false;
+                    break;
+                }
+            }
+        }
+        if subsequence {
+            kept_before_end
+        } else {
+            fallback()
+        }
+    } else {
+        let mut next = 0usize;
+        let mut last = None;
+        let mut subsequence = true;
+        for (index, digest) in before.iter().enumerate() {
+            match after[next..].iter().position(|new| new == digest) {
+                Some(offset) => {
+                    if index + 1 == end {
+                        last = Some(next + offset + 1);
+                    }
+                    next += offset + 1;
+                }
+                None => {
+                    subsequence = false;
+                    break;
+                }
+            }
+        }
+        match (subsequence, end) {
+            (true, 0) => 0,
+            (true, _) => last.unwrap_or_else(fallback),
+            (false, _) => fallback(),
+        }
+    };
+    u64::try_from(new_end).unwrap_or(u64::MAX)
+}
+
+/// formal item 6: an unsettled primary entry matched no slice and leaves the unsettled set.
+/// Counted in UNMATCHED_UNSETTLED_DROPS.
+fn note_unmatched_unsettled_drop(
+    site: &'static str,
+    entry: &crate::persistence::native::UnsettledPrimaryCommit,
+) {
+    UNMATCHED_UNSETTLED_DROPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    tracing::warn!(
+        site,
+        request = %entry.request,
+        lease = entry.lease,
+        attempt = entry.attempt,
+        "unsettled primary entry matched no slice and is dropped"
+    );
+}
+
+/// Process-wide count of unsettled primary entries dropped because they matched no slice.
+pub(crate) static UNMATCHED_UNSETTLED_DROPS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
 /// A partner skip drops the entry (DropEntry). It asserts in debug builds and logs in release. A
 /// split pair cannot arise within one response (pause_turn is terminal), but a request that closes

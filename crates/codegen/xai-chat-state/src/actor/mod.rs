@@ -3234,7 +3234,9 @@ impl ChatStateActor {
         // overhead already in the estimate is kept. Flooring the estimate to the new history's
         // size lost that overhead and let a history over the window by it through.
         let before = state::estimate_conversation_tokens(&self.state.conversation);
+        let ends_before = self.unsettled_end_snapshot();
         self.state.conversation = conversation;
+        self.retarget_unsettled_primary_ends(ends_before);
         let after = state::estimate_conversation_tokens(&self.state.conversation);
         // kp-bud N-me2 (formal HANDOFF-formal-kpbud-estimate-delta.md): the delta alone inherits a
         // base that already lags the history (a resumed session whose persisted total predates

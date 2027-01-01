@@ -29104,7 +29104,7 @@ async fn fleet_finding2_reused_tool_call_id_unanswered_rejected_slice_rolls_back
                     history_start: 0,
                     ordinary_digests: Vec::new(),
                     tool_call_ids: Vec::new(),
-                    append_seq_at_build: actor.state.native.append_seq,
+                    history_end: u64::try_from(actor.state.conversation.len()).unwrap(),
                 });
             }
             assert_eq!(
@@ -35394,7 +35394,7 @@ fn rc_entry(
             .map(rc_digest)
             .collect(),
         tool_call_ids: Vec::new(),
-        append_seq_at_build: actor.state.native.append_seq,
+        history_end: u64::try_from(start + len).unwrap(),
     }
 }
 
@@ -35560,8 +35560,7 @@ async fn reconcile_at_flush_after_output_keeps_pair() {
         .await;
     assert_eq!(actor.state.deferred_pushes.len(), 1, "setup: the push waits");
     // Armed while the push waits: the slice predates the open Call.
-    let mut entry = rc_entry(&actor, "rc-flush", s, 1);
-    entry.append_seq_at_build = entry.append_seq_at_build.wrapping_sub(1);
+    let entry = rc_entry(&actor, "rc-flush", s, 1);
     actor.state.native.unsettled_primary_commits.push(entry);
     let output = rc_client_output("toolu_rc_flush");
     actor
@@ -35631,6 +35630,189 @@ async fn reconcile_fallback_does_not_match_live_turn() {
         "the rejected attempt's own slice is the one rolled back: {conv:?}"
     );
 }
+
+
+/// formal items 5 and 6 run on the plain (non-settling) rewrite path: no legacy head anchor and
+/// storage that does not ack rewrites, so a rewrite does not write a new checkpoint.
+async fn asb_session() -> (KpbDisk, ChatStateActor) {
+    let (base, items, _) = kpb_completed();
+    let disk = KpbDisk::with(&base);
+    *disk.history.lock().unwrap() = items.clone();
+    let mut actor = kpb_session(&items, &disk).await;
+    actor.state.sampling_config = kpb_messages_config();
+    assert!(!actor.rewrites_settle(), "setup: the plain rewrite path");
+    (disk, actor)
+}
+
+/// Arms an unsettled entry for conversation[start..] (the rejected attempt's slice, already in
+/// memory), the way build_unsettled_primary_commit does.
+fn asb_arm(actor: &mut ChatStateActor, start: usize, tag: &str) {
+    use crate::persistence::native::{UnsettledPrimaryCommit, history_boundary};
+    let digests = actor.state.conversation[start..]
+        .iter()
+        .map(|item| history_boundary(std::slice::from_ref(item)).unwrap().digest)
+        .collect();
+    actor
+        .state
+        .native
+        .unsettled_primary_commits
+        .push(UnsettledPrimaryCommit {
+            request: format!("asb-never-recorded-{tag}"),
+            lease: u64::MAX,
+            attempt: 1,
+            history_start: u64::try_from(start).unwrap(),
+            ordinary_digests: digests,
+            tool_call_ids: Vec::new(),
+            history_end: u64::try_from(actor.state.conversation.len()).unwrap(),
+        });
+}
+
+fn asb_texts(conv: &[ConversationItem]) -> Vec<String> {
+    conv.iter()
+        .filter_map(|item| match item {
+            ConversationItem::Assistant(a) => Some(format!("a:{}", a.content)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// formal item 6 (harness-lab 3d9031f, AppendSeqBound ASB_code_pop V): a rejected primary's
+/// entry, then a LengthContinue reminder, then PopStrandedContinueReminder (a live removal that
+/// does not touch append_seq), then reconcile. The entry's bound must follow the removal so the
+/// rejected slice is still rolled back.
+#[tokio::test]
+async fn asb_rejected_slice_rolls_back_after_stranded_reminder_pop() {
+    let (_disk, mut actor) = asb_session().await;
+    actor.push_user_message(ConversationItem::user("asb rejected prompt"));
+    let slice_at = actor.state.conversation.len();
+    actor.push_message(ConversationItem::assistant("asb rejected answer"));
+    asb_arm(&mut actor, slice_at, "pop");
+    actor.push_message(ConversationItem::length_continue_reminder("continue"));
+    actor.pop_stranded_continue_reminder();
+    assert!(actor.reconcile_unsettled_primary_commits().await);
+    let conv = actor.state.conversation.clone();
+    assert!(
+        !asb_texts(&conv).contains(&"a:asb rejected answer".to_string()),
+        "the rejected slice must be rolled back after the reminder pop: {conv:?}"
+    );
+    assert_eq!(conv.len(), slice_at, "exactly the rejected slice leaves: {conv:?}");
+    assert!(actor.state.native.unsettled_primary_commits.is_empty());
+}
+
+/// formal item 6 (harness-lab 3d9031f, ASB_code_removelive V): the reconcile itself removes a
+/// later entry's slice while an earlier entry stays Pending. When the earlier entry is later
+/// Rejected, its bound must not count the removed later slice as still present.
+#[tokio::test]
+async fn asb_pending_entry_rolls_back_after_reconcile_removed_a_later_slice() {
+    let (_disk, mut actor) = asb_session().await;
+    actor.push_user_message(ConversationItem::user("asb first prompt"));
+    let first_at = actor.state.conversation.len();
+    actor.push_message(ConversationItem::assistant("asb first answer"));
+    asb_arm(&mut actor, first_at, "first");
+    actor.push_user_message(ConversationItem::user("asb second prompt"));
+    let second_at = actor.state.conversation.len();
+    actor.push_message(ConversationItem::assistant("asb second answer"));
+    asb_arm(&mut actor, second_at, "second");
+    let record = |resolution: &str| {
+        serde_json::json!({
+            "primary_resolution": resolution,
+            "request": "asb-never-recorded-first",
+            "lease": u64::MAX,
+            "attempt": 1,
+            "occurrence": 0,
+            "authorized_at_evidence": false,
+            "intended_digest": "0".repeat(64),
+            "ordinary_digest": "1".repeat(64),
+            "intended_members": 0,
+            "ordinary_items": 1,
+            "observed_bytes": 0,
+        })
+    };
+    let set_first = |actor: &mut ChatStateActor, resolution: &str| {
+        let checkpoint = std::sync::Arc::make_mut(actor.state.native.checkpoint.as_mut().unwrap());
+        checkpoint
+            .ledger
+            .transitions
+            .retain(|value| value.get("request").and_then(|v| v.as_str()) != Some("asb-never-recorded-first"));
+        checkpoint.ledger.transitions.push(record(resolution));
+    };
+    set_first(&mut actor, "Pending");
+    assert!(actor.reconcile_unsettled_primary_commits().await);
+    let conv = actor.state.conversation.clone();
+    assert!(
+        !asb_texts(&conv).contains(&"a:asb second answer".to_string()),
+        "precondition: the later rejected slice is rolled back: {conv:?}"
+    );
+    assert_eq!(actor.state.native.unsettled_primary_commits.len(), 1, "the first entry stays pending");
+    set_first(&mut actor, "Rejected");
+    assert!(actor.reconcile_unsettled_primary_commits().await);
+    let conv = actor.state.conversation.clone();
+    assert!(
+        !asb_texts(&conv).contains(&"a:asb first answer".to_string()),
+        "the earlier rejected slice must still be rolled back: {conv:?}"
+    );
+    assert!(actor.state.native.unsettled_primary_commits.is_empty());
+}
+
+/// remove-both helper: push a rejected slice, arm an unsettled entry for it, return the slice start.
+fn remove_both_arm(actor: &mut ChatStateActor, slice: Vec<ConversationItem>, tag: &str) -> usize {
+    use crate::persistence::native::{UnsettledPrimaryCommit, history_boundary};
+    let start = actor.state.conversation.len();
+    for item in slice {
+        actor.push_message(item);
+    }
+    let digests = actor.state.conversation[start..]
+        .iter()
+        .map(|item| history_boundary(std::slice::from_ref(item)).unwrap().digest)
+        .collect();
+    actor
+        .state
+        .native
+        .unsettled_primary_commits
+        .push(UnsettledPrimaryCommit {
+            request: format!("remove-both-never-recorded-{tag}"),
+            lease: u64::MAX,
+            attempt: 1,
+            history_start: u64::try_from(start).unwrap(),
+            ordinary_digests: digests,
+            tool_call_ids: Vec::new(),
+            history_end: u64::try_from(actor.state.conversation.len()).unwrap(),
+        });
+    start
+}
+
+fn remove_both_discovery(raw: serde_json::Value) -> ConversationItem {
+    ConversationItem::Discovery {
+        item: xai_grok_sampling_types::conversation::tool_search::ToolSearchItem::from_wire(raw)
+            .unwrap(),
+    }
+}
+
+fn remove_both_boundary(actor: &ChatStateActor) -> usize {
+    usize::try_from(actor.state.native.checkpoint.as_ref().unwrap().record.history_boundary.items)
+        .unwrap()
+}
+
+/// Moves the committed boundary to items, standing in for a landed primary commit.
+fn remove_both_commit_to(actor: &mut ChatStateActor, items: usize) {
+    std::sync::Arc::make_mut(actor.state.native.checkpoint.as_mut().unwrap())
+        .record
+        .history_boundary
+        .items = u64::try_from(items).unwrap();
+}
+
+fn remove_both_server_ids(conv: &[ConversationItem], id: &str) -> Vec<usize> {
+    conv.iter()
+        .enumerate()
+        .filter(|(_, item)| {
+            matches!(item, ConversationItem::Discovery { item } if item.call_id() == Some(id))
+        })
+        .map(|(idx, _)| idx)
+        .collect()
+}
+
+/// remove-both: a server tool_search pair split across the rejected slice's boundary (the call
+/// just before the slice, the result inside it) is removed as a pair, so no orphan half is left.
 
 /// apex r3 test 1 / formal RMOUT: the slice holds a server Call; its Output sits outside the
 /// slice. Both go, and no orphan Discovery remains.
@@ -36130,62 +36312,6 @@ async fn remove_both_normal_rollback_unchanged() {
     assert!(actor.state.native.unsettled_primary_commits.is_empty());
 }
 
-/// remove-both helper: push a rejected slice, arm an unsettled entry for it, return the slice start.
-fn remove_both_arm(actor: &mut ChatStateActor, slice: Vec<ConversationItem>, tag: &str) -> usize {
-    use crate::persistence::native::{UnsettledPrimaryCommit, history_boundary};
-    let start = actor.state.conversation.len();
-    for item in slice {
-        actor.push_message(item);
-    }
-    let digests = actor.state.conversation[start..]
-        .iter()
-        .map(|item| history_boundary(std::slice::from_ref(item)).unwrap().digest)
-        .collect();
-    actor
-        .state
-        .native
-        .unsettled_primary_commits
-        .push(UnsettledPrimaryCommit {
-            request: format!("remove-both-never-recorded-{tag}"),
-            lease: u64::MAX,
-            attempt: 1,
-            history_start: u64::try_from(start).unwrap(),
-            ordinary_digests: digests,
-            tool_call_ids: Vec::new(),
-            append_seq_at_build: actor.state.native.append_seq,
-        });
-    start
-}
-
-fn remove_both_discovery(raw: serde_json::Value) -> ConversationItem {
-    ConversationItem::Discovery {
-        item: xai_grok_sampling_types::conversation::tool_search::ToolSearchItem::from_wire(raw)
-            .unwrap(),
-    }
-}
-
-fn remove_both_boundary(actor: &ChatStateActor) -> usize {
-    usize::try_from(actor.state.native.checkpoint.as_ref().unwrap().record.history_boundary.items)
-        .unwrap()
-}
-
-/// Moves the committed boundary to items, standing in for a landed primary commit.
-fn remove_both_commit_to(actor: &mut ChatStateActor, items: usize) {
-    std::sync::Arc::make_mut(actor.state.native.checkpoint.as_mut().unwrap())
-        .record
-        .history_boundary
-        .items = u64::try_from(items).unwrap();
-}
-
-fn remove_both_server_ids(conv: &[ConversationItem], id: &str) -> Vec<usize> {
-    conv.iter()
-        .enumerate()
-        .filter(|(_, item)| {
-            matches!(item, ConversationItem::Discovery { item } if item.call_id() == Some(id))
-        })
-        .map(|(idx, _)| idx)
-        .collect()
-}
 
 /// formal np-ship item 7: a Discovery item without a call_id inside a rolled-back slice has no
 /// findable partner, so removing it could orphan its other half. The helper refuses the entry

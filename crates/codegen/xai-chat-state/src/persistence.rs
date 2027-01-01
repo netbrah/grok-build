@@ -476,9 +476,12 @@ pub mod native {
         pub history_start: u64,
         pub ordinary_digests: Vec<String>,
         pub tool_call_ids: Vec<String>,
-        /// NativeActorState::append_seq when this entry was built (the attempt's slice is already
-        /// in memory). Items appended since then belong to later turns and are never rolled back.
-        pub append_seq_at_build: u64,
+        /// End of the attempt's slice: the conversation length when this entry was built (the
+        /// slice is already in memory), carried through every later rewrite that removes or
+        /// inserts items before it (formal item 6, harness-lab 3d9031f, ASB_tracked_live__Bound).
+        /// Items past it belong to later turns and are never rolled back. An append_seq bound
+        /// undershot after live removals that do not touch append_seq.
+        pub history_end: u64,
     }
 
     /// Snapshot of an unacknowledged rewrite retained for C3 late-landing adoption (compound or plain).
