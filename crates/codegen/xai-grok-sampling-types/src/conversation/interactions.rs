@@ -3011,8 +3011,8 @@ mod tests {
 
         // Pair-atomicity (H5) & 3-way partition (H1) across all 6 kinds x 5 backends:
         for backend in &all_backends {
-            // Responses pair: belongs on Responses + neutral {CC, GC}; dropped on Messages & Interactions
-            let expect_resp = !matches!(backend, ApiBackend::Messages | ApiBackend::Interactions);
+            // Responses/M2 client pair: belongs on Responses, Messages (H4/C8), and neutral {CC, GC}; dropped on Interactions
+            let expect_resp = !matches!(backend, ApiBackend::Interactions);
             assert_eq!(
                 discovery_kind_belongs_on_target(ToolSearchKind::Call, backend),
                 expect_resp
@@ -3519,7 +3519,7 @@ mod tests {
                 ApiBackend::Messages => {
                     prop_assert_eq!(
                         discovery_kind_belongs_on_target(call_k, backend),
-                        call_k == ToolSearchKind::ServerToolUse
+                        matches!(call_k, ToolSearchKind::ServerToolUse | ToolSearchKind::Call)
                     );
                 }
                 ApiBackend::Interactions => {

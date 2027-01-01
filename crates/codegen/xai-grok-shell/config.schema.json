@@ -841,7 +841,7 @@
               "type": "null"
             }
           ],
-          "description": "Per-row tool search mode (`off` | `server` | `client`).\nAbsent inherits the resolved row. An explicit value replaces it and\nis the switch. Messages `client` is rejected at config load.\n`supports_search_tool = true` still maps when this is absent\n(Messages → server, Responses → client)."
+          "description": "Per-row tool search mode (`off` | `server` | `client`).\nAbsent inherits the resolved row. An explicit value replaces it and\nis the switch. Valid on Responses (`server`/`client`), Gemini\nInteractions (`client`), and Messages (`server`/`client`).\n`supports_search_tool = true` still maps when this is absent\n(Messages → server, Responses → client)."
         },
         "tool_search_variants": {
           "anyOf": [
@@ -4536,7 +4536,7 @@
       "type": "string"
     },
     "ToolSearchMode": {
-      "description": "Per-row tool search mode. This is the only switch.\n\nThe backend picks bm25 or regex. The wire shape follows the row's\n[`ApiBackend`] family, so the enum does not carry an endpoint class or a\nsearch-implementation variant. `Off` advertises nothing. `Server` is\nAnthropic bm25 on Messages and hosted Responses search. `Client` is\ntoday's Responses `execution:\"client\"` declaration. Messages `client`\nis rejected at config load; that `tool_reference` arm is unimplemented.",
+      "description": "Per-row tool search mode. This is the only switch.\n\nThe backend picks bm25 or regex. The wire shape follows the row's\n[`ApiBackend`] family, so the enum does not carry an endpoint class or a\nsearch-implementation variant. `Off` advertises nothing. `Server` is\nAnthropic bm25 on Messages and hosted Responses search. `Client` is\nclient-executed search (`execution:\"client\"` on Responses and Interactions,\nand opt-in client `tool_reference` search on Messages).",
       "oneOf": [
         {
           "const": "off",
@@ -4550,7 +4550,7 @@
         },
         {
           "const": "client",
-          "description": "Client-executed search. Valid on Responses and Gemini Interactions. Rejected on Messages.",
+          "description": "Client-executed search. Valid on Responses, Gemini Interactions, and Messages.",
           "type": "string"
         }
       ]

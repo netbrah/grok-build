@@ -15978,4 +15978,41 @@ mod tests {
         })
         .collect()
     }
+
+    /// Acceptance #13 (C9): every Responses body from conversation_stream_responses,
+    /// conversation_responses, and codex compaction carries `store: false`, no
+    /// `previous_response_id`, and no `conversation`.
+    #[tokio::test]
+    async fn responses_body_always_inline_store_false() {
+        let req = ConversationRequest::from_items(vec![
+            xai_grok_sampling_types::ConversationItem::user("check inline store:false"),
+        ])
+        .with_model("gpt-5.6-codex");
+
+        let stream_body = captured_send_body(req.clone(), true).await;
+        let unary_body = captured_send_body(req.clone(), false).await;
+        let compact_body = compaction_body(&req);
+
+        for (label, body) in [
+            ("conversation_stream_responses", stream_body),
+            ("conversation_responses", unary_body),
+            ("codex_compaction", compact_body),
+        ] {
+            assert_eq!(
+                body.get("store").and_then(serde_json::Value::as_bool),
+                Some(false),
+                "{label} must set store: false: {body}"
+            );
+            assert!(
+                body.get("previous_response_id").is_none()
+                    || body.get("previous_response_id") == Some(&serde_json::Value::Null),
+                "{label} must not set previous_response_id: {body}"
+            );
+            assert!(
+                body.get("conversation").is_none()
+                    || body.get("conversation") == Some(&serde_json::Value::Null),
+                "{label} must not set conversation: {body}"
+            );
+        }
+    }
 }

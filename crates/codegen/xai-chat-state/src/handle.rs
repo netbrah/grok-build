@@ -739,6 +739,16 @@ impl ChatStateHandle {
             .send(ChatStateCommand::PopStrandedContinueReminder);
     }
 
+    /// Release open C10 client-discovery answer window entries opened by this turn
+    /// (F1 scoped; fire-and-forget, safe from sync `Drop`).
+    pub fn release_answer_window(&self, call_ids: Vec<String>) {
+        if !call_ids.is_empty() {
+            let _ = self
+                .cmd_tx
+                .send(ChatStateCommand::ReleaseAnswerWindow { call_ids });
+        }
+    }
+
     // ═══ Async queries (via oneshot) ═══
 
     /// Send a query to the actor and await the reply.

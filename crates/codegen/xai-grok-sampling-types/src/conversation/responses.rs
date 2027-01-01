@@ -477,7 +477,7 @@ impl From<&ConversationRequest> for rs::CreateResponse {
                 verbosity: None,
             });
 
-        rs::CreateResponse {
+        let response = rs::CreateResponse {
             background: None,
             conversation: None,
             include: None,
@@ -517,7 +517,29 @@ impl From<&ConversationRequest> for rs::CreateResponse {
             context_management: None,
             moderation: None,
             prompt_cache_options: None,
-        }
+        };
+        // C9 request-build debug assert: every Responses body with a cross-family
+        // M2 client discovery pair must satisfy the C8/C8+ keep conditions (inline,
+        // no previous_response_id/conversation, store != true, no `id` key, complete
+        // and adjacent).
+        debug_assert!(
+            req.items.iter().enumerate().all(|(idx, item)| {
+                let Some(discovery) = item.discovery() else {
+                    return true;
+                };
+                let is_m2 = (discovery.is_client_call() || discovery.is_client_output())
+                    && discovery
+                        .call_id()
+                        .is_some_and(|cid| cid.starts_with("toolu_"));
+                !is_m2
+                    || (response.previous_response_id.is_none()
+                        && response.conversation.is_none()
+                        && response.store != Some(true)
+                        && super::projection::client_discovery_complete_adj_idless(&req.items, idx))
+            }),
+            "C9 violation: cross-family M2 client discovery item reached Responses body without C8 keep conditions"
+        );
+        response
     }
 }
 

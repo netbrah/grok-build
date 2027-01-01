@@ -578,6 +578,7 @@ impl SessionActor {
         let stored = super::switch_projection::vote_native_history(
             &binding.config.api_backend,
             binding.config.supports_search_tool,
+            binding.config.tool_search,
             &request.tools,
             |spec| spec.name.as_str(),
         )
@@ -712,15 +713,16 @@ impl SessionActor {
             return Err(invalid_identity());
         }
         let companion = bundle.companion.as_ref().ok_or_else(invalid_identity)?;
-        // PR36-1: the turn build drops search_tool and use_tool from every
-        // Messages row with supports_search_tool (turn.rs `without_names`).
-        // An attached MCP server registers both, so the identity check expects
-        // the same omission. A name the request still declares is checked.
+        // PR36-1 & M2 C5: share the single strip predicate with turn.rs and
+        // switch_projection.rs — Messages Server strips search_tool + use_tool;
+        // Messages Client (M2) strips use_tool only and keeps search_tool.
+        let strip_names = super::switch_projection::messages_bridge_strip_names(
+            backend,
+            supports_search_tool,
+            request.tool_search,
+        );
         let dropped_by_build = |name: &str| {
-            *backend == xai_grok_sampling_types::ApiBackend::Messages
-                && supports_search_tool
-                && ["search_tool", "use_tool"].contains(&name)
-                && !request.tools.iter().any(|tool| tool.name == name)
+            strip_names.contains(&name) && !request.tools.iter().any(|tool| tool.name == name)
         };
         // Selection reads only these captured row fields; preparation owns all schemas and identities.
         // Name-budget and namespace-collision drops shrink this list. Kinds follow it,
@@ -763,6 +765,9 @@ impl SessionActor {
         {
             return Err(invalid_identity());
         }
+        let keep_messages_client_carrier = *backend
+            == xai_grok_sampling_types::ApiBackend::Messages
+            && request.tool_search == xai_grok_sampling_types::ToolSearchMode::Client;
         let is_bridge = |kind| {
             matches!(
                 kind,
@@ -771,6 +776,13 @@ impl SessionActor {
                         | xai_grok_tools::types::tool::ToolKind::UseTool
                 )
             )
+        };
+        let is_stripped_bridge = |kind| {
+            if keep_messages_client_carrier {
+                matches!(kind, Some(xai_grok_tools::types::tool::ToolKind::UseTool))
+            } else {
+                is_bridge(kind)
+            }
         };
         if *backend == xai_grok_sampling_types::ApiBackend::Messages
             && !request.tools.iter().zip(&selected).any(|(tool, kind)| {
@@ -783,12 +795,12 @@ impl SessionActor {
         let mut position = 0;
         let mut positions = Vec::new();
         request.tools.retain(|_| {
-            let bridge = is_bridge(selected[position]);
+            let strip = is_stripped_bridge(selected.get(position).copied().flatten());
             position += 1;
-            if !bridge {
+            if !strip {
                 positions.push(position - 1);
             }
-            !bridge
+            !strip
         });
         request.native_eligible_inputs = request
             .native_eligible_inputs

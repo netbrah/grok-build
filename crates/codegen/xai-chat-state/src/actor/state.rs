@@ -1,6 +1,6 @@
 //! Internal state types for the ChatStateActor.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 
 use xai_grok_sampling_types::{
     ConversationItem, DanglingToolCallReason, SamplingConfig, TokenUsage, ToolSpec,
@@ -141,6 +141,36 @@ pub fn estimate_messages_tokens(items: &[ConversationItem]) -> u64 {
         .sum()
 }
 
+/// Deferred user-push command held in FIFO order while `ChatState::answer_window`
+/// has open client-executed discovery `call_id`s (C10 guard).
+pub(super) enum DeferredUserPush {
+    PushUserMessage {
+        item: ConversationItem,
+    },
+    PushUserMessagesBatch {
+        items: Vec<ConversationItem>,
+    },
+    PushUserMessagesBatchAndAck {
+        items: Vec<ConversationItem>,
+        reply: tokio::sync::oneshot::Sender<()>,
+    },
+    PushUserMessageAndAck {
+        item: ConversationItem,
+        reply: tokio::sync::oneshot::Sender<()>,
+    },
+    AppendWorkingDirectorySwitchAndAck {
+        content: String,
+        cwd_generation: std::num::NonZeroU64,
+        reply: tokio::sync::oneshot::Sender<
+            Result<crate::commands::StrictAppendAck, crate::commands::StrictAppendError>,
+        >,
+    },
+    PushUserMessageWithRepairReason {
+        item: ConversationItem,
+        reason: DanglingToolCallReason,
+    },
+}
+
 /// Internal mutable state for the ChatStateActor.
 ///
 /// All fields are owned exclusively by the actor task — no locks needed.
@@ -195,6 +225,17 @@ pub(crate) struct ChatState {
     /// Uploaded as sibling `turn_{N}` artifacts so orchestrators can discover harness subagents.
     /// Drained by `TakeHarnessTraceTurns` at the end of the user-facing turn.
     pub(super) harness_trace_turns: Vec<Vec<ConversationItem>>,
+    /// C10 guard: committed client-executed discovery `call_id`s awaiting their
+    /// answer `Output`. While non-empty, user pushes are deferred in `deferred_pushes`.
+    pub(super) answer_window: BTreeSet<String>,
+    /// C10 deferral FIFO: user pushes deferred while `answer_window` is open,
+    /// replayed in order on window close or exit release.
+    ///
+    /// F3 (in-memory only, intentionally NOT persisted): a process kill while
+    /// `answer_window` is open loses deferred items (reminders, notifications,
+    /// `NoteInterruptedTurn`) just like any unsent in-memory message; on restart,
+    /// `ChatState::new` load repair runs C11 and restores C10/C11 invariants.
+    pub(super) deferred_pushes: VecDeque<DeferredUserPush>,
     // No search-admission state lives here: the row's `supports_search_tool` flag is read straight
     // off `sampling_config` when a request is built (`actor/request_builder.rs`), so the config that
     // names the row is its only carrier and there is no second copy to go stale against
@@ -286,6 +327,8 @@ impl ChatState {
             turn_capture: None,
             harness_trace_buffer: Vec::new(),
             harness_trace_turns: Vec::new(),
+            answer_window: BTreeSet::new(),
+            deferred_pushes: VecDeque::new(),
         }
     }
 

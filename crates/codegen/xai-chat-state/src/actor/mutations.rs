@@ -264,18 +264,54 @@ impl ChatStateActor {
         }
         let window = &self.state.conversation[snapshot.len..];
         for item in window {
-            let ConversationItem::ToolResult(result) = item else {
-                image.push(item.clone());
-                continue;
-            };
-            let id = result.tool_call_id.as_str();
-            let call_in_image = image.iter().any(|kept| {
-                matches!(kept, ConversationItem::Assistant(assistant)
-                    if assistant.tool_calls.iter().any(|call| call.id.as_ref() == id))
-            });
-            if call_in_image && !xai_grok_sampling_types::tool_call_has_result(image, id) {
-                let at = Self::end_of_call_group(image, id);
-                image.insert(at, item.clone());
+            match item {
+                ConversationItem::ToolResult(result) => {
+                    let id = result.tool_call_id.as_str();
+                    let call_in_image = image.iter().any(|kept| {
+                        matches!(kept, ConversationItem::Assistant(assistant)
+                            if assistant.tool_calls.iter().any(|call| call.id.as_ref() == id))
+                    });
+                    if call_in_image && !xai_grok_sampling_types::tool_call_has_result(image, id) {
+                        let at = Self::end_of_call_group(image, id);
+                        image.insert(at, item.clone());
+                    }
+                }
+                ConversationItem::Discovery { item: discovery } if discovery.is_client_output() => {
+                    use xai_grok_sampling_types::conversation::tool_search::ToolSearchKind;
+                    let call_kind = match discovery.kind() {
+                        ToolSearchKind::Output => ToolSearchKind::Call,
+                        ToolSearchKind::InteractionsOutput => ToolSearchKind::InteractionsCall,
+                        _ => {
+                            image.push(item.clone());
+                            continue;
+                        }
+                    };
+                    if let Some(call_id) = discovery.call_id() {
+                        let call_in_image = image.iter().any(|kept| {
+                            matches!(
+                                kept,
+                                ConversationItem::Discovery { item }
+                                    if item.kind() == call_kind && item.call_id() == Some(call_id)
+                            )
+                        });
+                        let output_in_image = image.iter().any(|kept| {
+                            matches!(
+                                kept,
+                                ConversationItem::Discovery { item }
+                                    if item.kind() == discovery.kind()
+                                        && item.call_id() == Some(call_id)
+                            )
+                        });
+                        if call_in_image && !output_in_image {
+                            image.push(item.clone());
+                        }
+                    } else {
+                        image.push(item.clone());
+                    }
+                }
+                _ => {
+                    image.push(item.clone());
+                }
             }
         }
         true
@@ -313,6 +349,14 @@ impl ChatStateActor {
     /// guarded plain replace, and memory installs it only on the ack. Without a settling storage
     /// it is the ordinary replace.
     pub(super) fn replace_conversation_guarded(&mut self, items: Vec<ConversationItem>) {
+        debug_assert!(
+            self.state.answer_window.is_empty() && self.state.deferred_pushes.is_empty(),
+            "whole-history replace_conversation_guarded must run through replace_history_releasing_answer_window"
+        );
+        self.replace_conversation_guarded_inner(items);
+    }
+
+    fn replace_conversation_guarded_inner(&mut self, items: Vec<ConversationItem>) {
         if self.rewrites_settle()
             && let Ok(base_boundary) =
                 crate::persistence::native::history_boundary(&self.state.conversation)
@@ -329,7 +373,7 @@ impl ChatStateActor {
                 });
             return;
         }
-        self.replace_conversation(items, false);
+        self.replace_conversation_inner(items, false);
     }
 
     /// Compute a retained prune, stranded-reminder pop or integrity repair without touching
@@ -1718,6 +1762,10 @@ impl ChatStateActor {
         target_pin: Option<&str>,
         route: &xai_grok_sampling_types::conversation::projection::TargetRoute,
     ) -> Option<(usize, StripAck)> {
+        debug_assert!(
+            self.state.answer_window.is_empty() && self.state.deferred_pushes.is_empty(),
+            "project_switch_history must run through replace_history_releasing_answer_window"
+        );
         let boundary = route.boundary();
         // apex-waj.35 (ruling `map/RULINGS-o1o5.md` §"O3, run 5"): this pass deliberately does
         // NOT persist `route.admission()`. The row's `supports_search_tool` flag belongs to the
@@ -1802,6 +1850,29 @@ impl ChatStateActor {
         self.persist_and_push_message(item);
     }
 
+    /// Run only the dedicated C11 discovery repair pass for a scoped set of `call_ids`
+    /// (used by `ReleaseAnswerWindow { call_ids }`, F1, so an aborted turn's late drop
+    /// guard repairs ONLY the calls it opened and never touches another turn's live Call
+    /// or pre-empts ordinary tool-call handoff answers on cancel).
+    pub(super) fn repair_dangling_client_discovery_only_for(
+        &mut self,
+        call_ids: &std::collections::BTreeSet<String>,
+    ) {
+        self.rewrite_history(HistoryRewrite::IntegrityRepair, |conversation| {
+            let repaired = xai_grok_sampling_types::repair_dangling_client_discovery_calls_for(
+                conversation,
+                call_ids,
+            );
+            if repaired > 0 {
+                tracing::info!(
+                    repaired_count = repaired,
+                    "Repaired dangling client discovery calls on scoped answer window release"
+                );
+            }
+            repaired
+        });
+    }
+
     /// Push a tool result, keeping the first result for a call.
     /// A result for a call that already has one (a late real result after a
     /// cancel or harness halt answered it) is neither persisted nor appended:
@@ -1811,7 +1882,113 @@ impl ChatStateActor {
         if self.is_late_tool_result(&item) {
             return;
         }
+        self.observe_answer_window_on_committed_item(&item);
         self.push_message(item);
+    }
+
+    fn discovery_call_has_output(&self, call_id: &str) -> bool {
+        self.state.conversation.iter().any(|existing| {
+            matches!(
+                existing,
+                ConversationItem::Discovery { item }
+                    if item.kind()
+                        == xai_grok_sampling_types::conversation::tool_search::ToolSearchKind::Output
+                        && item.call_id() == Some(call_id)
+            )
+        })
+    }
+
+    fn discovery_call_exists(
+        &self,
+        call_id: &str,
+        call_kind: xai_grok_sampling_types::conversation::tool_search::ToolSearchKind,
+    ) -> bool {
+        self.state.conversation.iter().any(|existing| {
+            matches!(
+                existing,
+                ConversationItem::Discovery { item }
+                    if item.kind() == call_kind && item.call_id() == Some(call_id)
+            )
+        })
+    }
+
+    /// Reject an orphaned client-executed Discovery Output whose matching Call is absent
+    /// from `self.state.conversation` (e.g., an un-aborted turn's answer arm pushing an
+    /// Output after a mid-turn `handle_rewind` removed the Call).
+    fn is_orphan_client_discovery_output(&self, item: &ConversationItem) -> bool {
+        use xai_grok_sampling_types::conversation::tool_search::ToolSearchKind;
+        let ConversationItem::Discovery { item: discovery } = item else {
+            return false;
+        };
+        if !discovery.is_client_output() {
+            return false;
+        }
+        let call_kind = match discovery.kind() {
+            ToolSearchKind::Output => ToolSearchKind::Call,
+            ToolSearchKind::InteractionsOutput => ToolSearchKind::InteractionsCall,
+            _ => return false,
+        };
+        let Some(call_id) = discovery.call_id() else {
+            return false;
+        };
+        if self.discovery_call_exists(call_id, call_kind) {
+            return false;
+        }
+        tracing::warn!(
+            call_id = %call_id,
+            "Dropped an orphaned client Discovery Output: no matching Call in conversation"
+        );
+        true
+    }
+
+    /// C10 backstop (mirroring `is_late_tool_result`): detects a second Discovery
+    /// Output for a `call_id` that already has an Output in history.
+    fn is_late_discovery_output(&self, item: &ConversationItem) -> bool {
+        let ConversationItem::Discovery { item: discovery } = item else {
+            return false;
+        };
+        if discovery.kind()
+            != xai_grok_sampling_types::conversation::tool_search::ToolSearchKind::Output
+        {
+            return false;
+        }
+        let Some(call_id) = discovery.call_id() else {
+            return false;
+        };
+        if !self.discovery_call_has_output(call_id) {
+            return false;
+        }
+        tracing::error!(
+            call_id = %call_id,
+            "Dropped a duplicate Discovery Output: the call_id already has an Output (C10 backstop)"
+        );
+        true
+    }
+
+    /// C10 open/close bookkeeping on committed non-Assistant items:
+    /// - Open: committed client-executed Discovery `Call` adds its `call_id` to
+    ///   `state.answer_window` (unless already answered in history).
+    /// - Close: Discovery `Output` removes its `call_id` from `state.answer_window`.
+    fn observe_answer_window_on_committed_item(&mut self, item: &ConversationItem) {
+        let ConversationItem::Discovery { item: discovery } = item else {
+            return;
+        };
+        use xai_grok_sampling_types::conversation::tool_search::ToolSearchKind;
+        match discovery.kind() {
+            ToolSearchKind::Call if discovery.is_client_executed() => {
+                if let Some(call_id) = discovery.call_id()
+                    && !self.discovery_call_has_output(call_id)
+                {
+                    self.state.answer_window.insert(call_id.to_owned());
+                }
+            }
+            ToolSearchKind::Output => {
+                if let Some(call_id) = discovery.call_id() {
+                    self.state.answer_window.remove(call_id);
+                }
+            }
+            _ => {}
+        }
     }
 
     /// The keep-first check shared by every append path that can carry a
@@ -1842,6 +2019,7 @@ impl ChatStateActor {
         if self.is_late_tool_result(&item) {
             return;
         }
+        self.observe_answer_window_on_committed_item(&item);
         self.persist_and_push_message(item);
     }
 
@@ -1850,6 +2028,26 @@ impl ChatStateActor {
         if self.is_late_tool_result(&item) {
             return;
         }
+        if self.is_late_discovery_output(&item) {
+            debug_assert!(
+                false,
+                "C10 backstop hit: duplicate Discovery Output pushed for an already-answered call_id"
+            );
+            if let Some(call_id) = item.discovery().and_then(|d| d.call_id()) {
+                self.state.answer_window.remove(call_id);
+            }
+            return;
+        }
+        if self.is_orphan_client_discovery_output(&item) {
+            // Drop the orphan without appending, and remove its call_id from `answer_window`
+            // so `ChatStateCommand::PushUnreportedModelOutput` flushes `deferred_pushes` if
+            // this was the last open id.
+            if let Some(call_id) = item.discovery().and_then(|d| d.call_id()) {
+                self.state.answer_window.remove(call_id);
+            }
+            return;
+        }
+        self.observe_answer_window_on_committed_item(&item);
         self.state.estimated_tokens_since_model += super::state::estimate_item_tokens(&item);
         self.persist_and_push_message(item);
     }
@@ -1864,6 +2062,67 @@ impl ChatStateActor {
     /// Also runs [`prune_retained_conversation`] to hard-clear very old tool results in memory.
     pub(super) fn push_user_message(&mut self, item: ConversationItem) {
         self.push_user_message_with_repair_reason(item, DanglingToolCallReason::UserCancelled);
+    }
+
+    /// Push a batch of user-lane items without running integrity repair between paired
+    /// non-User items of the same batch (prevents mid-batch C11 from splitting a `[Call, Output]`
+    /// pair delivered together), while still repairing if a `User` item arrives after a
+    /// non-User item pushed earlier in the same batch (e.g. `[Call, User]`).
+    pub(super) fn push_user_messages_batch(&mut self, items: Vec<ConversationItem>) {
+        if items.is_empty() {
+            return;
+        }
+        let mut repaired = false;
+        let mut pushed_non_user_since_repair = false;
+        let mut pushed_any = false;
+        for item in items {
+            if self.is_late_tool_result(&item) {
+                continue;
+            }
+            let is_user_item = matches!(&item, ConversationItem::User(_));
+            if !repaired || (is_user_item && pushed_non_user_since_repair) {
+                use xai_grok_sampling_types::SyntheticReason as R;
+                if matches!(
+                    &item,
+                    ConversationItem::User(u)
+                        if u.synthetic_reason.starts_prompt_turn()
+                            || matches!(
+                                u.synthetic_reason,
+                                R::AutoRecovery
+                                    | R::StopHookFeedback
+                                    | R::GoalSummary
+                                    | R::WorkingDirectorySwitch
+                                    | R::Interjection
+                            )
+                ) {
+                    self.pop_stranded_continue_reminder();
+                }
+                self.ensure_conversation_integrity_with_reason(
+                    DanglingToolCallReason::UserCancelled,
+                );
+                repaired = true;
+                pushed_non_user_since_repair = false;
+            }
+            let estimated_tokens = super::state::estimate_item_tokens(&item);
+            self.state.estimated_tokens_since_model += estimated_tokens;
+            tracing::debug!(
+                item_kind = item_kind_str(&item),
+                estimated_tokens_delta = estimated_tokens,
+                estimated_total = self.state.total_tokens + self.state.estimated_tokens_since_model,
+                model_reported_total = self.state.total_tokens,
+                "ChatState: push_user_messages_batch updated estimated_tokens_since_model"
+            );
+            self.persistence.persist_message(&item);
+            self.state.conversation.push(item);
+            if !is_user_item {
+                pushed_non_user_since_repair = true;
+            }
+            pushed_any = true;
+        }
+        if pushed_any {
+            self.note_native_history_change();
+            self.prune_retained_conversation();
+        }
     }
 
     /// Like [`Self::push_user_message`] but takes an explicit repair reason.
@@ -2142,6 +2401,18 @@ impl ChatStateActor {
         items: Vec<ConversationItem>,
         is_compaction: bool,
     ) {
+        debug_assert!(
+            self.state.answer_window.is_empty() && self.state.deferred_pushes.is_empty(),
+            "whole-history replace_conversation must run through replace_history_releasing_answer_window"
+        );
+        self.replace_conversation_inner(items, is_compaction);
+    }
+
+    fn replace_conversation_inner(
+        &mut self,
+        items: Vec<ConversationItem>,
+        is_compaction: bool,
+    ) {
         if is_compaction
             && self.rewrites_settle()
             && let Ok(base_boundary) =
@@ -2199,7 +2470,7 @@ impl ChatStateActor {
         let changed =
             crate::conversation_util::replace_or_insert_system_head(&mut conversation, prompt);
         debug_assert!(changed, "head mismatch must produce a change");
-        self.replace_conversation(conversation, false);
+        self.replace_conversation_inner(conversation, false);
         changed
     }
 
@@ -2215,12 +2486,16 @@ impl ChatStateActor {
         let changed =
             crate::conversation_util::replace_or_insert_system_head(&mut conversation, prompt);
         debug_assert!(changed, "head mismatch must produce a change");
-        self.replace_conversation_guarded(conversation);
+        self.replace_conversation_guarded_inner(conversation);
         changed
     }
 
     /// Restore all state fields from a snapshot.
     pub(super) fn restore_snapshot(&mut self, snap: ChatStateSnapshot) {
+        debug_assert!(
+            self.state.answer_window.is_empty() && self.state.deferred_pushes.is_empty(),
+            "restore_snapshot must run through replace_history_releasing_answer_window"
+        );
         self.snapshot_turn_slice();
         // Harness trace buffers are transient (not part of the snapshot) and
         // intentionally survive a restore — see `replace_conversation`.
@@ -2230,6 +2505,7 @@ impl ChatStateActor {
             self.state.native.install_generation.saturating_add(1);
         self.rebase_turn_capture_offset();
         self.state.sampling_config = snap.sampling_config;
+        self.clear_pending_projection_if_messages_client();
         // The snapshot's config carries its row's `supports_search_tool` flag and
         // `build_conversation_request` reads the flag off the installed config, so replacing the
         // config IS the refresh — a rewind to a pre-switch snapshot cannot leave the old row's

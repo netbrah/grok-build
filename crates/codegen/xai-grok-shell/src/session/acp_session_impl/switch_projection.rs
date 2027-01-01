@@ -194,6 +194,11 @@ impl SessionActor {
             .get_sampling_config()
             .await
             .ok_or(NativeUnavailable::Incomplete)?;
+        if config.api_backend == xai_grok_sampling_types::ApiBackend::Messages
+            && config.tool_search == xai_grok_sampling_types::ToolSearchMode::Client
+        {
+            return Err(NativeUnavailable::UnknownIdentity);
+        }
         let selected = candidates.clone().select_for_row(&config);
         let admission = xai_grok_sampling_types::SearchAdmission::for_row(
             config.supports_search_tool,
@@ -524,18 +529,29 @@ pub(crate) fn production_native_replay_domain(
 }
 
 /// The Messages bridge pair the turn strip drops before the selector reads the
-/// surface. One list for the primary turn and `current_row_native_history`.
+/// surface on server-search rows. One list for the primary turn and `current_row_native_history`.
 pub(crate) const MESSAGES_BRIDGE_TOOL_NAMES: &[&str] = &["search_tool", "use_tool"];
 
-/// Names to drop before `has_searchable_tools`. Empty unless the row is
-/// Messages with the catalog search flag, which is the only row that strips
-/// the bridge pair.
+/// On Messages M2 client-search rows (`ToolSearchMode::Client`), `search_tool` is
+/// the declared carrier and stays (C5); only `use_tool` is stripped.
+pub(crate) const MESSAGES_CLIENT_BRIDGE_STRIP_NAMES: &[&str] = &["use_tool"];
+
+/// Names to drop before `has_searchable_tools`. Single C5 predicate shared by
+/// `switch_projection.rs`, `turn.rs`, and `sampler_turn.rs`:
+/// - Messages + `supports_search_tool` + `ToolSearchMode::Client`: strip `use_tool` only (keep `search_tool`).
+/// - Messages + `supports_search_tool` + non-Client (`Server`): strip both `search_tool` and `use_tool`.
+/// - Every other row: empty.
 pub(crate) fn messages_bridge_strip_names(
     backend: &xai_grok_sampling_types::ApiBackend,
     supports_search_tool: bool,
+    tool_search: xai_grok_sampling_types::ToolSearchMode,
 ) -> &'static [&'static str] {
     if *backend == xai_grok_sampling_types::ApiBackend::Messages && supports_search_tool {
-        MESSAGES_BRIDGE_TOOL_NAMES
+        if tool_search == xai_grok_sampling_types::ToolSearchMode::Client {
+            MESSAGES_CLIENT_BRIDGE_STRIP_NAMES
+        } else {
+            MESSAGES_BRIDGE_TOOL_NAMES
+        }
     } else {
         &[]
     }
@@ -598,13 +614,14 @@ impl NativeModeVote {
 pub(crate) fn vote_native_history<T>(
     backend: &xai_grok_sampling_types::ApiBackend,
     supports_search_tool: bool,
+    tool_search: xai_grok_sampling_types::ToolSearchMode,
     declared: &[T],
     name_of: impl Fn(&T) -> &str,
 ) -> NativeModeVote
 where
     T: xai_grok_sampling_types::DeclaredToolSurface + Clone,
 {
-    let strip = messages_bridge_strip_names(backend, supports_search_tool);
+    let strip = messages_bridge_strip_names(backend, supports_search_tool, tool_search);
     let has_searchable_tools = if strip.is_empty() {
         xai_grok_sampling_types::SearchAdmission::for_row(supports_search_tool, declared)
             .has_searchable_tools
@@ -617,8 +634,12 @@ where
         xai_grok_sampling_types::SearchAdmission::for_row(supports_search_tool, &surface)
             .has_searchable_tools
     };
-    let requirement =
-        select_native_history(backend.clone(), supports_search_tool, has_searchable_tools);
+    let requirement = select_native_history_for_mode(
+        backend.clone(),
+        supports_search_tool,
+        tool_search,
+        has_searchable_tools,
+    );
     NativeModeVote {
         requirement,
         needs_history: requirement == NativeHistoryRequirement::Selected && !history_s3_forced(),
@@ -716,17 +737,20 @@ pub(crate) fn log_native_history_defect(message: &str) {
 }
 
 /// Per-row eligibility (r2, `switch_projection.rs:227-246@5b1fcd2d`):
-/// `Selected` only for Messages with the catalog search flag and a non-empty
-/// declared tool surface; every other row is `Inactive`. The xAI capability
-/// field is not on the row, so this does not consult a base URL. Do not key
-/// this decision off the model name.
+/// `Selected` only for Messages with the catalog search flag, non-`Client`
+/// `tool_search` mode (M2 client tool search is always `Inactive`), and a
+/// non-empty declared tool surface; every other row is `Inactive`. The xAI
+/// capability field is not on the row, so this does not consult a base URL.
+/// Do not key this decision off the model name.
 pub(crate) fn row_native_history_eligible(
     backend: xai_grok_sampling_types::ApiBackend,
     supports_search_tool: bool,
+    tool_search: xai_grok_sampling_types::ToolSearchMode,
     has_searchable_tools: bool,
 ) -> NativeHistoryRequirement {
     if backend == xai_grok_sampling_types::ApiBackend::Messages
         && supports_search_tool
+        && tool_search != xai_grok_sampling_types::ToolSearchMode::Client
         && has_searchable_tools
     {
         NativeHistoryRequirement::Selected
@@ -810,9 +834,10 @@ fn row_selector_opted_in() -> bool {
 /// Inactive and match base behaviour). The per-row predicate is wired but
 /// only answers when a test opts in with `ROW_SELECTOR_OPT_IN`;
 /// `HISTORY_S3_TEST_REQUIREMENT`, when set, still wins.
-pub(crate) fn select_native_history(
+pub(crate) fn select_native_history_for_mode(
     backend: xai_grok_sampling_types::ApiBackend,
     supports_search_tool: bool,
+    tool_search: xai_grok_sampling_types::ToolSearchMode,
     has_searchable_tools: bool,
 ) -> NativeHistoryRequirement {
     #[cfg(test)]
@@ -820,10 +845,28 @@ pub(crate) fn select_native_history(
         return requirement;
     }
     if row_selector_opted_in() {
-        return row_native_history_eligible(backend, supports_search_tool, has_searchable_tools);
+        return row_native_history_eligible(
+            backend,
+            supports_search_tool,
+            tool_search,
+            has_searchable_tools,
+        );
     }
-    let _ = (backend, supports_search_tool, has_searchable_tools);
+    let _ = (backend, supports_search_tool, tool_search, has_searchable_tools);
     NativeHistoryRequirement::Inactive
+}
+
+#[cfg(test)]
+pub(crate) fn select_native_history(
+    backend: xai_grok_sampling_types::ApiBackend,
+    supports_search_tool: bool,
+    has_searchable_tools: bool,
+) -> NativeHistoryRequirement {
+    let tool_search = xai_grok_sampling_types::ToolSearchMode::from_legacy_flag(
+        supports_search_tool,
+        backend.clone(),
+    );
+    select_native_history_for_mode(backend, supports_search_tool, tool_search, has_searchable_tools)
 }
 
 /// The projection harness forced a mode. Demote and the Selected-implies-admitted
@@ -849,9 +892,10 @@ impl SessionActor {
         // that base ran without one. A test override still answers, and a test
         // that opts into the row selector reads the row below.
         if !row_selector_opted_in() {
-            return select_native_history(
+            return select_native_history_for_mode(
                 xai_grok_sampling_types::ApiBackend::ChatCompletions,
                 false,
+                xai_grok_sampling_types::ToolSearchMode::Off,
                 false,
             );
         }
@@ -872,6 +916,7 @@ impl SessionActor {
         let vote = vote_native_history(
             &config.api_backend,
             config.supports_search_tool,
+            config.tool_search,
             &declared_tools,
             |tool| tool.function.name.as_str(),
         );

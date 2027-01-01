@@ -673,6 +673,88 @@ impl ToolSearchItem {
         Self::from_wire(raw).expect("client_answer builds a well-formed tool_search_output")
     }
 
+    /// M2 C1 constructor for a client-executed discovery CALL half (`tool_search_call`).
+    ///
+    /// Echoes the carrier's `toolu_` id verbatim as `call_id`, stores `arguments` as a
+    /// JSON object, sets `execution: "client"` and `status: "completed"`, and OMITS `id`
+    /// (binding condition 3: M2 items are stored with no `id` key).
+    pub fn client_call(call_id: &str, arguments: Value) -> Self {
+        let arguments = if arguments.is_object() {
+            arguments
+        } else {
+            Value::Object(serde_json::Map::new())
+        };
+        let raw = serde_json::json!({
+            "type": TOOL_SEARCH_CALL_ITEM_TYPE,
+            "call_id": call_id,
+            "status": STATUS_COMPLETED,
+            "execution": CLIENT_EXECUTION,
+            "arguments": arguments,
+        });
+        Self::from_wire(raw).expect("client_call builds a well-formed tool_search_call")
+    }
+}
+
+/// C1 post-commit classifier for Messages client tool search (M2).
+///
+/// Pure function `(items, row_tool_search_mode) -> (items', ordinary_calls)`.
+/// On a `ToolSearchMode::Client` row, splits each un-namespaced `search_tool`
+/// (`TOOL_SEARCH_CARRIER_NAME`) call out of its `Assistant` item into a
+/// client-executed `ConversationItem::Discovery` Call placed **before** that
+/// `Assistant` item (matching the Responses order), with `call_id` equal to the
+/// `toolu_` id, `arguments` set to the parsed JSON object input, and no `id` key.
+/// Ordinary calls stay on the `Assistant` and are returned in `ordinary_calls`.
+/// On `Off` and `Server` rows, `items` and all assistant tool calls are returned
+/// unchanged.
+pub fn classify_messages_client_search_calls(
+    items: Vec<ConversationItem>,
+    row_tool_search_mode: crate::ToolSearchMode,
+) -> (Vec<ConversationItem>, Vec<crate::ToolCall>) {
+    if row_tool_search_mode != crate::ToolSearchMode::Client {
+        let ordinary_calls = items
+            .iter()
+            .filter_map(|item| match item {
+                ConversationItem::Assistant(a) => Some(a.tool_calls.iter().cloned()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        return (items, ordinary_calls);
+    }
+
+    let mut out_items = Vec::with_capacity(items.len());
+    let mut ordinary_calls = Vec::new();
+    for item in items {
+        match item {
+            ConversationItem::Assistant(mut assistant) => {
+                let mut kept_ordinary = Vec::with_capacity(assistant.tool_calls.len());
+                for tc in assistant.tool_calls {
+                    if tc.namespace.is_none()
+                        && tc.name == super::messages::TOOL_SEARCH_CARRIER_NAME
+                    {
+                        let args = serde_json::from_str::<Value>(&tc.arguments)
+                            .ok()
+                            .filter(Value::is_object)
+                            .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
+                        out_items.push(ConversationItem::Discovery {
+                            item: ToolSearchItem::client_call(tc.id.as_ref(), args),
+                        });
+                    } else {
+                        ordinary_calls.push(tc.clone());
+                        kept_ordinary.push(tc);
+                    }
+                }
+                assistant.tool_calls = kept_ordinary;
+                out_items.push(ConversationItem::Assistant(assistant));
+            }
+            other => out_items.push(other),
+        }
+    }
+    (out_items, ordinary_calls)
+}
+
+impl ToolSearchItem {
+
     /// Shape B constructor for a Gemini Interactions client-executed discovery CALL half.
     pub fn interactions_call(
         call_id: &str,
@@ -1237,7 +1319,10 @@ impl ToolSearchItem {
     /// parsed value is a float. This population carries only `3` and `8` here, so all of it is a
     /// robustness path for bytes we have not been fed.
     pub fn limit(&self) -> Option<u64> {
-        self.arguments()?.get("limit").and_then(Value::as_u64)
+        let args = self.arguments()?;
+        args.get("limit")
+            .and_then(Value::as_u64)
+            .or_else(|| args.get("max_results").and_then(Value::as_u64))
     }
 
     /// The `tools` entries of a `tool_search_output`, classified in order.
@@ -7490,25 +7575,22 @@ mod tests {
                 crate::conversation::projection::Boundary::Vertex,
             ),
         );
+        // M2 projection H4/C8: a complete, adjacent client-executed Responses pair now
+        // survives R->M (only hosted server-executed pairs and lone/split halves drop).
         assert!(
-            projected
-                .drops
-                .iter()
-                .all(|drop| drop.reason.as_str() == "foreign_hosted_tool_search"),
-            "{:?}",
+            projected.drops.is_empty(),
+            "complete client pair kept R->M: {:?}",
             projected.drops
         );
-        assert_eq!(
-            projected.drops.iter().map(|drop| drop.index).collect::<Vec<_>>(),
-            vec![2, 3]
-        );
-        assert!(
-            projected
-                .items
-                .iter()
-                .all(|item| item.discovery().is_none())
-        );
-        assert_eq!(projected.items.len(), items.len() - 2);
+        assert_eq!(projected.items.len(), items.len());
+        let discovery: Vec<&ToolSearchItem> = projected
+            .items
+            .iter()
+            .filter_map(ConversationItem::discovery)
+            .collect();
+        assert_eq!(discovery.len(), 2);
+        assert_eq!(discovery.first().map(|d| d.raw()), Some(&cx3_call()));
+        assert_eq!(discovery.get(1).map(|d| d.raw()), Some(&paired_output_raw()));
     }
 
     /// M-D15: the ChatCompletions wire has no typed discovery item. The safe stub

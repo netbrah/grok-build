@@ -13397,10 +13397,14 @@ fn toml_tool_search_maps_and_rejects_messages_client() {
         "#,
     )
     .unwrap();
-    let err = Config::new_from_toml_cfg(&messages_client).expect_err("messages client is rejected");
-    assert!(err.contains("claude-opus-5.5"), "{err}");
-    assert!(err.contains("\"client\""), "{err}");
-    assert!(err.contains("Messages"), "{err}");
+    let cfg = Config::new_from_toml_cfg(&messages_client)
+        .expect("M2: explicit client on Messages is accepted");
+    let resolved = resolve_model_list(&cfg, None);
+    assert_eq!(
+        resolved["claude-opus-5.5"].info.tool_search,
+        ToolSearchMode::Client
+    );
+    assert!(resolved["claude-opus-5.5"].info.supports_search_tool);
 
     let explicit_messages_client: toml::Value = toml::from_str(
         r#"
@@ -13410,10 +13414,14 @@ fn toml_tool_search_maps_and_rejects_messages_client() {
         "#,
     )
     .unwrap();
-    let err = Config::new_from_toml_cfg(&explicit_messages_client)
-        .expect_err("explicit messages client is rejected");
-    assert!(err.contains("custom-messages"), "{err}");
-    assert!(err.contains("Messages"), "{err}");
+    let cfg = Config::new_from_toml_cfg(&explicit_messages_client)
+        .expect("M2: explicit custom Messages client is accepted");
+    let resolved = resolve_model_list(&cfg, None);
+    assert_eq!(
+        resolved["custom-messages"].info.tool_search,
+        ToolSearchMode::Client
+    );
+    assert!(resolved["custom-messages"].info.supports_search_tool);
 
     let chat_server: toml::Value = toml::from_str(
         r#"

@@ -448,4 +448,43 @@ mod tests {
             "the answer arm builds the client-executed half (the provider mints the server half)"
         );
     }
+
+    /// Acceptance #28 (rollout gate): M2 is opt-in only and off on proxy/baked rows.
+    #[test]
+    fn m2_off_by_default_without_explicit_client() {
+        for row in default_model_rows() {
+            if row.api_backend == Some(ApiBackend::Messages) {
+                assert_ne!(
+                    row.tool_search,
+                    Some(ToolSearchMode::Client),
+                    "baked Messages row '{:?}' must not set tool_search = Client",
+                    row.id
+                );
+                assert_ne!(
+                    row.resolved_tool_search(),
+                    ToolSearchMode::Client,
+                    "baked Messages row '{:?}' must not resolve to Client",
+                    row.id
+                );
+            }
+        }
+        let legacy_messages = DefaultModelEntry {
+            id: Some("claude-legacy-flag".into()),
+            name: Some("Claude Legacy".into()),
+            description: None,
+            api_backend: Some(ApiBackend::Messages),
+            supports_search_tool: Some(true),
+            tool_search: None,
+            ..Default::default()
+        };
+        assert_ne!(
+            legacy_messages.resolved_tool_search(),
+            ToolSearchMode::Client,
+            "supports_search_tool = true on Messages must never resolve to Client"
+        );
+        assert_eq!(
+            legacy_messages.resolved_tool_search(),
+            ToolSearchMode::Server
+        );
+    }
 }

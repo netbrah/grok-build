@@ -1580,7 +1580,7 @@ async fn bootstrap_initial_context(
                 }
             }
         };
-        let conversation = match storage.load_chat_history_from_dir(child_session_dir) {
+        let mut conversation = match storage.load_chat_history_from_dir(child_session_dir) {
             Ok(items) if !items.is_empty() => items,
             Ok(_) => {
                 return BootstrapInitialContext::ResumeAbort(format!(
@@ -1595,6 +1595,78 @@ async fn bootstrap_initial_context(
                 ));
             }
         };
+        // C9 bypass fix: when `resume_from` lands on a different model row than the
+        // source subagent, project the resumed history for the target row (matching
+        // `model_switch.rs` switch projection; zero change to copy.rs storage format).
+        let source_model_id = source.model_id.as_deref();
+        if source_model_id != Some(effective_model_id) {
+            let (target_backend, target_supports_search_tool, target_pin) =
+                if let Some(entry) = ctx.available_models.get(effective_model_id) {
+                    let pin = entry
+                        .extra_headers
+                        .get(xai_grok_sampling_types::ENC_AFFINITY_PIN_HEADER)
+                        .map(String::as_str)
+                        .filter(|v| !v.is_empty())
+                        .map(str::to_owned);
+                    (
+                        entry.info.api_backend.clone(),
+                        entry.info.supports_search_tool,
+                        pin,
+                    )
+                } else {
+                    let pin = ctx
+                        .sampling_config
+                        .extra_headers
+                        .get(xai_grok_sampling_types::ENC_AFFINITY_PIN_HEADER)
+                        .map(String::as_str)
+                        .filter(|v| !v.is_empty())
+                        .map(str::to_owned);
+                    (
+                        ctx.sampling_config.api_backend.clone(),
+                        ctx.models_manager
+                            .model_supports_search_tool(effective_model_id),
+                        pin,
+                    )
+                };
+            let target_row = xai_grok_sampler::SamplerConfig {
+                model: effective_model_id.to_owned(),
+                api_backend: target_backend,
+                ..Default::default()
+            };
+            let route = crate::session::acp_session::model_switch::target_route_from_row(
+                &target_row,
+                target_supports_search_tool,
+                &[],
+            );
+            let projected =
+                xai_grok_sampling_types::conversation::projection::project_switch_history(
+                    &conversation,
+                    effective_model_id,
+                    route.boundary(),
+                    target_pin.as_deref(),
+                    &route,
+                );
+            if !projected.drops.is_empty()
+                || serde_json::to_vec(&projected.items).ok()
+                    != serde_json::to_vec(&conversation).ok()
+            {
+                conversation = projected.items;
+                let child_storage =
+                    crate::session::storage::jsonl::JsonlStorageAdapter::with_explicit_session_dir(
+                        child_session_dir.to_path_buf(),
+                    );
+                if let Err(err) = child_storage
+                    .replace_chat_history(child_session_info, &conversation)
+                    .await
+                {
+                    tracing::warn!(
+                        subagent_id = %request.id,
+                        error = %err,
+                        "Failed to persist projected chat history on subagent resume"
+                    );
+                }
+            }
+        }
         let estimated_tokens = xai_chat_state::estimate_conversation_tokens(&conversation);
         let context_window = window.context_window;
         if !window.fits(estimated_tokens) {

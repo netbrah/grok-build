@@ -151,6 +151,23 @@ pub struct ChatStateActor {
     native_timeouts: NativeTimeouts,
 }
 
+/// Release mode for [`ChatStateActor::replace_history_releasing_answer_window`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AnswerWindowReleaseMode {
+    /// Whole-history overwrite/truncation (`ReplaceConversation`, `ReplaceConversationGuarded`,
+    /// `ReplaceConversationGuardedAcked`, `RestoreSnapshot`, `TruncateToPromptIndex`).
+    /// Clears `answer_window` and flushes/acks `deferred_pushes` onto the pre-replacement
+    /// history before replacing so deferred pushes never leak into a history they were not
+    /// queued against.
+    Overwrite,
+    /// In-place / carry-tail history transforms (`ReplaceConversationForCompactionAcked`,
+    /// non-dry-run `RepairHistory`, `ProjectSwitchHistory`, `ProjectNativeSwitchHistory`).
+    /// Repairs open `answer_window` client discovery calls first (so retained/carried Calls
+    /// are never left dangling with `answer_window` closed, even when `deferred_pushes` is
+    /// empty), flushes/acks `deferred_pushes`, then runs the transform.
+    TransformExisting,
+}
+
 impl ChatStateActor {
     /// One bound build: check the captured entry, then select and build exactly
     /// once. `None` means the request was refused before any side effect.
@@ -158,7 +175,7 @@ impl ChatStateActor {
     /// The Inactive route returns no preparation, matching the legacy build byte
     /// for byte; only Selected carries the tentative preparation, whose counters
     /// are actor-local issuance evidence rather than durable readiness (waj2-U9).
-    fn bound_build(
+    async fn bound_build(
         &mut self,
         tool_candidates: crate::NativeToolCandidates,
         memory_reminder: Option<String>,
@@ -192,6 +209,8 @@ impl ChatStateActor {
         }
         self.state.native.last_bound_requirement = Some(captured_entry.requirement());
         self.ensure_conversation_integrity();
+        self.state.answer_window.clear();
+        self.flush_deferred_pushes().await;
         let before_builder = if captured_entry.requirement() == NativeHistoryRequirement::Selected {
             Some(crate::persistence::native::history_boundary(&self.state.conversation).ok()?)
         } else {
@@ -298,13 +317,10 @@ impl ChatStateActor {
                         install_generation: self.state.native.install_generation,
                         issued_request: req_id.clone(),
                         target,
-                        execution: if binding.config.api_backend
-                            == xai_grok_sampling_types::ApiBackend::Messages
-                        {
-                            NativeHistoryExecution::Server
-                        } else {
-                            NativeHistoryExecution::Client
-                        },
+                        execution: Self::native_history_execution_for_row(
+                            &binding.config.api_backend,
+                            binding.config.tool_search,
+                        ),
                         original_admission: request.search_admission?,
                         versions: NativeHistoryVersions {
                             schema: checkpoint.record.schema_version,
@@ -638,62 +654,67 @@ impl ChatStateActor {
 
             // ═══ Mutations ═══
             ChatStateCommand::PushUserMessage { item } => {
-                self.push_user_message(item);
+                if !self.state.answer_window.is_empty() {
+                    self.state
+                        .deferred_pushes
+                        .push_back(state::DeferredUserPush::PushUserMessage { item });
+                } else {
+                    self.push_user_message(item);
+                }
             }
             ChatStateCommand::PushUserMessagesBatch { items } => {
-                for item in items {
-                    self.push_user_message(item);
+                if !self.state.answer_window.is_empty() {
+                    if !items.is_empty() {
+                        self.state
+                            .deferred_pushes
+                            .push_back(state::DeferredUserPush::PushUserMessagesBatch { items });
+                    }
+                } else {
+                    self.push_user_messages_batch(items);
                 }
             }
             ChatStateCommand::PushUserMessagesBatchAndAck { items, reply } => {
-                for item in items {
-                    self.push_user_message(item);
+                // Never defer an empty batch-ack: it is a fence (`interjection.rs:1406`).
+                if !items.is_empty() && !self.state.answer_window.is_empty() {
+                    self.state.deferred_pushes.push_back(
+                        state::DeferredUserPush::PushUserMessagesBatchAndAck { items, reply },
+                    );
+                } else {
+                    self.push_user_messages_batch(items);
+                    let _ = reply.send(());
                 }
-                let _ = reply.send(());
             }
             ChatStateCommand::PushUserMessageAndAck { item, reply } => {
-                self.push_user_message(item);
-                let _ = reply.send(());
+                if !self.state.answer_window.is_empty() {
+                    self.state
+                        .deferred_pushes
+                        .push_back(state::DeferredUserPush::PushUserMessageAndAck { item, reply });
+                } else {
+                    self.push_user_message(item);
+                    let _ = reply.send(());
+                }
             }
             ChatStateCommand::AppendWorkingDirectorySwitchAndAck {
                 content,
                 cwd_generation,
                 reply,
             } => {
-                let generation = cwd_generation.get();
-                let candidate = ConversationItem::working_directory_switch(content, generation);
-                // Pop a crash-stranded reminder BEFORE the strict append: the
-                // pop rewrites history from the in-memory image, which must
-                // not yet contain the acked append, or the rewrite erases it.
-                self.pop_stranded_continue_reminder();
-                let persist_rx = self
-                    .persistence
-                    .persist_working_directory_switch_and_ack(&candidate);
-                let result = persist_rx.await.unwrap_or_else(|_| {
-                    Err(crate::commands::StrictAppendError::Indeterminate(
-                        std::io::Error::new(
-                            std::io::ErrorKind::BrokenPipe,
-                            "working-directory switch acknowledgement dropped; retry by generation",
-                        ),
-                    ))
-                });
-                let authoritative = match &result {
-                    Ok(StrictAppendAck::Appended)
-                    | Err(crate::commands::StrictAppendError::Committed {
-                        acknowledgement: StrictAppendAck::Appended,
-                        ..
-                    }) => Some(&candidate),
-                    Ok(StrictAppendAck::AlreadyPresent(authoritative))
-                    | Err(crate::commands::StrictAppendError::Committed {
-                        acknowledgement: StrictAppendAck::AlreadyPresent(authoritative),
-                        ..
-                    }) => Some(authoritative),
-                    Err(_) => None,
-                };
-                if let Some(authoritative) = authoritative {
-                    self.converge_working_directory_switch(generation, authoritative.clone());
+                if !self.state.answer_window.is_empty() {
+                    self.state.deferred_pushes.push_back(
+                        state::DeferredUserPush::AppendWorkingDirectorySwitchAndAck {
+                            content,
+                            cwd_generation,
+                            reply,
+                        },
+                    );
+                } else {
+                    self.handle_append_working_directory_switch_and_ack(
+                        content,
+                        cwd_generation,
+                        reply,
+                    )
+                    .await;
                 }
-                let _ = reply.send(result);
             }
             ChatStateCommand::BeginNativeCapture {
                 lineage,
@@ -820,19 +841,37 @@ impl ChatStateActor {
                 let _ = reply.send(result);
             }
             ChatStateCommand::PushUserMessageWithRepairReason { item, reason } => {
-                self.push_user_message_with_repair_reason(item, reason);
+                if !self.state.answer_window.is_empty() {
+                    self.state.deferred_pushes.push_back(
+                        state::DeferredUserPush::PushUserMessageWithRepairReason { item, reason },
+                    );
+                } else {
+                    self.push_user_message_with_repair_reason(item, reason);
+                }
             }
             ChatStateCommand::PushAssistantResponse { item } => {
                 self.push_message(item);
             }
             ChatStateCommand::PushToolResult { item } => {
+                let was_open = !self.state.answer_window.is_empty();
                 self.push_tool_result(item);
+                if was_open && self.state.answer_window.is_empty() {
+                    self.flush_deferred_pushes().await;
+                }
             }
             ChatStateCommand::PushModelOutput { item } => {
+                let was_open = !self.state.answer_window.is_empty();
                 self.push_model_output(item);
+                if was_open && self.state.answer_window.is_empty() {
+                    self.flush_deferred_pushes().await;
+                }
             }
             ChatStateCommand::PushUnreportedModelOutput { item } => {
+                let was_open = !self.state.answer_window.is_empty();
                 self.push_unreported_model_output(item);
+                if was_open && self.state.answer_window.is_empty() {
+                    self.flush_deferred_pushes().await;
+                }
             }
             ChatStateCommand::RecordTokenUsage { total_tokens } => {
                 self.record_token_usage(total_tokens);
@@ -873,6 +912,7 @@ impl ChatStateActor {
                 self.state.native.install_generation =
                     self.state.native.install_generation.saturating_add(1);
                 self.state.credentials = binding.credentials;
+                self.clear_pending_projection_if_messages_client();
                 let _ = reply.send(());
             }
             ChatStateCommand::CaptureTransportBinding { reply } => {
@@ -895,6 +935,7 @@ impl ChatStateActor {
                     self.state.native.install_generation =
                         self.state.native.install_generation.saturating_add(1);
                     self.state.credentials = binding.credentials;
+                    self.clear_pending_projection_if_messages_client();
                 }
                 let _ = reply.send(applied);
             }
@@ -976,6 +1017,7 @@ impl ChatStateActor {
                 self.state.sampling_config = *config;
                 self.state.native.install_generation =
                     self.state.native.install_generation.saturating_add(1);
+                self.clear_pending_projection_if_messages_client();
             }
             ChatStateCommand::RecordAgentEditedPath { path } => {
                 self.state.agent_edited_paths.insert(path);
@@ -990,13 +1032,31 @@ impl ChatStateActor {
                 items,
                 is_compaction,
             } => {
-                self.replace_conversation(items, is_compaction);
+                self.replace_history_releasing_answer_window(
+                    AnswerWindowReleaseMode::Overwrite,
+                    |this| {
+                        this.replace_conversation(items, is_compaction);
+                    },
+                )
+                .await;
             }
             ChatStateCommand::ReplaceConversationGuarded { items } => {
-                self.replace_conversation_guarded(items);
+                self.replace_history_releasing_answer_window(
+                    AnswerWindowReleaseMode::Overwrite,
+                    |this| {
+                        this.replace_conversation_guarded(items);
+                    },
+                )
+                .await;
             }
             ChatStateCommand::ReplaceConversationGuardedAcked { items, reply } => {
-                self.replace_conversation_guarded(items);
+                self.replace_history_releasing_answer_window(
+                    AnswerWindowReleaseMode::Overwrite,
+                    |this| {
+                        this.replace_conversation_guarded(items);
+                    },
+                )
+                .await;
                 let installed = if self.state.native.pending_rewrite.is_some() {
                     self.settle_native_rewrite().await
                 } else {
@@ -1009,14 +1069,43 @@ impl ChatStateActor {
                 snapshot,
                 reply,
             } => {
-                // kp-compact-race: the replace's base is the conversation at this command, so
-                // anything processed since the retention read is inside the base. Carry that
-                // window into the image here, for the settling and the plain path alike.
-                if !self.carry_window_after_snapshot(&mut items, &snapshot) {
+                // Fast-path prefix check before touching `answer_window`: a stale
+                // compaction (`PrefixChanged`) does not replace history and must not
+                // prematurely close an active turn's window.
+                if !snapshot.is_prefix_of(&self.state.conversation) {
                     let _ = reply.send(crate::CompactionInstall::PrefixChanged);
                     return;
                 }
-                self.replace_conversation(items, true);
+                let open_before = self.state.answer_window.clone();
+                let matched = self
+                    .replace_history_releasing_answer_window(
+                        AnswerWindowReleaseMode::TransformExisting,
+                        |this| {
+                            // kp-compact-race: the replace's base is the conversation at this
+                            // command, so anything processed since the retention read (including
+                            // C11 repairs and flushed deferred pushes) is inside the base. Carry
+                            // that window into the image here, for the settling and plain paths alike.
+                            if !this.carry_window_after_snapshot(&mut items, &snapshot) {
+                                return false;
+                            }
+                            if !open_before.is_empty() {
+                                // Backstop for settling-storage non-tail repairs where
+                                // `repair_dangling_client_discovery_only_for` queued a rewrite intent
+                                // instead of mutating memory in place before `carry_window_after_snapshot`.
+                                xai_grok_sampling_types::repair_dangling_client_discovery_calls_for(
+                                    &mut items,
+                                    &open_before,
+                                );
+                            }
+                            this.replace_conversation(items, true);
+                            true
+                        },
+                    )
+                    .await;
+                if !matched {
+                    let _ = reply.send(crate::CompactionInstall::PrefixChanged);
+                    return;
+                }
                 let installed = if self.state.native.pending_rewrite.is_some() {
                     self.settle_native_rewrite().await
                 } else {
@@ -1042,8 +1131,15 @@ impl ChatStateActor {
                     .unwrap_or(false);
                 let result = if blocked {
                     Err(crate::commands::RepairHistoryBlocked)
+                } else if dry_run {
+                    Ok(self.repair_history(true))
                 } else {
-                    Ok(self.repair_history(dry_run))
+                    Ok(self
+                        .replace_history_releasing_answer_window(
+                            AnswerWindowReleaseMode::TransformExisting,
+                            |this| this.repair_history(false),
+                        )
+                        .await)
                 };
                 let _ = reply.send(result);
             }
@@ -1064,8 +1160,14 @@ impl ChatStateActor {
                 route,
                 reply,
             } => {
-                let strip =
-                    self.project_switch_history(&target_model, target_pin.as_deref(), &route);
+                let strip = self
+                    .replace_history_releasing_answer_window(
+                        AnswerWindowReleaseMode::TransformExisting,
+                        |this| {
+                            this.project_switch_history(&target_model, target_pin.as_deref(), &route)
+                        },
+                    )
+                    .await;
                 self.reply_strip(strip, reply).await;
             }
             ChatStateCommand::RewriteHistoryAcked { reply } => {
@@ -1109,7 +1211,13 @@ impl ChatStateActor {
                 self.state.credentials = credentials;
             }
             ChatStateCommand::RestoreSnapshot(snapshot) => {
-                self.restore_snapshot(*snapshot);
+                self.replace_history_releasing_answer_window(
+                    AnswerWindowReleaseMode::Overwrite,
+                    |this| {
+                        this.restore_snapshot(*snapshot);
+                    },
+                )
+                .await;
             }
             ChatStateCommand::BeginTurnCapture => {
                 self.state.turn_capture = Some(state::TurnCaptureState {
@@ -1126,9 +1234,30 @@ impl ChatStateActor {
             }
             ChatStateCommand::RepairDanglingAfterHarnessHalt { class, answers } => {
                 self.repair_dangling_after_harness_halt(class, answers);
+                self.state.answer_window.clear();
+                self.flush_deferred_pushes().await;
             }
             ChatStateCommand::PopStrandedContinueReminder => {
                 self.pop_stranded_continue_reminder();
+            }
+            ChatStateCommand::ReleaseAnswerWindow { call_ids } => {
+                // F1 scoped release: close ONLY the call_ids this turn opened that are
+                // still open in `answer_window`. A late drop guard from an aborted earlier
+                // turn whose calls were already closed must never touch a subsequent turn's
+                // live call or flush its deferred pushes.
+                let matched: std::collections::BTreeSet<String> = call_ids
+                    .into_iter()
+                    .filter(|cid| self.state.answer_window.contains(cid))
+                    .collect();
+                if !matched.is_empty() {
+                    self.repair_dangling_client_discovery_only_for(&matched);
+                    for cid in &matched {
+                        self.state.answer_window.remove(cid);
+                    }
+                    if self.state.answer_window.is_empty() {
+                        self.flush_deferred_pushes().await;
+                    }
+                }
             }
 
             // Queries are pure reads — repair only at write boundaries
@@ -1144,6 +1273,8 @@ impl ChatStateActor {
                 reply,
             } => {
                 self.ensure_conversation_integrity();
+                self.state.answer_window.clear();
+                self.flush_deferred_pushes().await;
                 let request = self
                     .build_conversation_request(
                         tool_definitions,
@@ -1166,14 +1297,16 @@ impl ChatStateActor {
                 req_id,
                 reply,
             } => {
-                let built = self.bound_build(
-                    tool_candidates,
-                    memory_reminder,
-                    persist_memory_reminder,
-                    trace,
-                    conv_id,
-                    req_id,
-                );
+                let built = self
+                    .bound_build(
+                        tool_candidates,
+                        memory_reminder,
+                        persist_memory_reminder,
+                        trace,
+                        conv_id,
+                        req_id,
+                    )
+                    .await;
                 // A refusal drops the reply: the handle's query resolves to
                 // None, so the unchanged public signature reports it without a
                 // new error type.
@@ -1236,7 +1369,15 @@ impl ChatStateActor {
                 target_prompt_index,
                 reply,
             } => {
-                self.truncate_to_prompt_index(target_prompt_index);
+                let mode = if target_prompt_index < self.state.prompt_index {
+                    AnswerWindowReleaseMode::Overwrite
+                } else {
+                    AnswerWindowReleaseMode::TransformExisting
+                };
+                self.replace_history_releasing_answer_window(mode, |this| {
+                    this.truncate_to_prompt_index(target_prompt_index);
+                })
+                .await;
                 self.state.turn_capture = None;
                 self.state.prompt_usage = None;
                 // `harness_trace_buffer` / `harness_trace_turns` survive a rewind: the
@@ -1814,6 +1955,10 @@ impl ChatStateActor {
             .owner
             .clone()
             .ok_or(NativeUnavailable::Incomplete)?;
+        if self.is_messages_client_row() {
+            tracing::warn!("native commit refused: Messages + Client row is Inactive for native history");
+            return Err(NativeUnavailable::StaleHistory);
+        }
         if !self.native_owner_is_current(&token) {
             tracing::warn!("native commit stale: owner");
             return Err(NativeUnavailable::StaleHistory);
@@ -1996,6 +2141,44 @@ impl ChatStateActor {
 }
 
 impl ChatStateActor {
+    pub(super) fn is_messages_client_row(&self) -> bool {
+        self.state.sampling_config.api_backend == xai_grok_sampling_types::ApiBackend::Messages
+            && self.state.sampling_config.tool_search
+                == xai_grok_sampling_types::ToolSearchMode::Client
+    }
+
+    /// Atomically clear any leftover `pending_projection` (and `issued` preparation) from an
+    /// earlier `Selected` non-M2 row inside the exact same chat-state actor command that installs
+    /// a `Messages` + `ToolSearchMode::Client` row (`InstallTransportBinding`,
+    /// `ReplaceExpectedTransportBinding`, `UpdateSamplingConfig`, `RestoreSnapshot`), before the
+    /// command returns and before any `reconcile_native_projection` (including `CompactSession`
+    /// or `settle_native_rewrite`) can run (`steer-m2-atomic-clear.md`).
+    pub(super) fn clear_pending_projection_if_messages_client(&mut self) {
+        if self.is_messages_client_row() {
+            self.state.native.pending_projection = None;
+            self.state.native.issued = None;
+        }
+    }
+
+    /// Shared native-history execution pick for both `bound_build` and
+    /// `project_native_switch_history`: `Server` only on Messages rows whose
+    /// `tool_search` is not `Client` (matching `row_native_history_eligible` in
+    /// `xai-grok-shell`, which marks Messages + `Client` `Inactive`), `Client`
+    /// everywhere else.
+    pub(super) fn native_history_execution_for_row(
+        backend: &xai_grok_sampling_types::ApiBackend,
+        tool_search: xai_grok_sampling_types::ToolSearchMode,
+    ) -> xai_grok_sampling_types::conversation::native_search_history::NativeHistoryExecution {
+        use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryExecution;
+        if *backend == xai_grok_sampling_types::ApiBackend::Messages
+            && tool_search != xai_grok_sampling_types::ToolSearchMode::Client
+        {
+            NativeHistoryExecution::Server
+        } else {
+            NativeHistoryExecution::Client
+        }
+    }
+
     async fn project_native_switch_history(
         &mut self,
         candidates: crate::NativeToolCandidates,
@@ -2015,6 +2198,7 @@ impl ChatStateActor {
             || !self.native_owner_is_current(token)
             || self.state.sampling_config.model != target_model
             || self.state.sampling_config.api_backend != route.backend()
+            || self.is_messages_client_row()
         {
             return Err(NativeUnavailable::StaleHistory);
         }
@@ -2034,6 +2218,11 @@ impl ChatStateActor {
         if admission != route.admission() {
             return Err(NativeUnavailable::UnknownIdentity);
         }
+        self.replace_history_releasing_answer_window(
+            AnswerWindowReleaseMode::TransformExisting,
+            |_| (),
+        )
+        .await;
         let history = crate::persistence::native::history_boundary(&self.state.conversation)?;
         let checkpoint = match self.state.native.checkpoint.clone() {
             Some(checkpoint) => checkpoint,
@@ -2090,11 +2279,10 @@ impl ChatStateActor {
                 .owner_target
                 .clone()
                 .ok_or(NativeUnavailable::Incomplete)?,
-            execution: if route.backend() == xai_grok_sampling_types::ApiBackend::Messages {
-                NativeHistoryExecution::Server
-            } else {
-                NativeHistoryExecution::Client
-            },
+            execution: Self::native_history_execution_for_row(
+                &self.state.sampling_config.api_backend,
+                self.state.sampling_config.tool_search,
+            ),
             original_admission: admission,
             versions: NativeHistoryVersions {
                 schema: checkpoint.record.schema_version,
@@ -2172,4 +2360,131 @@ impl ChatStateActor {
             .await
             .map(Some)
     }
+
+    async fn handle_append_working_directory_switch_and_ack(
+        &mut self,
+        content: String,
+        cwd_generation: std::num::NonZeroU64,
+        reply: tokio::sync::oneshot::Sender<
+            Result<StrictAppendAck, crate::commands::StrictAppendError>,
+        >,
+    ) {
+        let generation = cwd_generation.get();
+        let candidate = ConversationItem::working_directory_switch(content, generation);
+        // Pop a crash-stranded reminder BEFORE the strict append: the
+        // pop rewrites history from the in-memory image, which must
+        // not yet contain the acked append, or the rewrite erases it.
+        self.pop_stranded_continue_reminder();
+        let persist_rx = self
+            .persistence
+            .persist_working_directory_switch_and_ack(&candidate);
+        let result = persist_rx.await.unwrap_or_else(|_| {
+            Err(crate::commands::StrictAppendError::Indeterminate(
+                std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "working-directory switch acknowledgement dropped; retry by generation",
+                ),
+            ))
+        });
+        let authoritative = match &result {
+            Ok(StrictAppendAck::Appended)
+            | Err(crate::commands::StrictAppendError::Committed {
+                acknowledgement: StrictAppendAck::Appended,
+                ..
+            }) => Some(&candidate),
+            Ok(StrictAppendAck::AlreadyPresent(authoritative))
+            | Err(crate::commands::StrictAppendError::Committed {
+                acknowledgement: StrictAppendAck::AlreadyPresent(authoritative),
+                ..
+            }) => Some(authoritative),
+            Err(_) => None,
+        };
+        if let Some(authoritative) = authoritative {
+            self.converge_working_directory_switch(generation, authoritative.clone());
+        }
+        let _ = reply.send(result);
+    }
+
+    /// Shared C10 release gate for every whole-history replacement path
+    /// (`ReplaceConversation`, `ReplaceConversationGuarded`, `ReplaceConversationGuardedAcked`,
+    /// `ReplaceConversationForCompactionAcked`, `RestoreSnapshot`, `TruncateToPromptIndex`,
+    /// non-dry-run `RepairHistory`, `ProjectSwitchHistory`, and `ProjectNativeSwitchHistory`).
+    ///
+    /// Matches `TruncateToPromptIndex` semantics:
+    /// - `Overwrite` (rewind/restore/plain replace/truncation): closes `answer_window` and
+    ///   flushes `deferred_pushes` onto the pre-replacement history first (acking every waiter
+    ///   in FIFO order), then overwrites or truncates the old history so deferred pushes can
+    ///   never be flushed into a history they were not queued against.
+    /// - `TransformExisting` (compaction carry-window, history repair, switch projection):
+    ///   repairs any open `answer_window` client discovery calls first (so a retained/carried
+    ///   `Call` is never left dangling with `answer_window` closed, even when `deferred_pushes`
+    ///   is empty), flushes `deferred_pushes` onto the live history, then runs the transform.
+    async fn replace_history_releasing_answer_window<R>(
+        &mut self,
+        mode: AnswerWindowReleaseMode,
+        replace: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        match mode {
+            AnswerWindowReleaseMode::Overwrite => {
+                self.state.answer_window.clear();
+            }
+            AnswerWindowReleaseMode::TransformExisting => {
+                if !self.state.answer_window.is_empty() {
+                    let open = std::mem::take(&mut self.state.answer_window);
+                    self.repair_dangling_client_discovery_only_for(&open);
+                }
+            }
+        }
+        self.flush_deferred_pushes().await;
+        replace(self)
+    }
+
+    /// C10 FIFO flush: replays every deferred user push through its original path,
+    /// in order, once `state.answer_window` is closed.
+    ///
+    /// F3: the FIFO is strictly in-memory (not persisted). A process kill drops any
+    /// deferred reminders/notifications/`NoteInterruptedTurn`, and `ChatState::new`
+    /// load repair restores C10/C11 on restart.
+    async fn flush_deferred_pushes(&mut self) {
+        debug_assert!(
+            self.state.answer_window.is_empty(),
+            "flush_deferred_pushes must only run after answer_window is closed"
+        );
+        while let Some(deferred) = self.state.deferred_pushes.pop_front() {
+            match deferred {
+                state::DeferredUserPush::PushUserMessage { item } => {
+                    self.push_user_message(item);
+                }
+                state::DeferredUserPush::PushUserMessagesBatch { items } => {
+                    self.push_user_messages_batch(items);
+                }
+                state::DeferredUserPush::PushUserMessagesBatchAndAck { items, reply } => {
+                    self.push_user_messages_batch(items);
+                    let _ = reply.send(());
+                }
+                state::DeferredUserPush::PushUserMessageAndAck { item, reply } => {
+                    self.push_user_message(item);
+                    let _ = reply.send(());
+                }
+                state::DeferredUserPush::AppendWorkingDirectorySwitchAndAck {
+                    content,
+                    cwd_generation,
+                    reply,
+                } => {
+                    self.handle_append_working_directory_switch_and_ack(
+                        content,
+                        cwd_generation,
+                        reply,
+                    )
+                    .await;
+                }
+                state::DeferredUserPush::PushUserMessageWithRepairReason { item, reason } => {
+                    self.push_user_message_with_repair_reason(item, reason);
+                }
+            }
+        }
+    }
 }
+
+#[cfg(test)]
+mod m2_c10_c11_tests;

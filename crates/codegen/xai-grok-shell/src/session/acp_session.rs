@@ -126,7 +126,7 @@ mod image_strip;
 #[path = "acp_session_impl/model_bound_strip.rs"]
 mod model_bound_strip;
 #[path = "acp_session_impl/switch_projection.rs"]
-mod switch_projection;
+pub(crate) mod switch_projection;
 pub(crate) use switch_projection::{SwitchTarget, project_request_items};
 #[path = "acp_session_impl/interjection.rs"]
 mod interjection;
@@ -163,7 +163,7 @@ mod mcp_argument_coercion;
 #[path = "acp_session_impl/mcp_failed_reminder.rs"]
 mod mcp_failed_reminder;
 #[path = "acp_session_impl/model_switch.rs"]
-mod model_switch;
+pub(crate) mod model_switch;
 #[path = "acp_session_impl/slash_exec.rs"]
 mod slash_exec;
 use super::PromptOrigin;
@@ -2091,6 +2091,9 @@ mod tool_result_error_tests;
 #[cfg(test)]
 #[path = "acp_session_tests/turn/tool_search_answer_arm_tests.rs"]
 mod tool_search_answer_arm_tests;
+#[cfg(test)]
+#[path = "acp_session_tests/turn/m2_tool_search_tests.rs"]
+mod m2_tool_search_tests;
 #[cfg(test)]
 #[path = "acp_session_tests/turn/transient_retry_loop_tests.rs"]
 mod transient_retry_loop_tests;

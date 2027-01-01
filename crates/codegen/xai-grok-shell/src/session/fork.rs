@@ -103,11 +103,37 @@ pub async fn fork_session(
         ..Default::default()
     };
 
+    use crate::session::storage::StorageAdapter as _;
+    let source_model_id = storage
+        .load_summary(&source_info)
+        .await
+        .ok()
+        .map(|summary| summary.current_model_id.0.to_string());
+
     let result = tokio::task::spawn_blocking(move || {
         storage.copy_session_data_sync(&source_info, &target_info, options)
     })
     .await
     .map_err(|e| io::Error::other(format!("spawn_blocking panicked: {e}")))??;
+
+    // C9 bypass fix: when `x.ai/session/fork` overrides `new_model_id` to a different
+    // model row, arm the existing `pending_switch_projection` marker in the forked
+    // session directory so session load projects history for the new row without
+    // changing `copy.rs` storage format.
+    if let Some(target_model) = request.new_model_id.as_deref()
+        && source_model_id.as_deref() != Some(target_model)
+    {
+        let marker_dir = crate::session::persistence::session_dir(&Info {
+            id: acp::SessionId::new(new_session_id.clone()),
+            cwd: request.new_cwd.clone(),
+        });
+        if marker_dir.is_dir() {
+            let marker_path = marker_dir.join(
+                crate::session::acp_session::switch_projection::PENDING_SWITCH_PROJECTION_FILE,
+            );
+            crate::session::storage::write_bytes_atomic(&marker_path, b"1")?;
+        }
+    }
 
     let copy_ms = t0.elapsed().as_millis() as u64;
 

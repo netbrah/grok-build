@@ -19799,3 +19799,149 @@ async fn n17p_q2_item6_cancel_holds_while_reload_after_reject() {
     assert_eq!(n17p_native_writes(&disk), writes, "no cancel write is queued while the flag is set");
     disk.release_deferred();
 }
+
+/// M1 settling-storage verification (`rewrites_settle() == true`): mid-window
+/// `ReplaceConversationGuardedAcked` and `ReplaceConversationForCompactionAcked` with
+/// deferred pushes must release `answer_window`, flush & ack deferred pushes so `base_boundary`
+/// agrees with disk, and settle the rewrite cleanly so memory and disk match.
+#[tokio::test]
+async fn c10_m1_settling_storage_mid_window_guarded_replace_and_compaction() {
+    use crate::commands::ChatStateCommand;
+    use xai_grok_sampling_types::ContentPart;
+    use xai_grok_sampling_types::conversation::tool_search::{ToolSearchItem, ToolSearchKind};
+
+    // 1. `ReplaceConversationGuardedAcked` under settling storage (`rewrites_settle() == true`)
+    {
+        let (disk, mut actor, _items, _) = n15w_session().await;
+        assert!(actor.rewrites_settle(), "setup: settling storage active");
+
+        let call = ConversationItem::Discovery {
+            item: ToolSearchItem::client_call(
+                "toolu_m1_settle_guarded",
+                serde_json::json!({ "query": "weather", "limit": 5 }),
+            ),
+        };
+        actor
+            .handle_command(ChatStateCommand::PushModelOutput { item: call })
+            .await;
+        actor
+            .handle_command(ChatStateCommand::PushAssistantResponse {
+                item: ConversationItem::assistant(""),
+            })
+            .await;
+        assert!(actor.state.answer_window.contains("toolu_m1_settle_guarded"));
+
+        let (ack_tx, mut ack_rx) = tokio::sync::oneshot::channel();
+        actor
+            .handle_command(ChatStateCommand::PushUserMessageAndAck {
+                item: ConversationItem::user("deferred-under-settling-guarded"),
+                reply: ack_tx,
+            })
+            .await;
+        assert!(
+            ack_rx.try_recv().is_err(),
+            "user push must remain deferred while answer_window is open"
+        );
+
+        let rewound = vec![
+            ConversationItem::system("SYS"),
+            ConversationItem::user("rewound-settled"),
+        ];
+        let (rep_tx, rep_rx) = tokio::sync::oneshot::channel();
+        actor
+            .handle_command(ChatStateCommand::ReplaceConversationGuardedAcked {
+                items: rewound.clone(),
+                reply: rep_tx,
+            })
+            .await;
+
+        assert!(
+            rep_rx.await.expect("replace reply"),
+            "settling guarded replace must commit cleanly after releasing window & flushing deferred push"
+        );
+        assert_eq!(ack_rx.await, Ok(()), "deferred push must ack before overwrite");
+        assert!(actor.state.answer_window.is_empty());
+        assert!(actor.state.deferred_pushes.is_empty());
+        assert_eq!(
+            n15w_jsonl(&actor.state.conversation),
+            n15w_jsonl(&rewound),
+            "memory must equal rewound history without leaking deferred push"
+        );
+        assert_eq!(
+            n15w_jsonl(&disk.history.lock().unwrap()),
+            n15w_jsonl(&rewound),
+            "disk history must match memory after settled guarded replace"
+        );
+    }
+
+    // 2. `ReplaceConversationForCompactionAcked` under settling storage (`rewrites_settle() == true`)
+    {
+        let (disk, mut actor, base_items, _) = n15w_session().await;
+        assert!(actor.rewrites_settle(), "setup: settling storage active");
+        let snapshot = CompactionSnapshot::of(&base_items);
+
+        let call = ConversationItem::Discovery {
+            item: ToolSearchItem::client_call(
+                "toolu_m1_settle_compact",
+                serde_json::json!({ "query": "weather", "limit": 5 }),
+            ),
+        };
+        actor
+            .handle_command(ChatStateCommand::PushModelOutput { item: call })
+            .await;
+        let (ack_tx, mut ack_rx) = tokio::sync::oneshot::channel();
+        actor
+            .handle_command(ChatStateCommand::PushUserMessageAndAck {
+                item: ConversationItem::user("deferred-under-settling-compact"),
+                reply: ack_tx,
+            })
+            .await;
+        assert!(ack_rx.try_recv().is_err());
+
+        let (comp_tx, comp_rx) = tokio::sync::oneshot::channel();
+        actor
+            .handle_command(ChatStateCommand::ReplaceConversationForCompactionAcked {
+                items: vec![
+                    ConversationItem::system("SYS"),
+                    ConversationItem::user("compacted-summary"),
+                ],
+                snapshot,
+                reply: comp_tx,
+            })
+            .await;
+
+        assert_eq!(
+            comp_rx.await.expect("compaction reply"),
+            crate::CompactionInstall::Installed,
+            "settling compaction must commit cleanly after C11 repair & deferred push flush"
+        );
+        assert_eq!(ack_rx.await, Ok(()), "deferred push must ack");
+        assert!(actor.state.answer_window.is_empty());
+        assert!(actor.state.deferred_pushes.is_empty());
+        let has_call = actor.state.conversation.iter().any(|i| {
+            i.discovery()
+                .is_some_and(|d| d.kind() == ToolSearchKind::Call && d.call_id() == Some("toolu_m1_settle_compact"))
+        });
+        let has_output = actor.state.conversation.iter().any(|i| {
+            i.discovery().is_some_and(|d| {
+                d.kind() == ToolSearchKind::Output && d.call_id() == Some("toolu_m1_settle_compact")
+            })
+        });
+        assert!(
+            has_call && has_output,
+            "carried Call under settling compaction must be paired with C11 Output"
+        );
+        assert!(
+            actor.state.conversation.iter().any(|i| matches!(
+                i,
+                ConversationItem::User(u) if u.content.iter().any(|p| matches!(p, ContentPart::Text { text } if text.as_ref() == "deferred-under-settling-compact"))
+            )),
+            "acked post-snapshot deferred push must survive settling compaction"
+        );
+        assert_eq!(
+            n15w_jsonl(&disk.history.lock().unwrap()),
+            n15w_jsonl(&actor.state.conversation),
+            "disk history must equal memory after settled compaction"
+        );
+    }
+}
