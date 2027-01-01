@@ -1736,15 +1736,6 @@ impl ChatStateActor {
         let Some(pending) = self.state.native.pending_projection.clone() else {
             return Ok(());
         };
-        // If a prior Selected turn left a pending projection before switching onto an M2 row
-        // and a concurrent reconcile (e.g. `SessionCommand::CompactSession`, which has no
-        // turn-active check) arrives while an M2 answer_window is open, repair and flush before
-        // reading or swapping history so `swap_native_conversation` never strands the window.
-        self.replace_history_releasing_answer_window(
-            AnswerWindowReleaseMode::TransformExisting,
-            |_| (),
-        )
-        .await;
         // n15 (RECON=split): a refused turn's projection can land after the refusal, and memory
         // can grow before this runs. Only an unchanged memory re-sends the staged write.
         let count = usize::try_from(pending.stage.write.commit.before.boundary.items)
@@ -1903,10 +1894,6 @@ impl ChatStateActor {
         &mut self,
         conversation: Vec<xai_grok_sampling_types::ConversationItem>,
     ) {
-        debug_assert!(
-            self.state.answer_window.is_empty() && self.state.deferred_pushes.is_empty(),
-            "swap_native_conversation must not run while answer_window is open or deferred_pushes is non-empty"
-        );
         // kp-bud N-me1: add what the swap added to the history's own estimate, so a provider
         // overhead already in the estimate is kept. Flooring the estimate to the new history's
         // size lost that overhead and let a history over the window by it through.
@@ -1965,6 +1952,10 @@ impl ChatStateActor {
             .owner
             .clone()
             .ok_or(NativeUnavailable::Incomplete)?;
+        if self.is_messages_client_row() {
+            tracing::warn!("native commit refused: Messages + Client row is Inactive for native history");
+            return Err(NativeUnavailable::StaleHistory);
+        }
         if !self.native_owner_is_current(&token) {
             tracing::warn!("native commit stale: owner");
             return Err(NativeUnavailable::StaleHistory);
@@ -2147,6 +2138,12 @@ impl ChatStateActor {
 }
 
 impl ChatStateActor {
+    pub(super) fn is_messages_client_row(&self) -> bool {
+        self.state.sampling_config.api_backend == xai_grok_sampling_types::ApiBackend::Messages
+            && self.state.sampling_config.tool_search
+                == xai_grok_sampling_types::ToolSearchMode::Client
+    }
+
     /// Shared native-history execution pick for both `bound_build` and
     /// `project_native_switch_history`: `Server` only on Messages rows whose
     /// `tool_search` is not `Client` (matching `row_native_history_eligible` in
@@ -2185,6 +2182,7 @@ impl ChatStateActor {
             || !self.native_owner_is_current(token)
             || self.state.sampling_config.model != target_model
             || self.state.sampling_config.api_backend != route.backend()
+            || self.is_messages_client_row()
         {
             return Err(NativeUnavailable::StaleHistory);
         }

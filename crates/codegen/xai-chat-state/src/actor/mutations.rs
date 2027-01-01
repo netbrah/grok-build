@@ -2033,6 +2033,9 @@ impl ChatStateActor {
                 false,
                 "C10 backstop hit: duplicate Discovery Output pushed for an already-answered call_id"
             );
+            if let Some(call_id) = item.discovery().and_then(|d| d.call_id()) {
+                self.state.answer_window.remove(call_id);
+            }
             return;
         }
         if self.is_orphan_client_discovery_output(&item) {

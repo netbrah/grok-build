@@ -1654,3 +1654,66 @@ fn m2_native_execution_predicate_shared_across_build_and_switch() {
         NativeHistoryExecution::Client
     );
 }
+
+/// Steering `steer-m2-atomic-clear.md` #3 (actor side, test (ii)):
+/// on an M2 (`Messages` + `ToolSearchMode::Client`) row, attempting to store a native switch
+/// projection via `project_native_switch_history` is refused before
+/// `commit_native_prepared_projection`, and `pending_projection` stays `None`.
+#[tokio::test]
+async fn m2_native_switch_store_refused_and_pending_stays_none() {
+    use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
+    use xai_grok_sampling_types::conversation::projection::{Boundary, TargetRoute};
+
+    let mut config = m2_messages_config(ToolSearchMode::Client);
+    config.supports_search_tool = true;
+    let (handle, _events, _token) = spawn_actor(vec![ConversationItem::user("hi")], config.clone());
+    let active = Arc::new(AtomicBool::new(false));
+    let domain = NativeReplayDomain {
+        backend: config.api_backend.clone(),
+        dialect: NativeReplayDialect::Messages,
+        model: config.model.clone(),
+        row: config.model.clone(),
+        provider: "offline".into(),
+        deployment: "unit".into(),
+        deployment_revision: "1".into(),
+        endpoint: format!("{}/messages", config.base_url),
+        principal: "nonsecret-unit".into(),
+    };
+    let guard = handle
+        .register_native_history_owner(
+            "mock".into(),
+            "switch:m2-client".into(),
+            domain,
+            NativeProjectionOwner::SwitchStore,
+            active,
+        )
+        .await
+        .expect("register SwitchStore owner");
+    let spec = ToolSpec {
+        name: "lookup_shipping_eta".to_owned(),
+        description: Some("Lookup shipping ETA".to_owned()),
+        parameters: json!({"type": "object"}),
+        exposure: ToolExposure::Deferred,
+        namespace: None,
+    };
+    let admission = xai_grok_sampling_types::SearchAdmission::for_row(true, &[spec.clone()]);
+    let route = TargetRoute::new(ApiBackend::Messages, Boundary::Vertex, admission);
+    let entry = crate::NativeHistoryEntry::captured(
+        NativeHistoryRequirement::Selected,
+        crate::NativeHistoryEntryIntent::SwitchStore(guard.token()),
+    );
+    let candidates = crate::NativeToolCandidates::builtins_only(vec![spec])
+        .with_history_entry(entry)
+        .expect("history entry");
+
+    let err = handle
+        .project_native_switch_history(candidates, config.model.clone(), None, route)
+        .await
+        .expect_err("M2 Messages + Client row must refuse native switch store");
+    assert_eq!(err, NativeUnavailable::StaleHistory);
+    assert_eq!(
+        handle.native_projection_pending().await,
+        Some(false),
+        "pending_projection must remain None when M2 native switch store is refused"
+    );
+}

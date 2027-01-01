@@ -1121,12 +1121,15 @@ async fn c10_f1_shell_aborted_turn_late_release_preserves_next_turn() {
         .await;
 }
 
-/// Apex r1 item 3: `row_native_history_eligible` returns `Inactive` for `Messages` +
+/// Apex r1 item 3 + `steer-m2-swap-revert.md` / `steer-m2-atomic-clear.md` #3:
+/// `row_native_history_eligible` returns `Inactive` for `Messages` +
 /// `ToolSearchMode::Client` (M2), while keeping `Selected` for `Messages` + `Server` (and
-/// legacy `Off` with `supports_search_tool = true`), and `vote_native_history` /
-/// `current_row_native_history` under `ROW_SELECTOR_OPT_IN` honor that gate.
+/// legacy `Off` with `supports_search_tool = true`), `vote_native_history` /
+/// `current_row_native_history` under `ROW_SELECTOR_OPT_IN` honor that gate, and the native
+/// switch store path (`apply_switch_projection` / `apply_native_switch_projection`) refuses
+/// M2 rows so `pending_projection` stays `None`.
 #[tokio::test(flavor = "current_thread")]
-async fn m2_row_native_history_eligible_returns_inactive_for_messages_client() {
+async fn m2_client_row_never_selects_native() {
     assert_eq!(
         super::switch_projection::row_native_history_eligible(
             ApiBackend::Messages,
@@ -1204,6 +1207,81 @@ async fn m2_row_native_history_eligible_returns_inactive_for_messages_client() {
                         server_actor.current_row_native_history().await,
                         NativeHistoryRequirement::Selected,
                         "current_row_native_history must stay Selected on Messages + Server"
+                    );
+
+                    // Shell native switch store path on an M2 row:
+                    // (a) settled vote routes through the inactive arm (never native switch store);
+                    // (b) even if `Selected` is passed directly to `apply_switch_projection`,
+                    // `apply_native_switch_projection` refuses the M2 row and `pending_projection`
+                    // stays `None`.
+                    let config = client_actor
+                        .chat_state_handle
+                        .get_sampling_config()
+                        .await
+                        .expect("client config");
+                    let admission = xai_grok_sampling_types::SearchAdmission::for_row(
+                        config.supports_search_tool,
+                        &specs,
+                    );
+                    let route = xai_grok_sampling_types::conversation::projection::TargetRoute::new(
+                        ApiBackend::Messages,
+                        xai_grok_sampling_types::conversation::projection::Boundary::Vertex,
+                        admission,
+                    );
+                    let inactive_outcome = client_actor
+                        .apply_switch_projection(
+                            &config.model,
+                            None,
+                            &route,
+                            client_vote.settle(&[]),
+                        )
+                        .await;
+                    assert!(
+                        matches!(
+                            inactive_outcome,
+                            super::switch_projection::SwitchProjectionOutcome::Stored(_)
+                        ),
+                        "settled M2 vote must take the inactive (Stored) switch projection arm"
+                    );
+                    let domain =
+                        xai_grok_sampling_types::conversation::projection::NativeReplayDomain {
+                            backend: ApiBackend::Messages,
+                            dialect: xai_grok_sampling_types::conversation::projection::NativeReplayDialect::Messages,
+                            model: config.model.clone(),
+                            row: config.model.clone(),
+                            provider: "offline".into(),
+                            deployment: "unit".into(),
+                            deployment_revision: "1".into(),
+                            endpoint: format!("{}/messages", config.base_url),
+                            principal: "nonsecret-unit".into(),
+                        };
+                    let forced_outcome = super::switch_projection::HISTORY_S3_TEST_DOMAIN
+                        .scope(
+                            domain,
+                            client_actor.apply_switch_projection(
+                                &config.model,
+                                None,
+                                &route,
+                                NativeHistoryRequirement::Selected,
+                            ),
+                        )
+                        .await;
+                    assert!(
+                        matches!(
+                            forced_outcome,
+                            super::switch_projection::SwitchProjectionOutcome::Native(Err(
+                                xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::UnknownIdentity
+                            ))
+                        ),
+                        "native switch store on M2 row must be refused with UnknownIdentity"
+                    );
+                    assert_eq!(
+                        client_actor
+                            .chat_state_handle
+                            .native_projection_pending()
+                            .await,
+                        Some(false),
+                        "pending_projection must stay None after refused M2 native switch store"
                     );
                 })
                 .await;
@@ -1304,8 +1382,15 @@ async fn c10_cancel_race_skip_keeps_one_output() {
                 "user push must be deferred while c1's answer_window is open"
             );
 
-            // Real cancel path: aborts task, awaits live JoinHandle, then runs cancel repair.
-            let outcome1 = actor.cancel_running_task(esc()).await;
+            // Real cancel path (`cancel_subagents: false` exercises `cancel.rs:754-756`
+            // `aborted_join_handle.await` directly before `repair_dangling_after_harness_halt`).
+            let cancel_keep_subagents = crate::session::CancelOptions {
+                cancel_subagents: false,
+                trigger: Some(crate::session::CancelTrigger::Esc),
+                user_initiated: true,
+                ..Default::default()
+            };
+            let outcome1 = actor.cancel_running_task(cancel_keep_subagents).await;
             assert!(outcome1.turn_stopped, "cancel must stop the live turn");
             assert_eq!(
                 rpc_rx1

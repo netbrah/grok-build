@@ -194,6 +194,11 @@ impl SessionActor {
             .get_sampling_config()
             .await
             .ok_or(NativeUnavailable::Incomplete)?;
+        if config.api_backend == xai_grok_sampling_types::ApiBackend::Messages
+            && config.tool_search == xai_grok_sampling_types::ToolSearchMode::Client
+        {
+            return Err(NativeUnavailable::UnknownIdentity);
+        }
         let selected = candidates.clone().select_for_row(&config);
         let admission = xai_grok_sampling_types::SearchAdmission::for_row(
             config.supports_search_tool,
@@ -851,6 +856,7 @@ pub(crate) fn select_native_history_for_mode(
     NativeHistoryRequirement::Inactive
 }
 
+#[cfg(test)]
 pub(crate) fn select_native_history(
     backend: xai_grok_sampling_types::ApiBackend,
     supports_search_tool: bool,
@@ -886,9 +892,10 @@ impl SessionActor {
         // that base ran without one. A test override still answers, and a test
         // that opts into the row selector reads the row below.
         if !row_selector_opted_in() {
-            return select_native_history(
+            return select_native_history_for_mode(
                 xai_grok_sampling_types::ApiBackend::ChatCompletions,
                 false,
+                xai_grok_sampling_types::ToolSearchMode::Off,
                 false,
             );
         }
