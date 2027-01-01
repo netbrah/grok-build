@@ -5750,8 +5750,10 @@ pub(crate) fn mcp_auth_cancel_params(
         "sessionId": session_id.0.to_string(),
         "serverName": server_name,
     });
-    if let Some(attempt) = attempt {
-        params["attemptId"] = attempt.into();
+    if let Some(attempt) = attempt
+        && let Some(obj) = params.as_object_mut()
+    {
+        obj.insert("attemptId".to_string(), attempt.into());
     }
     params
 }

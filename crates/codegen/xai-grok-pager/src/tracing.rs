@@ -420,13 +420,13 @@ mod tests {
         let subscriber = tracing_subscriber::registry()
             .with(fmt_layer)
             .with(FilterlessNoOp);
-        tracing::subscriber::with_default(subscriber, || {
-            tracing::debug!(
-                target: "acp_update_payload",
-                payload = %LazyJson(&probe),
-                "[acp]",
-            );
-        });
+        let guard = crate::test_util::install_tracing_default(subscriber);
+        tracing::debug!(
+            target: "acp_update_payload",
+            payload = %LazyJson(&probe),
+            "[acp]",
+        );
+        drop(guard);
         let serialized = flag.load(std::sync::atomic::Ordering::SeqCst);
         let line = rx.try_recv().ok();
         (serialized, line.is_some())

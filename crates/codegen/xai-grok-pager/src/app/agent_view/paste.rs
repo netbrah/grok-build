@@ -1884,12 +1884,7 @@ pub(super) mod paste_key_tests {
         use crate::appearance::LayoutConfig;
         use ratatui::buffer::Buffer;
         use ratatui::layout::Rect;
-        struct EmbedReset;
-        impl Drop for EmbedReset {
-            fn drop(&mut self) {
-                crate::views::modal_window::set_embedded(false);
-            }
-        }
+        let _embedded = crate::views::modal_window::pin_embedded(false);
         let theme = Theme::current();
         let layout_cfg = LayoutConfig::default();
         let area = Rect::new(0, 0, 80, 25);
@@ -1910,7 +1905,6 @@ pub(super) mod paste_key_tests {
         .expect("full chrome fits");
         assert_eq!(full.panel.x, area.x + layout_cfg.eff_hpad_left(false));
         assert_eq!(full.items.x, prompt.x + crate::glyphs::PROMPT_ARROW_WIDTH);
-        let _reset = EmbedReset;
         crate::views::modal_window::set_embedded(true);
         let mut buf = Buffer::empty(area);
         let embedded = render_dropdown_chrome(

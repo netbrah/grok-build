@@ -38,7 +38,9 @@ fn capture_logs(f: impl FnOnce()) -> String {
         .with_max_level(tracing::Level::WARN)
         .with_ansi(false)
         .finish();
-    tracing::subscriber::with_default(subscriber, f);
+    let guard = crate::test_util::install_tracing_default(subscriber);
+    f();
+    drop(guard);
     logs.text()
 }
 

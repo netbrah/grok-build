@@ -838,7 +838,7 @@
     #[test]
     fn an_untagged_url_push_accepted_while_another_attempt_is_live_logs_one_redacted_line() {
         let capture = crate::test_util::CaptureEvents::default();
-        let _guard = tracing::subscriber::set_default(capture.clone());
+        let _guard = crate::test_util::install_tracing_default(capture.clone());
         let mut app = app_with_live_attempt(2);
         let push = mcp_auth_url_notif_with("sess-1", "https://mcp.example.com/authorize?state=SECRETSTATE", None);
         assert!(handle_ext_notification(&push, &mut app), "the compat path still opens the box");
@@ -858,7 +858,7 @@
     #[test]
     fn a_tagged_push_or_an_untagged_one_with_no_live_attempt_logs_no_untagged_line() {
         let capture = crate::test_util::CaptureEvents::default();
-        let _guard = tracing::subscriber::set_default(capture.clone());
+        let _guard = crate::test_util::install_tracing_default(capture.clone());
         let mut app = app_with_live_attempt(2);
         let tagged = mcp_auth_url_notif_with("sess-1", "https://mcp.example.com/authorize?state=s", Some(2));
         assert!(handle_ext_notification(&tagged, &mut app));

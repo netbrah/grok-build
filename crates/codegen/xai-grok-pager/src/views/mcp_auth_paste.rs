@@ -295,7 +295,8 @@ pub fn format_countdown(secs: u64) -> String {
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 fn spinner(now_ms: u64) -> &'static str {
-    SPINNER[((now_ms / 100) % SPINNER.len() as u64) as usize]
+    let idx = ((now_ms / 100) % SPINNER.len() as u64) as usize;
+    SPINNER.get(idx).copied().unwrap_or("⠋")
 }
 
 /// Where a paste should go, decided before any round trip. The shell makes the real check.
@@ -1304,6 +1305,7 @@ mod tests {
 
     #[test]
     fn every_state_fits_one_80x24_screen_unclipped() {
+        let _embedded = crate::views::modal_window::pin_embedded(false);
         let mut gallery = String::new();
         for (name, f) in states() {
             let (rows, (w, h)) = screen(&f);
