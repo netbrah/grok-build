@@ -1,0 +1,155 @@
+================================================================================
+PART I (continued) — VENDORED SOURCE MODIFICATIONS
+================================================================================
+
+These are local workspace sources, not registry or git dependencies. See
+third_party/NOTICE for upstream links, attributions and license files, and
+third_party/mermaid-to-svg/THIRD_PARTY_NOTICES for the complete ancestry.
+The Apache-2.0 files remain under Apache-2.0. See Part II for Apache-2.0
+and MIT.
+
+  Vendored at third_party/dagre_rust/. Local modifications: rustfmt only (no semantic change); replaced unsynchronized static mut unique-id counter with AtomicUsize in src/layout/util.rs. Dependency paths repointed to sibling vendored crates. See Cargo.toml VENDORING NOTES.
+
+  Vendored at third_party/graphlib_rust/. Local modifications: rustfmt only (no semantic change); ordered_hashmap dependency repointed to sibling vendored crate. See Cargo.toml VENDORING NOTES.
+
+  Vendored at third_party/mermaid-to-svg/. Local modifications vs upstream warpdotdev/mermaid-to-svg: dropped CLI binary and most snapshot tests; hermetic patch so experimental layout port stays disabled; dependency paths repointed to sibling vendored crates. See Cargo.toml VENDORING NOTES and third_party/mermaid-to-svg/THIRD_PARTY_NOTICES for further ancestry (mermaid.js, dagre.js, etc.).
+
+  Vendored at third_party/ordered_hashmap/. Local modifications: rustfmt only (no semantic change); upstream integration tests not vendored. See Cargo.toml VENDORING NOTES.
+
+================================================================================
+PART I (continued) — BUNDLED UI / SYNTAX THEMES
+================================================================================
+
+In-tree TUI palettes and bundled TextMate (.tmTheme) assets under
+xai-grok-pager-render / xai-grok-markdown. Not crates.io dependencies.
+
+First-party themes (not listed as third-party entries):
+  - groknight, grokday, auto — xAI original
+  - groknight reuses Tokyo Night accent hexes (covered by the Tokyo Night entry)
+
+
+--------------------------------------------------------------------------------
+Tokyo Night
+--------------------------------------------------------------------------------
+Source:  https://github.com/folke/tokyonight.nvim
+License: Apache-2.0
+
+Copyright notice:
+  Copyright holders / authors:
+    - Folke Lemaitre and contributors (tokyonight.nvim)
+    - Original Tokyo Night VS Code palette lineage: enkia / tokyo-night
+      (https://github.com/enkia/tokyo-night-vscode-theme; upstream MIT)
+
+License text: see Part II — Apache-2.0
+
+Additional requirements / notices:
+  UI palette for theme `tokyonight` (Night/Storm hexes) in
+  xai-grok-pager-render/src/theme/tokyonight.rs.
+  Bundled TextMate syntax theme:
+    crates/codegen/xai-grok-pager-render/assets/tokyo-night.tmTheme
+    crates/codegen/xai-grok-markdown/assets/tokyo-night.tmTheme
+  First-party theme `groknight` reuses Tokyo Night accent hexes (same entry).
+  Palette hexes match the Tokyo Night Night/Storm colors shared by the nvim
+  port (Apache-2.0) and the original VS Code theme (MIT). This distribution
+  attributes the palette and bundled .tmTheme under Apache-2.0 via the nvim
+  port as the primary reference used for the TUI constants; the VS Code
+  lineage is noted for completeness.
+
+
+--------------------------------------------------------------------------------
+Rosé Pine Moon
+--------------------------------------------------------------------------------
+Source:  https://github.com/rose-pine/rose-pine-theme
+License: MIT
+
+Copyright notice:
+  Copyright (c) 2023 Rosé Pine
+
+License text: see Part II — MIT
+
+Additional requirements / notices:
+  UI palette for theme `rosepine-moon` in
+  xai-grok-pager-render/src/theme/rosepine.rs (Moon variant hexes from the
+  Rosé Pine palette).
+
+
+--------------------------------------------------------------------------------
+Oscura Midnight
+--------------------------------------------------------------------------------
+Source:  https://github.com/narative/oscura
+License: MIT
+
+Copyright notice:
+  Copyright (c) 2025 Narative
+
+License text: see Part II — MIT
+
+Additional requirements / notices:
+  UI palette for theme `oscura-midnight` in
+  xai-grok-pager-render/src/theme/oscura.rs.
+  Ported from the desktop app design tokens in
+  frontend/apps/grok-desktop/src/themes/oscura-midnight.json (OKLCH→sRGB),
+  which implement the Oscura Midnight aesthetic from narative/oscura (MIT).
+  Some TUI semantic/accent role colors are first-party choices on top of that
+  base.
+
+
+
+
+================================================================================
+PART I (continued) — IN-TREE SOURCE PORTS
+================================================================================
+
+Code adapted from upstream open-source projects into first-party crates (not
+crates.io dependencies and not under third_party/). Paths below are relative
+to this repository root. Ported files have been modified from their originals
+(translated between languages where applicable, adapted to this codebase's
+APIs/runtimes, and extended); this section constitutes the prominent notice
+of those changes required by Apache License 2.0 §4(b). Full license texts are
+in Part II. A crate-local copy of these notices (with the same license bodies)
+ships at crates/codegen/xai-grok-tools/THIRD_PARTY_NOTICES.md.
+
+
+--------------------------------------------------------------------------------
+openai/codex
+--------------------------------------------------------------------------------
+Source:  https://github.com/openai/codex
+License: Apache-2.0
+Upstream paths: codex-rs/core/src/tools/handlers/ (and apply-patch crate)
+
+Copyright notice:
+  Copyright 2025 OpenAI
+
+License text: see Part II — Apache-2.0
+
+Additional requirements / notices:
+  Tool implementations under:
+    crates/codegen/xai-grok-tools/src/implementations/codex/
+  Modules: apply_patch, grep_files, list_dir, read_file.
+  These are derived/portions of openai/codex tool handlers, adapted to this
+  crate's Tool trait and runtime. Apache-2.0 §4 requires retention of
+  copyright, patent, trademark, and attribution notices, a copy of the
+  license, and a notice of changes (this entry).
+
+
+--------------------------------------------------------------------------------
+sst/opencode
+--------------------------------------------------------------------------------
+Source:  https://github.com/sst/opencode
+License: MIT
+Upstream paths: packages/opencode/src/tool/
+
+Copyright notice:
+  Copyright (c) 2025 opencode
+
+License text: see Part II — MIT
+
+Additional requirements / notices:
+  Tool implementations under:
+    crates/codegen/xai-grok-tools/src/implementations/opencode/
+  Modules: bash, edit, glob, grep, read, skill, todowrite, write.
+  These are derived/portions of sst/opencode tools, adapted to this crate's
+  Tool trait and runtime. The MIT copyright and permission notice must be
+  included in all copies or substantial portions of the Software (this entry
+  and the crate-local THIRD_PARTY_NOTICES.md satisfy that for source
+  distributions).
