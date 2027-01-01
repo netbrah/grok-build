@@ -8,7 +8,7 @@
 
 **Tech Stack:** Rust (cargo workspace `xai-grok-*` crates), serde (JSON wire + JSONL persistence), existing BM25 index, existing doom-loop failed-response capture for retry tests.
 
-**Spec:** `/Users/redacted.invalid/Projects/upstream/grok/plans/harness/hosted-tool-search/2026-09-24-hosted-tool-search-design.md` (v1.3 + nit-fix, plans repo HEAD — approved by operator 2026-09-25 after 3 gate rounds). Supporting inputs (same dir): `codex-donor-contract.md`, `seam-map-normalization.md`, `invariant-projection-concordance.md`, `HARNESS-MAP.md` (acceptance gate).
+**Spec:** `$EVAL_PLANS_ROOT/harness/hosted-tool-search/2026-09-24-hosted-tool-search-design.md` (v1.3 + nit-fix, plans repo HEAD — approved by operator 2026-09-25 after 3 gate rounds). Supporting inputs (same dir): `codex-donor-contract.md`, `seam-map-normalization.md`, `invariant-projection-concordance.md`, `HARNESS-MAP.md` (acceptance gate).
 
 ## Global Constraints
 
@@ -1003,7 +1003,7 @@ git commit -m "feat(responses): search pairing/repair pass (atomic pairs, orphan
 
 **Files:**
 - Modify: `crates/codegen/xai-grok-sampling-types/src/conversation/outbound_lint.rs` (A2 in-product lint: the D-5 non-empty-only H-3 scope already excludes the mint clause — verify the header note; add coverage so the NEW item types pass outbound lint on every send: declaration, additional_tools, tool_search_call, tool_search_output incl. the D-ERR error field)
-- Modify (plans repo, NOT the worktree): `/Users/redacted.invalid/Projects/upstream/grok/plans/items/parity-formalism/HARDENING-SPEC.md` §2.1 — the NORMATIVE exemption line (A1 corpus change: the two client-minted id classes are exempt from the mint clause on store:false rows; structural mechanism = A1's response-echo-derived mint set; 400 = the debt-failed signal)
+- Modify (plans repo, NOT the worktree): `$EVAL_PLANS_ROOT/items/parity-formalism/HARDENING-SPEC.md` §2.1 — the NORMATIVE exemption line (A1 corpus change: the two client-minted id classes are exempt from the mint clause on store:false rows; structural mechanism = A1's response-echo-derived mint set; 400 = the debt-failed signal)
 - Test: lint unit tests in `outbound_lint.rs`
 
 **Interfaces:**
@@ -1047,7 +1047,7 @@ Expected: PASS.
 git add crates/codegen/xai-grok-sampling-types/src/conversation/outbound_lint.rs
 git commit -m "feat(responses): A2 outbound lint coverage for the 5 search item types (D-5 scope unchanged) (apex-ayl.142)"
 # plans repo (separate commit, pathspec-limited):
-cd /Users/redacted.invalid/Projects/upstream/grok/plans
+cd $EVAL_PLANS_ROOT
 git add items/parity-formalism/HARDENING-SPEC.md
 git commit -m "docs(parity): H-3 exemption for client-minted search ids (S3a: at_ + tso_ classes; structural via A1 echo-mint set) (apex-ayl.142)"
 ```
@@ -1060,7 +1060,7 @@ git commit -m "docs(parity): H-3 exemption for client-minted search ids (S3a: at
 - Create: `crates/codegen/xai-grok-shell/src/tests/redteam/hts_responses.rs` (the `hts-*` redteam cases — locate the existing redteam test harness convention first: `ls crates/codegen/xai-grok-shell/src/tests/` and mirror the closest existing suite's structure)
 - Modify: `crates/codegen/xai-grok-sampling-types` golden test files (per-compat-class goldens: full / azure-strict / vllm-shim / sglang-shim emit-reject selections + the no-`input_text`-in-output-array assert on the image path, any class)
 - Create: `docs/responses-compat-seam.md` + `docs/FORK-MANIFEST.md` (worktree root docs/)
-- Modify (probe kit, plans repo — operator-run arms): `/Users/redacted.invalid/Projects/upstream/grok/plans/harness/hosted-tool-search/probe.py` (add the wire-fact assertions as NEW instrumentation: zero-match `tools:[]` shape; no-reinjection on follow-up requests; H-3 200 check for the fabricated ids (bead 146); unparseable-args D-ERR channel)
+- Modify (probe kit, plans repo — operator-run arms): `$EVAL_PLANS_ROOT/harness/hosted-tool-search/probe.py` (add the wire-fact assertions as NEW instrumentation: zero-match `tools:[]` shape; no-reinjection on follow-up requests; H-3 200 check for the fabricated ids (bead 146); unparseable-args D-ERR channel)
 - Test: this task IS the test suite
 
 **Interfaces:**
@@ -1070,7 +1070,7 @@ git commit -m "docs(parity): H-3 exemption for client-minted search ids (S3a: at
   - `hts-unparseable-error-channel` (T11), `hts-retry-bytes` (CAPTURE-PAIR: arm A ordinary turn, arm B same turn via the doom-loop failed-response path — `FailedResponseCapture` at `request_task.rs:710-719`; byte-diff scoped to the CATALOG-DERIVED PROJECTION — manifest/tools/deferred segments — NOT whole-body), compat-class goldens (T16/T5), legacy dialects (Responses-without-capability + Chat Completions retain textual search output — regression goldens), JSONL round-trip (T12), unknown-route (capabilities default off; a beta header alone changes nothing).
   - **Seam doc** (`docs/responses-compat-seam.md`, donor authority-doc pattern): boundaries / capability table (the 4 compat classes) / empirical probes (what the live arms assert) / invariants (I-OB-1..5 + pairing + no-reinjection) / verification gate (the offline 14-command gate from HARNESS-MAP).
   - **FORK-MANIFEST**: MUST-SURVIVE tracking of the local type-seam diff (the seam is in-tree, not a fork — the manifest tracks the seam module's public surface so a future async-openai extension (INTEGRATION POINT A seat) can be adopted without breaking it). If INTEGRATION POINT A's queued seat later says "extend the dependency," this manifest is the adoption checklist.
-  - **Offline gate:** the HARNESS-MAP 14-command suite runs green (run it in full before declaring done: `cd /Users/redacted.invalid/Projects/upstream/grok/plans && make` or the 14 commands listed in HARNESS-MAP.md §3 — follow that file).
+  - **Offline gate:** the HARNESS-MAP 14-command suite runs green (run it in full before declaring done: `cd $EVAL_PLANS_ROOT && make` or the 14 commands listed in HARNESS-MAP.md §3 — follow that file).
   - **Live arms (operator, bead 146):** the probe.py additions are committed and documented in the probe README; the operator runs them from an unrestricted shell; captures land in `captures/` (gitignored); raw-key sweep 0 before any commit that touches captures-adjacent files.
   - **Exfil:** after the offline gate is green, request the operator's green-light to push the branch to fork + mirror (campaign rule: coordinator pushes, exfil = fork + mirror, per-push light; precedent apex-ayl.145).
 
@@ -1098,7 +1098,7 @@ Run the HARNESS-MAP 14-command offline gate in full (plans repo). All green → 
 git add crates/codegen/ docs/
 git commit -m "feat(responses): S3a acceptance suite (17-row oracle hts-*, compat goldens, seam doc, fork manifest) (apex-ayl.142)"
 # plans repo:
-cd /Users/redacted.invalid/Projects/upstream/grok/plans
+cd $EVAL_PLANS_ROOT
 git add harness/hosted-tool-search/probe.py harness/hosted-tool-search/README.md
 git commit -m "harness: probe kit wire-fact assertions (zero-match, no-reinjection, H-3 200, D-ERR) for S3a live arms (apex-ayl.142)"
 ```

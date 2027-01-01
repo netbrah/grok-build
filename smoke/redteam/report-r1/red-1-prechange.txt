@@ -21,10 +21,10 @@ test_validate_step_switch_model (__main__.SwitchModelOpTest.test_validate_step_s
 ERROR: test_key_order_insensitive_list_order_significant (__main__.GoldenCanonicalTest.test_key_order_insensitive_list_order_significant)
 ----------------------------------------------------------------------
 Traceback (most recent call last):
-  File "/Users/redacted.invalid/Projects/upstream/wt/grok-build-responses/smoke/redteam/test_run_golden.py", line 314, in test_key_order_insensitive_list_order_significant
+  File "/tmp/test-home/Projects/upstream/wt/grok-build-responses/smoke/redteam/test_run_golden.py", line 314, in test_key_order_insensitive_list_order_significant
     ok, detail, diff = self._engine(scratch, "fx.json", [])
                        ~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^
-  File "/Users/redacted.invalid/Projects/upstream/wt/grok-build-responses/smoke/redteam/test_run_golden.py", line 295, in _engine
+  File "/tmp/test-home/Projects/upstream/wt/grok-build-responses/smoke/redteam/test_run_golden.py", line 295, in _engine
     return run.golden_compare(
            ^^^^^^^^^^^^^^^^^^
 AttributeError: module 'run' has no attribute 'golden_compare'
@@ -33,14 +33,14 @@ AttributeError: module 'run' has no attribute 'golden_compare'
 ERROR: test_normalize_absent_path_is_noop (__main__.GoldenCanonicalTest.test_normalize_absent_path_is_noop)
 ----------------------------------------------------------------------
 Traceback (most recent call last):
-  File "/Users/redacted.invalid/Projects/upstream/wt/grok-build-responses/smoke/redteam/test_run_golden.py", line 360, in test_normalize_absent_path_is_noop
+  File "/tmp/test-home/Projects/upstream/wt/grok-build-responses/smoke/redteam/test_run_golden.py", line 360, in test_normalize_absent_path_is_noop
     ok, detail, diff = self._engine(
                        ~~~~~~~~~~~~^
         scratch, "fx.json", ["body.input.9.id",
         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
                              "body.prompt_cache_key"])
                              ^^^^^^^^^^^^^^^^^^^^^^^^^
-  File "/Users/redacted.invalid/Projects/upstream/wt/grok-build-responses/smoke/redteam/test_run_golden.py", line 295, in _engine
+  File "/tmp/test-home/Projects/upstream/wt/grok-build-responses/smoke/redteam/test_run_golden.py", line 295, in _engine
     return run.golden_compare(
            ^^^^^^^^^^^^^^^^^^
 AttributeError: module 'run' has no attribute 'golden_compare'
@@ -49,12 +49,12 @@ AttributeError: module 'run' has no attribute 'golden_compare'
 ERROR: test_normalize_nulls_list_index_path (__main__.GoldenCanonicalTest.test_normalize_nulls_list_index_path)
 ----------------------------------------------------------------------
 Traceback (most recent call last):
-  File "/Users/redacted.invalid/Projects/upstream/wt/grok-build-responses/smoke/redteam/test_run_golden.py", line 343, in test_normalize_nulls_list_index_path
+  File "/tmp/test-home/Projects/upstream/wt/grok-build-responses/smoke/redteam/test_run_golden.py", line 343, in test_normalize_nulls_list_index_path
     ok, detail, diff = self._engine(scratch, "fx.json",
                        ~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^
                                     ["body.input.0.id"])
                                     ^^^^^^^^^^^^^^^^^^^^
-  File "/Users/redacted.invalid/Projects/upstream/wt/grok-build-responses/smoke/redteam/test_run_golden.py", line 295, in _engine
+  File "/tmp/test-home/Projects/upstream/wt/grok-build-responses/smoke/redteam/test_run_golden.py", line 295, in _engine
     return run.golden_compare(
            ^^^^^^^^^^^^^^^^^^
 AttributeError: module 'run' has no attribute 'golden_compare'
@@ -63,9 +63,9 @@ AttributeError: module 'run' has no attribute 'golden_compare'
 ERROR: test_check_wire_golden_passes (__main__.GoldenMechanismTest.test_check_wire_golden_passes)
 ----------------------------------------------------------------------
 Traceback (most recent call last):
-  File "/Users/redacted.invalid/Projects/upstream/wt/grok-build-responses/smoke/redteam/test_run_golden.py", line 132, in test_check_wire_golden_passes
+  File "/tmp/test-home/Projects/upstream/wt/grok-build-responses/smoke/redteam/test_run_golden.py", line 132, in test_check_wire_golden_passes
     r = run.check_wire(_golden_spec(), CASE_WIRE)
-  File "/Users/redacted.invalid/Projects/upstream/wt/grok-build-responses/smoke/redteam/run.py", line 1802, in check_wire
+  File "/tmp/test-home/Projects/upstream/wt/grok-build-responses/smoke/redteam/run.py", line 1802, in check_wire
     raise ValueError("unknown wire kind: %r" % kind)
 ValueError: unknown wire kind: 'golden'
 
@@ -73,9 +73,9 @@ ValueError: unknown wire kind: 'golden'
 ERROR: test_any_form (__main__.GoldenSelectionTest.test_any_form)
 ----------------------------------------------------------------------
 Traceback (most recent call last):
-  File "/Users/redacted.invalid/Projects/upstream/wt/grok-build-responses/smoke/redteam/test_run_golden.py", line 271, in test_any_form
+  File "/tmp/test-home/Projects/upstream/wt/grok-build-responses/smoke/redteam/test_run_golden.py", line 271, in test_any_form
     r = run.check_wire(spec, scratch.wire)
-  File "/Users/redacted.invalid/Projects/upstream/wt/grok-build-responses/smoke/redteam/run.py", line 1802, in check_wire
+  File "/tmp/test-home/Projects/upstream/wt/grok-build-responses/smoke/redteam/run.py", line 1802, in check_wire
     raise ValueError("unknown wire kind: %r" % kind)
 ValueError: unknown wire kind: 'golden'
 
@@ -83,9 +83,9 @@ ValueError: unknown wire kind: 'golden'
 ERROR: test_empty_filtered_set_fails_closed (__main__.GoldenSelectionTest.test_empty_filtered_set_fails_closed)
 ----------------------------------------------------------------------
 Traceback (most recent call last):
-  File "/Users/redacted.invalid/Projects/upstream/wt/grok-build-responses/smoke/redteam/test_run_golden.py", line 261, in test_empty_filtered_set_fails_closed
+  File "/tmp/test-home/Projects/upstream/wt/grok-build-responses/smoke/redteam/test_run_golden.py", line 261, in test_empty_filtered_set_fails_closed
     r = run.check_wire(spec, CASE_WIRE)
-  File "/Users/redacted.invalid/Projects/upstream/wt/grok-build-responses/smoke/redteam/run.py", line 1802, in check_wire
+  File "/tmp/test-home/Projects/upstream/wt/grok-build-responses/smoke/redteam/run.py", line 1802, in check_wire
     raise ValueError("unknown wire kind: %r" % kind)
 ValueError: unknown wire kind: 'golden'
 
@@ -93,9 +93,9 @@ ValueError: unknown wire kind: 'golden'
 ERROR: test_nth_zero_newest_last_zero_oldest (__main__.GoldenSelectionTest.test_nth_zero_newest_last_zero_oldest)
 ----------------------------------------------------------------------
 Traceback (most recent call last):
-  File "/Users/redacted.invalid/Projects/upstream/wt/grok-build-responses/smoke/redteam/test_run_golden.py", line 246, in test_nth_zero_newest_last_zero_oldest
+  File "/tmp/test-home/Projects/upstream/wt/grok-build-responses/smoke/redteam/test_run_golden.py", line 246, in test_nth_zero_newest_last_zero_oldest
     r_newest = run.check_wire(spec, scratch.wire)
-  File "/Users/redacted.invalid/Projects/upstream/wt/grok-build-responses/smoke/redteam/run.py", line 1802, in check_wire
+  File "/tmp/test-home/Projects/upstream/wt/grok-build-responses/smoke/redteam/run.py", line 1802, in check_wire
     raise ValueError("unknown wire kind: %r" % kind)
 ValueError: unknown wire kind: 'golden'
 
@@ -103,9 +103,9 @@ ValueError: unknown wire kind: 'golden'
 ERROR: test_session_scope_excludes_foreign_capture (__main__.GoldenSelectionTest.test_session_scope_excludes_foreign_capture)
 ----------------------------------------------------------------------
 Traceback (most recent call last):
-  File "/Users/redacted.invalid/Projects/upstream/wt/grok-build-responses/smoke/redteam/test_run_golden.py", line 206, in test_session_scope_excludes_foreign_capture
+  File "/tmp/test-home/Projects/upstream/wt/grok-build-responses/smoke/redteam/test_run_golden.py", line 206, in test_session_scope_excludes_foreign_capture
     r = run.check_wire(_golden_spec(), scratch.wire)
-  File "/Users/redacted.invalid/Projects/upstream/wt/grok-build-responses/smoke/redteam/run.py", line 1802, in check_wire
+  File "/tmp/test-home/Projects/upstream/wt/grok-build-responses/smoke/redteam/run.py", line 1802, in check_wire
     raise ValueError("unknown wire kind: %r" % kind)
 ValueError: unknown wire kind: 'golden'
 
@@ -113,9 +113,9 @@ ValueError: unknown wire kind: 'golden'
 ERROR: test_capture_corruption_fails_too (__main__.GoldenTeethTest.test_capture_corruption_fails_too)
 ----------------------------------------------------------------------
 Traceback (most recent call last):
-  File "/Users/redacted.invalid/Projects/upstream/wt/grok-build-responses/smoke/redteam/test_run_golden.py", line 173, in test_capture_corruption_fails_too
+  File "/tmp/test-home/Projects/upstream/wt/grok-build-responses/smoke/redteam/test_run_golden.py", line 173, in test_capture_corruption_fails_too
     r = run.check_wire(_golden_spec(), scratch.wire)
-  File "/Users/redacted.invalid/Projects/upstream/wt/grok-build-responses/smoke/redteam/run.py", line 1802, in check_wire
+  File "/tmp/test-home/Projects/upstream/wt/grok-build-responses/smoke/redteam/run.py", line 1802, in check_wire
     raise ValueError("unknown wire kind: %r" % kind)
 ValueError: unknown wire kind: 'golden'
 
@@ -123,9 +123,9 @@ ValueError: unknown wire kind: 'golden'
 ERROR: test_fixture_corruption_fails_with_structured_diff (__main__.GoldenTeethTest.test_fixture_corruption_fails_with_structured_diff)
 ----------------------------------------------------------------------
 Traceback (most recent call last):
-  File "/Users/redacted.invalid/Projects/upstream/wt/grok-build-responses/smoke/redteam/test_run_golden.py", line 145, in test_fixture_corruption_fails_with_structured_diff
+  File "/tmp/test-home/Projects/upstream/wt/grok-build-responses/smoke/redteam/test_run_golden.py", line 145, in test_fixture_corruption_fails_with_structured_diff
     r = run.check_wire(_golden_spec(), scratch.wire)
-  File "/Users/redacted.invalid/Projects/upstream/wt/grok-build-responses/smoke/redteam/run.py", line 1802, in check_wire
+  File "/tmp/test-home/Projects/upstream/wt/grok-build-responses/smoke/redteam/run.py", line 1802, in check_wire
     raise ValueError("unknown wire kind: %r" % kind)
 ValueError: unknown wire kind: 'golden'
 
@@ -133,9 +133,9 @@ ValueError: unknown wire kind: 'golden'
 ERROR: test_restored_fixture_passes (__main__.GoldenTeethTest.test_restored_fixture_passes)
 ----------------------------------------------------------------------
 Traceback (most recent call last):
-  File "/Users/redacted.invalid/Projects/upstream/wt/grok-build-responses/smoke/redteam/test_run_golden.py", line 187, in test_restored_fixture_passes
+  File "/tmp/test-home/Projects/upstream/wt/grok-build-responses/smoke/redteam/test_run_golden.py", line 187, in test_restored_fixture_passes
     r = run.check_wire(_golden_spec(), scratch.wire)
-  File "/Users/redacted.invalid/Projects/upstream/wt/grok-build-responses/smoke/redteam/run.py", line 1802, in check_wire
+  File "/tmp/test-home/Projects/upstream/wt/grok-build-responses/smoke/redteam/run.py", line 1802, in check_wire
     raise ValueError("unknown wire kind: %r" % kind)
 ValueError: unknown wire kind: 'golden'
 
@@ -143,7 +143,7 @@ ValueError: unknown wire kind: 'golden'
 ERROR: test_storage_form_cell_diff_engine (__main__.SwitchModelOpTest.test_storage_form_cell_diff_engine)
 ----------------------------------------------------------------------
 Traceback (most recent call last):
-  File "/Users/redacted.invalid/Projects/upstream/wt/grok-build-responses/smoke/redteam/test_run_golden.py", line 416, in test_storage_form_cell_diff_engine
+  File "/tmp/test-home/Projects/upstream/wt/grok-build-responses/smoke/redteam/test_run_golden.py", line 416, in test_storage_form_cell_diff_engine
     r = run.xwfix_cell_diff_storage(cell_dir, session_dir)
         ^^^^^^^^^^^^^^^^^^^^^^^^^^^
 AttributeError: module 'run' has no attribute 'xwfix_cell_diff_storage'
@@ -152,7 +152,7 @@ AttributeError: module 'run' has no attribute 'xwfix_cell_diff_storage'
 FAIL: test_full_runner_passes_the_case (__main__.GoldenCaseOfflineRunTest.test_full_runner_passes_the_case)
 ----------------------------------------------------------------------
 Traceback (most recent call last):
-  File "/Users/redacted.invalid/Projects/upstream/wt/grok-build-responses/smoke/redteam/test_run_golden.py", line 447, in test_full_runner_passes_the_case
+  File "/tmp/test-home/Projects/upstream/wt/grok-build-responses/smoke/redteam/test_run_golden.py", line 447, in test_full_runner_passes_the_case
     self.assertTrue(
     ~~~~~~~~~~~~~~~^
         os.path.isfile(report),
@@ -177,7 +177,7 @@ er-insensitive list normalization exists or may be invented). Input capture: cas
 FAIL: test_case_passes_schema_validation (__main__.GoldenMechanismTest.test_case_passes_schema_validation)
 ----------------------------------------------------------------------
 Traceback (most recent call last):
-  File "/Users/redacted.invalid/Projects/upstream/wt/grok-build-responses/smoke/redteam/test_run_golden.py", line 127, in test_case_passes_schema_validation
+  File "/tmp/test-home/Projects/upstream/wt/grok-build-responses/smoke/redteam/test_run_golden.py", line 127, in test_case_passes_schema_validation
     self.assertEqual(
     ~~~~~~~~~~~~~~~~^
         errs, [],
@@ -205,7 +205,7 @@ schema: ['assert', 'wire', 0]: Additional properties are not allowed ('golden', 
 FAIL: test_one_golden_engine (__main__.SwitchModelOpTest.test_one_golden_engine)
 ----------------------------------------------------------------------
 Traceback (most recent call last):
-  File "/Users/redacted.invalid/Projects/upstream/wt/grok-build-responses/smoke/redteam/test_run_golden.py", line 429, in test_one_golden_engine
+  File "/tmp/test-home/Projects/upstream/wt/grok-build-responses/smoke/redteam/test_run_golden.py", line 429, in test_one_golden_engine
     self.assertTrue(hasattr(run, "golden_compare"),
     ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
                     "the golden-kind compare function must exist "
@@ -218,7 +218,7 @@ AssertionError: False is not true : the golden-kind compare function must exist 
 FAIL: test_step_ops_and_wire_kinds_membership (__main__.SwitchModelOpTest.test_step_ops_and_wire_kinds_membership)
 ----------------------------------------------------------------------
 Traceback (most recent call last):
-  File "/Users/redacted.invalid/Projects/upstream/wt/grok-build-responses/smoke/redteam/test_run_golden.py", line 372, in test_step_ops_and_wire_kinds_membership
+  File "/tmp/test-home/Projects/upstream/wt/grok-build-responses/smoke/redteam/test_run_golden.py", line 372, in test_step_ops_and_wire_kinds_membership
     self.assertIn("switch_model", run.STEP_OPS)
     ~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 AssertionError: 'switch_model' not found in ('turn', 'switch', 'kill', 'compact', 'idle', 'recon_note')
@@ -227,7 +227,7 @@ AssertionError: 'switch_model' not found in ('turn', 'switch', 'kill', 'compact'
 FAIL: test_validate_step_switch_model (__main__.SwitchModelOpTest.test_validate_step_switch_model)
 ----------------------------------------------------------------------
 Traceback (most recent call last):
-  File "/Users/redacted.invalid/Projects/upstream/wt/grok-build-responses/smoke/redteam/test_run_golden.py", line 384, in test_validate_step_switch_model
+  File "/tmp/test-home/Projects/upstream/wt/grok-build-responses/smoke/redteam/test_run_golden.py", line 384, in test_validate_step_switch_model
     self.assertEqual(errs, [])
     ~~~~~~~~~~~~~~~~^^^^^^^^^^
 AssertionError: Lists differ: ["x steps[0]: unknown op 'switch_model' (k[49 chars]te)"] != []

@@ -9,7 +9,7 @@
   "model": "gpt-5.6-sol",
   "wire": "responses",
   "wirecap": true,
-  "cwd": "/Users/redacted.invalid/Projects/upstream/wt/grok-build-responses",
+  "cwd": "${GROK_REDTEAM_ROOT}",
   "disabled": true,
   "reason": "Not expressible on the frozen runner: the scored contract needs the prefix-invariant assert kind (byte-identical shared prefix across consecutive requests + per-turn cached_tokens monotonicity) — owed to the sibling runner lane (smoke/redteam/run.py); the offline fixture ratchet (smoke/redteam/test_parity_stablereminder.py, --gate exit 1 = documented RED on the recorded t21 wire) covers the gap until then.",
   "unblocks_at": "apex-ayl.110 runner prefix-invariant assert kind (run.py extension, sibling lane) + post-110-cut captures for the GREEN re-pin",
@@ -20,7 +20,7 @@
       "tool": "codegraph_explore",
       "args": {
         "query": "patch_responses_request normalize_content_types",
-        "projectPath": "/Users/redacted.invalid/Projects/upstream/wt/grok-build-responses"
+        "projectPath": "${GROK_REDTEAM_ROOT}"
       },
       "output_contains": "patch_responses_request",
       "premise": "model"
@@ -39,7 +39,7 @@
     },
     {
       "op": "turn",
-      "prompt": "Reply with exactly: CW-STABLE-REMINDER-T3",
+      "prompt": "Perform exactly this tool call and no others: use the use_tool tool to call the codegraph explore tool (qualified name codegraph__codegraph_explore) with arguments query 'patch_responses_request normalize_content_types', projectPath ${GROK_REDTEAM_ROOT}. Reply with exactly: CW-STABLE-REMINDER-T3",
       "timeout_s": 180
     }
   ],

@@ -1630,7 +1630,7 @@ def corpus_index():
     from smoke.redteam.hp8r.test_validate import manifest
     from smoke.redteam.hp8r import validate
     binding = manifest()['capture_corpus']
-    raw = Path(binding['path']).read_bytes()
+    raw = validate.source_path(binding['path']).read_bytes()
     if validate.sha(raw) != binding['sha256']:
         raise AssertionError('frozen corpus index changed')
     return validate.json_bytes(raw)

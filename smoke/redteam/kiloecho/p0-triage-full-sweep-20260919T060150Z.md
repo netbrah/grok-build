@@ -5,7 +5,7 @@ Author: QWEN WORKER (kiloecho lane). Read-only audit; writes = this file + the 1
 
 Sweep: `smoke/redteam/report/full-sweep-20260919T060150Z/` — 73 rows: **55 FAIL / 8 VACUOUS / 7 PASS / 2 SKIP / 1 FINDING-PASS**.
 Env (report.json): ts `20260919T060151Z`, git `fc0b3f9` (branch HEAD at run start, 05:57:34Z), bin_sha `f9e7a15d6b6b`,
-key_sha `9f3f56a263da`, upstream `https://llm-proxy-api.ai.eng.redacted.invalid.com`. Launcher: `/tmp/full-sweep-2.sh` (still on disk).
+key_sha `9f3f56a263da`, upstream `https://api.example.invalid`. Launcher: `/tmp/full-sweep-2.sh` (still on disk).
 
 Census corrections vs the incoming handoff (re-derived from report.json rows, all counts verified):
 
@@ -46,7 +46,8 @@ the inherited `XAI_API_KEY` (== `CODEX_LLM_PROXY_KEY` here; both runs recorded t
 sha12 `9f3f56a263da`, so rotation is irrelevant) triggers the first-party env-key probe
 (`auth: first-party API key probe` → `verdict Unusable, allows_advertise false, attempts 1, key_suffix
 db110f921f4c`, 137-143ms — rt-m6 unified line 45 ff, 27× in that file alone) against the default
-`https://api.x.ai/v1/api-key` (no `[endpoints] xai_api_base_url` in the 2-line config) with the redacted.invalid key → 401-class Unusable → `xai.api_key` never advertised → headless eager auth bails
+`https://api.x.ai/v1/api-key` (no `[endpoints] xai_api_base_url` in the 2-line config) with the example
+proxy key → 401-class Unusable → `xai.api_key` never advertised → headless eager auth bails
 (`startup phase eager_auth` → `connect finished outcome: error`); the user-facing text
 `Error: Not signed in. Run 'grok login' to authenticate (or 'grok login --device-code' if no browser is
 available).` rides the **unpersisted stdout/stderr tail** (present in report.json stderr_tail for 29 rows;

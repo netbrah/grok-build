@@ -259,7 +259,7 @@ dirs alone — that is the audit property).
 
 ### 2.5 The python3.12 mandate
 Runner + all python suites run on **python3.12 (3.12.13,
-`/Users/redacted.invalid/.homebrew/bin/python3.12`)**. System `python3` = 3.14.7 (verified
+`$HOME/.homebrew/bin/python3.12`)**. System `python3` = 3.14.7 (verified
 both installed today) is **NOT runner-legal** (71-handoff-brief §7; campaign
 discipline). Rationale to preserve in the gate: stdlib drift between 3.12 and
 3.14 (e.g. `ssl`, `tomllib` edge behavior, unittest output) makes a 3.14 verdict
@@ -642,7 +642,7 @@ lacks the key. Artifact spec (machine-checkable): KE-2 ratchet §3.2
 - Raw-key sweep of THIS doc: 0 (sha12 references only; the key value appears
   nowhere in either kiloecho deliverable).
 - Both deliverables written to the canonical worktree path
-  `/Users/redacted.invalid/Projects/upstream/wt/grok-build-responses/smoke/redteam/
+  `$GROK_REDTEAM_ROOT/smoke/redteam/
   kiloecho/` (the stray-tree incident was not this seat's — no files were ever
   written outside it).
 - Everything cited as `path:line` is @ HEAD 0fc1060 first-hand; the only

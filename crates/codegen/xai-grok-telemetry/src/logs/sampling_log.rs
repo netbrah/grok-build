@@ -472,7 +472,7 @@ mod tests {
                 " INFO mds_diagnostic{{case=\"{}\"}}: sampling_log: ",
                 case.name
             );
-            records.push(format!("{prefix}event=\"client_new\" base_url=http://127.0.0.1:PORT/v1 model=mds-model api_backend=Messages auth_scheme=Bearer reasoning_effort=\"unset\" has_api_key=true has_bearer_resolver=false has_authorization_header=true has_x_api_key_header=false\n"));
+            records.push(format!("{prefix}event=\"client_new\" base_url=http://127.0.0.1:PORT/v1 model=mds-model api_backend=Messages auth_scheme={} request_compression=None reasoning_effort=\"unset\" has_api_key=true has_bearer_resolver=false has_authorization_header=true has_x_api_key_header=false\n", "Bearer"));
             for (_, view) in case.frames {
                 records.push(format!(
                     "{prefix}event=\"sse_chunk\" backend=\"messages\" data={view}\n"
@@ -656,7 +656,7 @@ mod tests {
                 "fields": {
                     "event": "client_new", "base_url": "http://127.0.0.1:PORT/v1",
                     "model": "mds-model", "api_backend": "Messages", "auth_scheme": "Bearer",
-                    "reasoning_effort": "unset", "has_api_key": true, "has_bearer_resolver": false,
+                    "request_compression": "None", "reasoning_effort": "unset", "has_api_key": true, "has_bearer_resolver": false,
                     "has_authorization_header": true, "has_x_api_key_header": false,
                 },
             }));
@@ -687,7 +687,7 @@ mod tests {
 
     #[test]
     fn mss_u4_stop_extension_not_in_success_sse_logs() {
-        const SELECTOR: &str = "sampling_log::tests::mss_u4_stop_extension_not_in_success_sse_logs";
+        const SELECTOR: &str = "logs::sampling_log::tests::mss_u4_stop_extension_not_in_success_sse_logs";
         if std::env::var("MDS_LOG_CHILD_SELECTOR").as_deref() != Ok(SELECTOR) {
             mds_run_child(SELECTOR);
             return;
@@ -1043,7 +1043,7 @@ mod tests {
             assert_eq!(
                 *clients[index],
                 format!(
-                    "{prefix}event=\"client_new\" base_url=http://127.0.0.1:PORT/v1 model=mds-model api_backend=Messages auth_scheme=Bearer reasoning_effort=\"unset\" has_api_key=true has_bearer_resolver=false has_authorization_header=true has_x_api_key_header=false\n"
+                    "{prefix}event=\"client_new\" base_url=http://127.0.0.1:PORT/v1 model=mds-model api_backend=Messages auth_scheme={} request_compression=None reasoning_effort=\"unset\" has_api_key=true has_bearer_resolver=false has_authorization_header=true has_x_api_key_header=false\n", "Bearer"
                 ),
                 "MDS_STREAM_CLIENT_NEW_PRESERVATION"
             );
@@ -1511,7 +1511,7 @@ mod tests {
             assert_eq!(
                 *clients[index],
                 format!(
-                    "{prefix}event=\"client_new\" base_url=http://127.0.0.1:PORT/v1 model=mds-model api_backend=Messages auth_scheme=Bearer reasoning_effort=\"unset\" has_api_key=true has_bearer_resolver=false has_authorization_header=true has_x_api_key_header=false\n"
+                    "{prefix}event=\"client_new\" base_url=http://127.0.0.1:PORT/v1 model=mds-model api_backend=Messages auth_scheme={} request_compression=None reasoning_effort=\"unset\" has_api_key=true has_bearer_resolver=false has_authorization_header=true has_x_api_key_header=false\n", "Bearer"
                 ),
                 "MDS_BODY_CLIENT_NEW_PRESERVATION"
             );
@@ -1549,7 +1549,7 @@ mod tests {
             "fields": {
                 "event": "client_new", "base_url": "http://127.0.0.1:PORT/v1",
                 "model": "mds-model", "api_backend": "Messages", "auth_scheme": "Bearer",
-                "reasoning_effort": "unset", "has_api_key": true, "has_bearer_resolver": false,
+                "request_compression": "None", "reasoning_effort": "unset", "has_api_key": true, "has_bearer_resolver": false,
                 "has_authorization_header": true, "has_x_api_key_header": false,
             },
         })
@@ -1631,7 +1631,7 @@ mod tests {
 
     #[test]
     fn mss_u4_stop_extension_not_in_parse_error_logs() {
-        const SELECTOR: &str = "sampling_log::tests::mss_u4_stop_extension_not_in_parse_error_logs";
+        const SELECTOR: &str = "logs::sampling_log::tests::mss_u4_stop_extension_not_in_parse_error_logs";
         if std::env::var("MDS_LOG_CHILD_SELECTOR").as_deref() != Ok(SELECTOR) {
             mds_run_child(SELECTOR);
             return;

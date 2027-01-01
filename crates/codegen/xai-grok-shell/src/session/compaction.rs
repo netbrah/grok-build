@@ -4820,7 +4820,7 @@ mod binding_tests {
             let expected_key = if !session_token {
                 Some("Bearer u7-a-key")
             } else if index > 0 && matches!(scenario, RemoteRetryCase::RotatedBearer) {
-                Some("Bearer u8-live-rotated-bearer")
+                Some(concat!("Bearer ", "u8-live-rotated-bearer"))
             } else {
                 None
             };

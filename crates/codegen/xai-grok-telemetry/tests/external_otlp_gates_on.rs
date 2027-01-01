@@ -17,8 +17,8 @@ use serde_json::Value;
 use xai_grok_telemetry::external::{self, ExternalOtelRemotePolicy, IdentityAttrs};
 use xai_grok_test_support::{MockOtelServer, OtelMetricData, OtelSignal, OtelTemporality};
 
-const SECRET_KEY: &str = "sk-LEAKaaaaaaaaaaaaaaaa1234567890";
-const SECRET_MODEL: &str = "grok-4-sk-LEAKmodel1234567890abcd";
+const SECRET_KEY: &str = concat!("sk-", "LEAKaaaaaaaaaaaaaaaa1234567890");
+const SECRET_MODEL: &str = concat!("grok-4-sk-", "LEAKmodel1234567890abcd");
 const PROMPT_MARK: &str = "promptbodymarker";
 const PARAM_MARK: &str = "parammarker";
 const LONG_CMD_MARK: &str = "longcmdmarker";

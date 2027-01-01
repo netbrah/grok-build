@@ -564,7 +564,7 @@ fn tool_search_declaration_limit_description_tracks_default_limit() {
 
 /// Whole-entry byte parity against captured wire bytes. The expected entry is a copy of the
 /// `tool_search` declaration captured at index 11 of the 13-entry `tools` array in
-/// `/Users/redacted.invalid/Projects/upstream/grok/plans/harness/hosted-tool-search/ratchet-capture/fixtures/codex/CX1-toolsearch-mcp-dryrun/request.json`.
+/// `grok-plans/harness/hosted-tool-search/ratchet-capture/fixtures/codex/CX1-toolsearch-mcp-dryrun/request.json`.
 /// That capture lives in the campaign tree, outside this worktree, so nothing reads it at run
 /// time and a transcription error here cannot fail on its own —
 /// [`tool_search_declaration_fixed_half_is_donor_exact`] pins the source-independent half

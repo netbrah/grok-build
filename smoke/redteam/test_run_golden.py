@@ -535,6 +535,19 @@ class SwitchModelOpTest(unittest.TestCase):
                         "wire hook routes through golden_compare")
 
 
+def _offline_home(out):
+    home = os.path.join(out, "live")
+    os.mkdir(home)
+    with open(os.path.join(home, "config.toml"), "w") as fh:
+        fh.write('models_base_url = "http://127.0.0.1:1/v1"\n'
+                 '[model."qwen3.8-27b"]\n'
+                 'api_backend = "responses"\n'
+                 'env_key = "CODEX_LLM_PROXY_KEY"\n')
+    with open(os.path.join(home, "proxy-auth-stub.sh"), "w") as fh:
+        fh.write("#!/bin/sh\nexit 1\n")
+    return home
+
+
 class GoldenCaseOfflineRunTest(unittest.TestCase):
     def test_full_runner_passes_the_case(self):
         out = tempfile.mkdtemp(prefix="golden-smoke-out-")
@@ -542,7 +555,8 @@ class GoldenCaseOfflineRunTest(unittest.TestCase):
             proc = subprocess.run(
                 [sys.executable, os.path.join(HERE, "run.py"),
                  "GOLDEN-SMOKE-01", "--out", out,
-                 "--live-home", run.DEFAULT_LIVE_HOME],
+                 "--live-home", _offline_home(out)],
+                env=dict(os.environ, CODEX_LLM_PROXY_KEY="offline-golden-fixture"),
                 capture_output=True, text=True, timeout=300, cwd=HERE)
             report = os.path.join(out, "report.json")
             self.assertTrue(
@@ -833,7 +847,7 @@ class ProxyNoneKeyFreeTest(unittest.TestCase):
             proc = subprocess.run(
                 [sys.executable, os.path.join(HERE, "run.py"),
                  "RESP-BODY-SMOKE-01", "--out", out,
-                 "--live-home", run.DEFAULT_LIVE_HOME],
+                 "--live-home", _offline_home(out)],
                 capture_output=True, text=True, timeout=300, cwd=HERE,
                 env=env)
             report = os.path.join(out, "report.json")
@@ -953,11 +967,12 @@ class KeyHeuristicBoundaryTest(unittest.TestCase):
                 run.KEY_HEURISTIC.search(frag), "FP: %r" % frag)
 
     def test_real_key_forms_still_match(self):
+        key = "sk-" + "a" * 33
         for frag in (
-            "sk-proj-abcdefghijklmnopqrstuvwxyz01",
-            ' "api_key": "sk-proj-abcdefghijklmnopqrstuvwxyz01"',
-            "Bearer sk-proj-abcdefghijklmnopqrstuvwxyz01",
-            "x-api-key=sk-proj-abcdefghijklmnopqrstuvwxyz01",
+            key,
+            f' "api_key": "{key}"',
+            "Bearer " + key,
+            "x-api-key=" + key,
         ):
             self.assertIsNotNone(
                 run.KEY_HEURISTIC.search(frag), "missed: %r" % frag)

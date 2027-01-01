@@ -70,7 +70,7 @@ REPORT_ROOT = os.path.join(HERE, "report")
 
 DEFAULT_BIN = os.path.join(REPO_ROOT, "target", "release", "grok-responses")
 DEFAULT_LIVE_HOME = os.path.expanduser("~/.grok")
-DEFAULT_UPSTREAM = "https://llm-proxy-api.ai.eng.redacted.invalid.com"
+DEFAULT_UPSTREAM = os.environ.get("GROK_UPSTREAM_URL", "https://api.example.invalid").rstrip("/")
 DEFAULT_TIMEOUT_S = 180
 
 # L1 env contract (redteam): provider vars unset so the harness rides the
@@ -837,6 +837,8 @@ def run_cell(cell, bin_path, live_home, upstream, ambient_key, timeout_s,
     expected_route = BACKEND_TO_ROUTE.get(backend, backend)
     turns = cell.get("turns", 1)
     prompt = cell.get("prompt", DEFAULT_PROMPT)
+    root = os.path.abspath(os.environ.get("GROK_REDTEAM_ROOT") or REPO_ROOT)
+    prompt = prompt.replace("${GROK_REDTEAM_ROOT}", root)
     output_format = cell.get("output_format", "streaming-json")
 
     report_dir = os.path.join(REPORT_ROOT, run_ts, cell_id)

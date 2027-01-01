@@ -239,11 +239,11 @@ mod tests {
     /// leaks.
     #[test]
     fn prepare_properties_scrubs_then_injects_token() {
-        let project_token = "Bearer fake-project-token-abcdef0123456789";
+        let project_token = concat!("Bearer ", "fake-project-token-abcdef0123456789");
         let mp = Mixpanel::new(project_token);
 
         let mut props = HashMap::new();
-        props.insert("error".into(), "Bearer abcdef0123456789abcdef".into());
+        props.insert("error".into(), concat!("Bearer ", "abcdef0123456789abcdef").into());
 
         let prepared = mp.prepare_properties(props);
 

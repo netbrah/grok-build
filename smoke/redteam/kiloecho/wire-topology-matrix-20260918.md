@@ -43,7 +43,7 @@ Sources (first-hand unless marked): harness tree `~/Projects/upstream/wt/grok-bu
 
 ## §3 — Ratchet verdict
 
-**The proxy is the ONLY transport** (single gateway `https://llm-proxy-api.ai.eng.redacted.invalid.com/v1`; all rows `base_url` = this, `~/.grok/config.toml:34,58` and `~/.codex/config.toml:10`). Two ratchets:
+**The proxy is the ONLY transport** (single gateway `https://api.example.invalid/v1`; all rows `base_url` = this, `~/.grok/config.toml:34,58` and `~/.codex/config.toml:10`). Two ratchets:
 
 - **Transport ratchet** = pin the proxy-side matrix + `config_seclab.yaml` per-model capability flags in llm-proxy repo tests.
 - **Client ratchet** = harness byte-pins + crate fixtures. Storage-form pin **ACTIVE** (all xwfix cells, `xwfix_cell_diff_storage`); wire-form pin **DORMANT** (no `expected_wire.json` fixtures; op wire hook hardcodes `[]` normalize; golden-engine §2 verdict PARTIAL).

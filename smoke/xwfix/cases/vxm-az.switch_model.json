@@ -97,5 +97,5 @@
   "scoring": {
     "require_wire_evidence": true
   },
-  "cwd": "/Users/redacted.invalid/Projects/upstream/wt/grok-build-responses"
+  "cwd": "${GROK_REDTEAM_ROOT}"
 }

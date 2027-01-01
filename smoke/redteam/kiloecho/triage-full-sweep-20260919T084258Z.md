@@ -4,7 +4,7 @@ Author: kiloecho fail-triage lane. READ-ONLY over code, campaign dir, signatures
 bd consulted (show only, cached /tmp/bd-{90,66,36,69,89,16}.txt) BEFORE any mapping; EXISTING BEADS FIRST; no beads
 created/updated/closed; no cargo, no proxy calls.
 
-Sweep: `smoke/redteam/report/20260919T084258Z/` (worktree `/Users/redacted.invalid/Projects/upstream/wt/grok-build-responses`).
+Sweep: `smoke/redteam/report/20260919T084258Z/` (worktree `$GROK_REDTEAM_ROOT`).
 Binary **f1fc8c45b73c @ 6b13992**. HEAD has since moved to c30c91b = sibling commit CATALOG-CCLASS-SEED-1 (apex-byc) —
 verified unrelated to every finding below. Taxonomy: `smoke/redteam/kiloecho/p0-triage-full-sweep-20260919T060150Z.md`.
 Signature contract: `smoke/redteam/triage/signatures.json` — existing rows #1–#10 (.87 serialization ×2, .71
@@ -138,7 +138,7 @@ deployment facet is rowed in §(c) as a note, not a 5th DEPLOYMENT row.)
 ### 9. T21-MSG-S5-MCP-TOOL — DEPLOYMENT-FACT (env interference) — .21 lane re-run
 - Verbatim tool_result (`t21-msg-s5-mcp-tool/wire/req-009.json`):
   `Mcp error: -32603: Codegraph writer lock held by PID 98791 (fallback mode). … delete
-  /Users/redacted.invalid/Projects/upstream/wt/grok-build-responses/.codegraph/writer.pid`.
+  $GROK_REDTEAM_ROOT/.codegraph/writer.pid`.
 - Model honestly reported the error → retry.rs pin misses; DONE/ECHO pins pass.
 - PID 98791 = LIVE legitimate fallback daemon (started 08:07:44Z) — do NOT pursue as stale lock.
 - Mechanism: case codegraph (`serve --mcp --no-watch`, no --root) walks up the hermetic cwd to the enclosing
@@ -159,7 +159,7 @@ deployment facet is rowed in §(c) as a note, not a 5th DEPLOYMENT row.)
   | resp-010 | fc_b3261a6b | call_8595ad4d… | 28 | 202 | 202 | INVALID @char 202 |
   | resp-012 | fc_2f37597f | call_6e85a9a8… | 28 | 202 | 202 | INVALID @char 202 |
   delta stream sum == .done frame exactly (match=True) ⇒ truncation is UPSTREAM of the binary (wiretap shows the
-  truncated stream). Truncated tail, verbatim: `… "projectPath": "/Users/redacted.invalid/Projects/upstream/wt/grok-build-responses"}`
+  truncated stream). Truncated tail, verbatim: `… "projectPath": "$GROK_REDTEAM_ROOT"}`
   — only the `tool_input` brace closed; the outer use_tool brace missing (valid length would be 203).
   Shorter calls on the same model pass (42/48/90-char args, VALID, resp-003/006/011).
 - Harness chain (designed behavior, misleading error): `tool_calls.rs:1428-1495` → `from_str::<Value>` EOF at

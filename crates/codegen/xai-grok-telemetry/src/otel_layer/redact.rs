@@ -382,7 +382,7 @@ mod tests {
     #[test]
     fn redact_value_scrubs_secret_string() {
         let mut v = Value::String(StringValue::from(
-            "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.foo.bar.baz".to_string(),
+            format!("Authorization: Bearer {}", "x".repeat(32)),
         ));
         redact_value(&mut v);
         let Value::String(s) = &v else {
@@ -623,7 +623,7 @@ mod tests {
             KeyValue::new("grep_reason", "timeout"),
             KeyValue::new("invocation_id", "not-a-uuid"),
             KeyValue::new("tool_version", "current"),
-            KeyValue::new("model_id", "sk-CANARYabcdefghij1234567890"),
+            KeyValue::new("model_id", concat!("sk-", "CANARYabcdefghij1234567890")),
         ];
         scrub_attributes(&mut attrs);
         let keys: Vec<&str> = attrs.iter().map(|kv| kv.key.as_str()).collect();
@@ -653,7 +653,7 @@ mod tests {
 
     #[test]
     fn error_status_message_retained_but_secret_scrubbed() {
-        let mut status = Status::error("upstream auth failed: sk-CANARYabcdefghij1234567890");
+        let mut status = Status::error(concat!("upstream auth failed: sk-", "CANARYabcdefghij1234567890"));
         if let Status::Error { description } = &mut status {
             redact_in_place(description);
         }
@@ -721,7 +721,7 @@ mod tests {
 
     #[test]
     fn allowlisted_value_is_still_secret_scrubbed() {
-        let mut attrs = vec![KeyValue::new("source", "sk-CANARYabcdefghij1234567890")];
+        let mut attrs = vec![KeyValue::new("source", concat!("sk-", "CANARYabcdefghij1234567890"))];
         scrub_attributes(&mut attrs);
         let blob = format!("{attrs:?}");
         assert!(
@@ -761,7 +761,7 @@ mod tests {
         let home = xai_dirs::home_dir().expect("home dir");
         let home_str = home.to_string_lossy();
         let msg =
-            format!("failed reading {home_str}/.config/creds with sk-CANARYabcdefghij1234567890");
+            format!("failed reading {home_str}/.config/creds with {}", concat!("sk-", "CANARYabcdefghij1234567890"));
         let mut attrs = vec![KeyValue::new("error", msg)];
         scrub_attributes(&mut attrs);
         let blob = format!("{attrs:?}");

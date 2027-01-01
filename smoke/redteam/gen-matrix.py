@@ -50,7 +50,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 OUT = os.environ.get(
     "GROK_PROXY_MATRIX_OUT", os.path.join(HERE, "cases", "rt-m6.json"))
 MODELS_URL = os.environ.get(
-    "GROK_PROXY_MODELS_URL", "https://llm-proxy-api.ai.eng.redacted.invalid.com/v1/models")
+    "GROK_PROXY_MODELS_URL",
+    os.environ.get("GROK_UPSTREAM_URL", "https://api.example.invalid").rstrip("/") + "/v1/models")
 LIVE_CONFIG = os.environ.get(
     "GROK_LIVE_CONFIG", os.path.expanduser("~/.grok/config.toml"))
 

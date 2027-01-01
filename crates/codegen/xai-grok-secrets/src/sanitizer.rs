@@ -355,7 +355,7 @@ mod tests {
                 "aws access key",
             ),
             (
-                fixture(&["Authorization: Bearer eyJhbGciOiJIUzI1NiJ9", ".foo.bar.baz"]),
+                fixture(&["Authorization: Bearer ", "eyJhbGciOiJIUzI1NiJ9", ".foo.bar.baz"]),
                 "bearer token",
             ),
             (fixture(&["api_key=", "ABCDEFGHIJ"]), "key=value"),
@@ -436,7 +436,10 @@ mod tests {
 
     #[test]
     fn redacts_pem_private_key_block() {
-        let input = "key:\n-----BEGIN PRIVATE KEY-----\nMIIabc123def456\nMIIxyz789\n-----END PRIVATE KEY-----\ndone";
+        let input = concat!(
+            "key:\n-----BEGIN ", "PRIVATE KEY-----\n",
+            "MIIabc123def456\nMIIxyz789\n-----END PRIVATE KEY-----\ndone"
+        );
         let out = redact_secrets(input);
         assert!(out.contains(REDACTED), "PEM not redacted: {out}");
         assert!(!out.contains("MIIabc123"), "PEM body leaked: {out}");

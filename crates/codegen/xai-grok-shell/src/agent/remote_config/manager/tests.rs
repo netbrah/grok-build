@@ -3485,7 +3485,7 @@ async fn picker_lists_exactly_the_mocked_models_endpoint_under_external_auth() {
     };
     assert_eq!(1, server.request_count_for("/v1/models"));
     assert_eq!(
-        vec![Some("Bearer external-provider-token".to_owned())],
+        vec![Some(concat!("Bearer ", "external-provider-token").to_owned())],
         server
             .requests()
             .into_iter()

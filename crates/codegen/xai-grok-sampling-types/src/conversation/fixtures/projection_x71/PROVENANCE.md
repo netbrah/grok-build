@@ -7,8 +7,8 @@ sdd-71 §8 Table 2 preamble + §9 step 4; in-tree precedent
 
 ## Mint source
 
-Byte mirrors of the live `smoke/xwfix` corpus cells, copied first-hand from the
-multi-session worktree `/Users/redacted.invalid/Projects/upstream/wt/grok-build-responses`
+The hashes below describe the original mint, before personal paths and hostnames were sanitized in both copies. Byte mirrors of the live `smoke/xwfix` corpus cells, copied first-hand from the
+multi-session worktree `$GROK_REDTEAM_ROOT`
 (dirty with sibling cuts; the .70 lane's re-pinned corpus state is the mint
 source — these mirrors are the .71 lane's read-only fixture set).
 

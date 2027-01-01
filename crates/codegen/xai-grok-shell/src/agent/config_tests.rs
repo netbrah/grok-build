@@ -4082,7 +4082,7 @@ fn e2e_default_model_with_external_api_key_routes_to_api_xai() {
     assert_eq!(
         sampling.base_url, XAI_API_BASE_URL_DEFAULT,
         "external API key should route to the first-party inference base via \
-         api_base_url (api.x.ai in stock; the redacted.invalid under apex-deploy)"
+         api_base_url (api.x.ai in stock; the deployment proxy under apex-deploy)"
     );
     unsafe { std::env::remove_var("XAI_API_KEY") };
 }
@@ -11204,8 +11204,8 @@ fn mgw_f1_u_red_4_undeclared_mcp_toolset_server_is_hard_refused() {
 mod zc_apex_feature {
     use super::*;
 
-    /// The redacted.invalid LLM proxy base baked into the `apex-deploy` build.
-    const APEX_PROXY_BASE: &str = "https://llm-proxy-api.ai.eng.redacted.invalid.com/v1";
+    /// The deployment LLM proxy base baked into the `apex-deploy` build.
+    const APEX_PROXY_BASE: &str = "https://api.example.invalid/v1";
 
     /// Hermetic zero-config env: no config-tier endpoint overrides and no
     /// credential env of any kind (XAI-native, legacy, or APEX).
@@ -11226,7 +11226,7 @@ mod zc_apex_feature {
         .collect()
     }
 
-    /// S-a: NO config.toml at all — built-ins apply (base = redacted.invalid LLM
+    /// S-a: NO config.toml at all — built-ins apply (base = deployment LLM
     /// proxy, env keys CODEX -> APEX), and with ONLY `APEX_LLM_PROXY_KEY`
     /// set, `resolve_credentials` succeeds via the no-config fall-through
     /// (`read_xai_api_key_env` arm 3).
@@ -11239,7 +11239,7 @@ mod zc_apex_feature {
         assert_eq!(
             cfg.endpoints.proxy_url(),
             APEX_PROXY_BASE,
-            "no-config built-in base must be the redacted.invalid LLM proxy"
+            "no-config built-in base must be the deployment LLM proxy"
         );
         assert_eq!(
             cfg.endpoints.default_env_key.as_ref().map(EnvKeys::names),
@@ -11271,7 +11271,7 @@ mod zc_apex_feature {
         assert_eq!(creds.auth_type, xai_chat_state::AuthType::ApiKey);
         assert_eq!(
             creds.base_url, APEX_PROXY_BASE,
-            "the fall-through credential base must be the redacted.invalid, not the \
+            "the fall-through credential base must be the deployment proxy, not the \
              first-party inference const"
         );
         drop(apex_guard);

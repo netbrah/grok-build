@@ -10,7 +10,7 @@ Ruling: frame-scale fixtures in the crate test tree next to the consuming test
 
 - Live attempt: 2026-09-18T005237Z, model grok-4.6, binary-of-record
   sha256:12 `39f836e8633d` (target/release/grok-responses), proxy
-  `https://llm-proxy-api.ai.eng.redacted.invalid.com` (key from env CODEX_LLM_PROXY_KEY,
+  `https://api.example.invalid` (key from env CODEX_LLM_PROXY_KEY,
   never echoed), store=false, wire captured via smoke/wiretap/wiretap.py.
   Declared hermetic patches (copied config only; live config untouched):
   `features/turn_summary=false`, `model/grok-4.6/api_backend="responses"`,

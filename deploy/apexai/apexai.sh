@@ -15,7 +15,8 @@ while [[ -L "$_apx_self" ]]; do
     esac
 done
 _apx_root=$(cd "$(dirname "$_apx_self")" && pwd)
-_apx_shared_apex_root=${APEXAI_SHARED_APEX_ROOT:-/u/redacted.invalid/tools/apex}
+_apx_shared_apex_root=${APEXAI_SHARED_APEX_ROOT:-/opt/apex}
+_apx_api_base=${APEXAI_API_BASE_URL:-https://api.example.invalid/v1}
 export GROK_HOME="$HOME/.apexai"
 mkdir -p "$GROK_HOME"
 
@@ -101,7 +102,7 @@ _apx_key_selfheal() {
         -H "User-Agent: $probe_ua" \
         -H "Authorization: Bearer $APEX_LLM_PROXY_KEY" \
         -H 'Content-Type: application/json' \
-        -X POST 'https://llm-proxy-api.ai.eng.redacted.invalid.com/v1/chat/completions' \
+        -X POST "${_apx_api_base%/}/chat/completions" \
         -d "$probe_body" 2>/dev/null) || code=000
 
     if [[ "$code" != 403 && -n "$code" && "$code" != 000 ]]; then
@@ -125,7 +126,7 @@ _apx_key_selfheal() {
             -H "User-Agent: $probe_ua" \
             -H "Authorization: Bearer $APEX_LLM_PROXY_KEY" \
             -H 'Content-Type: application/json' \
-            -X POST 'https://llm-proxy-api.ai.eng.redacted.invalid.com/v1/chat/completions' \
+            -X POST "${_apx_api_base%/}/chat/completions" \
             -d "$probe_body" 2>/dev/null) || code=000
         if [[ "$code" != 403 && -n "$code" && "$code" != 000 ]]; then
             current_hash=$(_apx_key_hash "$APEX_LLM_PROXY_KEY" 2>/dev/null) || return 0
@@ -139,7 +140,7 @@ _apx_key_selfheal() {
     fi
 
     printf '\033[31m[apexai] APEX_LLM_PROXY_KEY rejected by proxy (HTTP %s) and ~/.bashrc did not provide a valid replacement.\033[0m\n' "$code" >&2
-    printf '\033[31m         Mint a new key: https://llm-proxy-web.ai.eng.redacted.invalid.com/Manage_keys\033[0m\n' >&2
+    printf '\033[31m         Mint a new key: https://account.example.invalid/Manage_keys\033[0m\n' >&2
 }
 _apx_key_selfheal
 unset -f _apx_key_selfheal _apx_key_hash
@@ -174,9 +175,9 @@ _apx_prepare_confluence_username() {
         fi
     fi
     if [[ -n "$first" && -n "$last" ]]; then
-        export CONFLUENCE_USERNAME="${first}.${last}@redacted.invalid.com"
+        export CONFLUENCE_USERNAME="${first}.${last}@example.invalid"
     elif [[ -n "$login" ]]; then
-        export CONFLUENCE_USERNAME="${login}@redacted.invalid.com"
+        export CONFLUENCE_USERNAME="${login}@example.invalid"
     fi
 }
 _apx_prepare_confluence_username
@@ -191,7 +192,7 @@ if [[ -x "$_apx_aiq_refresh" ]]; then
     unset _apx_aiq_token
 fi
 
-export GH_HOST=github.eng.redacted.invalid.com
+export GH_HOST=git.example.invalid
 if [[ -n "${GHE_TOKEN:-}" ]]; then
     export GH_ENTERPRISE_TOKEN=$GHE_TOKEN
 fi
@@ -214,13 +215,13 @@ if [[ -n "$_apx_ca" ]]; then
     export CURL_CA_BUNDLE=$_apx_ca
 fi
 
-_apx_proxy=${APEXAI_CORP_PROXY:-http://svc-proxy.cls.eng.redacted.invalid.com:3128/}
+_apx_proxy=${APEXAI_CORP_PROXY:-http://proxy.example.invalid:3128/}
 export HTTPS_PROXY=$_apx_proxy
 export https_proxy=$_apx_proxy
 export HTTP_PROXY=$_apx_proxy
 export http_proxy=$_apx_proxy
 export NO_GRPC_PROXY='*'
-_apx_no_proxy='.eng.redacted.invalid.com,.englab.redacted.invalid.com,localhost,127.0.0.1'
+_apx_no_proxy='localhost,127.0.0.1'
 if [[ -n "${NO_PROXY:-}" ]]; then
     _apx_no_proxy="$NO_PROXY,$_apx_no_proxy"
 fi
@@ -228,7 +229,7 @@ export NO_PROXY=$_apx_no_proxy
 export no_proxy=$_apx_no_proxy
 
 export GROK_MANAGED_CONFIG_PATH="$_apx_root/managed_config.toml"
-export GROK_XAI_API_BASE_URL=https://llm-proxy-api.ai.eng.redacted.invalid.com/v1
+export GROK_XAI_API_BASE_URL=$_apx_api_base
 export GROK_CLIENT_NAME=Apex
 export GROK_CLIENT_VERSION=apexai
 export XAI_API_KEY=$APEX_LLM_PROXY_KEY

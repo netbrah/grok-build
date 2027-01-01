@@ -9,7 +9,7 @@
 #   case-file lines: name|model|backend   (backend: - = stock resolution, else "responses"|"messages"|"chat_completions")
 #   blank lines and #-comments skipped.
 # Env: OUTDIR (default /tmp/matrix-20260912), TIMEOUT (default 90s per case),
-#      GROK_MATRIX_PROXY_BASE (default the ambient llm-proxy).
+#      GROK_MATRIX_PROXY_BASE (default $GROK_UPSTREAM_URL/v1).
 set -u
 cd "${0:A:h}/.."
 BIN=${BIN:-./target/release/grok-responses}
@@ -18,7 +18,8 @@ OUTDIR=${OUTDIR:-/tmp/matrix-20260912}
 [ -x "$BIN" ] || { echo "binary missing: $BIN (cargo build --bin grok-responses)" >&2; exit 2; }
 [ -n "${CODEX_LLM_PROXY_KEY:-}" ] || { echo "CODEX_LLM_PROXY_KEY not set" >&2; exit 2; }
 [ $# -ge 1 ] || { echo "usage: run-matrix.sh <case-file>" >&2; exit 2; }
-PROXY_BASE=${GROK_MATRIX_PROXY_BASE:-https://llm-proxy-api.ai.eng.redacted.invalid.com/v1}
+UPSTREAM=${GROK_UPSTREAM_URL:-https://api.example.invalid}
+PROXY_BASE=${GROK_MATRIX_PROXY_BASE:-${UPSTREAM%/}/v1}
 mkdir -p "$OUTDIR"
 : > "$OUTDIR/manifest.txt"
 

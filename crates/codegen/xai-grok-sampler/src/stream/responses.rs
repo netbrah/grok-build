@@ -2092,11 +2092,9 @@ mod tests {
 
     // SDD 101 (apex-ayl.101) T1 — G-series byte pin: the recorded sol-resp
     // response.completed frame (smoke/redteam/fixtures/parity/101/
-    // response_completed_frame.json — wire input_tokens=16,595,
-    // cached_tokens=0, cache_write_tokens=16,592; capture
-    // smoke/wstream/report/20260919T060151Z/sol-resp, session
-    // 01a0b842-948a-75b3-bfa4-1d7e2d3c0b19, frame_index 116) must land in the
-    // terminal TokenUsage with cache_creation_prompt_tokens = 16,592.
+    // response_completed_frame.json — wire input_tokens=16,589,
+    // cached_tokens=0, cache_write_tokens=16,569) must land in the
+    // terminal TokenUsage with cache_creation_prompt_tokens = 16,569.
     // Pre-field control: the same frame minus the cache_write_tokens member
     // (captures recorded before the field existed) still parses and maps 0.
     const CACHEWRITE_RECORD_FRAME: &str =
@@ -2113,10 +2111,10 @@ mod tests {
         match events.last().expect("terminal event") {
             SamplingEvent::Completed { response, .. } => {
                 let usage = response.usage.as_ref().expect("terminal usage present");
-                assert_eq!(usage.prompt_tokens, 16_595);
+                assert_eq!(usage.prompt_tokens, 16_589);
                 assert_eq!(usage.cached_prompt_tokens, 0);
                 assert_eq!(
-                    usage.cache_creation_prompt_tokens, 16_592,
+                    usage.cache_creation_prompt_tokens, 16_569,
                     "wire cache_write_tokens must land in TokenUsage.cache_creation_prompt_tokens"
                 );
             }
@@ -2200,7 +2198,7 @@ mod tests {
     // ── Discovery-frame ingestion (apex-waj.5) ───────────────────────
     //
     // Each `LIVE_*` constant is copied byte-for-byte from
-    // `/Users/redacted.invalid/hts-o-durable/captures/2026-10-02T210154Z/`. A constant's own doc
+    // `captures/2026-10-02T210154Z/`. A constant's own doc
     // names the capture line it came from, and names the sub-object of that line when the
     // constant is not a whole `data:` payload.
     // `banked_discovery_frames_are_their_own_pinned_bytes` pins each constant's byte length
@@ -2356,7 +2354,7 @@ mod tests {
     /// The pairing key is the wire's `call_id` read off a CLIENT-executed item, so a
     /// server-executed item keys to `None` and stays event-silent whatever it carries. Both
     /// frames here are the banked bytes:
-    /// `/Users/redacted.invalid/hts-o-durable/captures/2026-10-02T210154Z/resp-006.raw` L11 and L15.
+    /// `captures/2026-10-02T210154Z/resp-006.raw` L11 and L15.
     #[tokio::test]
     async fn server_executed_discovery_frames_emit_no_discovery_event() {
         let events = stream_frames(vec![

@@ -1,5 +1,5 @@
 [model."grok-4.6"]
-base_url = "https://llm-proxy-api.ai.eng.redacted.invalid.com/v1"
+base_url = "https://api.example.invalid/v1"
 api_backend = "responses"
 env_key = "APEX_LLM_PROXY_KEY"
 context_window = 500000
@@ -30,11 +30,11 @@ tool_timeout_sec = 300
 [mcp_servers.ghe.env]
 RUST_LOG = "warn"
 GH_TOKEN = "${GHE_TOKEN}"
-GHE_MCP_GH_HOST = "github.eng.redacted.invalid.com"
+GHE_MCP_GH_HOST = "git.example.invalid"
 DOT_PREPUSH = "check:skip"
 
 [mcp_servers.ontap-cluster]
-command = "/u/redacted.invalid/tools/apex/bin/ontap-cluster-mcp"
+command = "/opt/apex/bin/ontap-cluster-mcp"
 startup_timeout_sec = 300
 tool_timeout_sec = 300
 
@@ -57,11 +57,11 @@ startup_timeout_sec = 600
 tool_timeout_sec = 600
 
 [mcp_servers.coretool.env]
-CORETOOL_GDB_HOST = "gdblrtp.rtp.eng.redacted.invalid.com"
+CORETOOL_GDB_HOST = "debug.example.invalid"
 RUST_LOG = "warn"
 
 [mcp_servers.ontap-sdk]
-command = "/u/redacted.invalid/tools/apex/python-mcps/ontap-sdk-mcp/.venv/bin/ontap-sdk-mcp"
+command = "/opt/apex/python-mcps/ontap-sdk-mcp/.venv/bin/ontap-sdk-mcp"
 startup_timeout_sec = 60
 tool_timeout_sec = 60
 
@@ -75,7 +75,7 @@ tool_timeout_sec = 60
 
 [mcp_servers.brewbot]
 command = "python3"
-args = ["/u/redacted.invalid/tools/apex/python-mcps/brewbot-mcp/brewbot_mcp.py"]
+args = ["/opt/apex/python-mcps/brewbot-mcp/brewbot_mcp.py"]
 startup_timeout_sec = 300
 tool_timeout_sec = 300
 
@@ -100,7 +100,7 @@ tool_timeout_sec = 30
 
 [mcp_servers.reviewboard.env]
 REVIEWBOARD_API_TOKEN = "${REVIEWBOARD_API_TOKEN}"
-REVIEWBOARD_BASE_URL = "https://reviewboard.redacted.invalid.com"
+REVIEWBOARD_BASE_URL = "https://review.example.invalid"
 RUST_LOG = "warn"
 REVIEWBOARD_ALLOW_INSECURE_TLS = "true"
 
@@ -112,10 +112,10 @@ tool_timeout_sec = 30
 [mcp_servers.jira-ngage.env]
 JIRA_ALLOW_INSECURE_TLS = "true"
 RUST_LOG = "warn"
-HTTPS_PROXY = "http://svc-proxy.cls.eng.redacted.invalid.com:3128/"
+HTTPS_PROXY = "http://proxy.example.invalid:3128/"
 JIRA_TOKEN = "${JIRA_TOKEN}"
 SSL_CERT_FILE = "/etc/pki/tls/certs/ca-bundle.crt"
-JIRA_BASE_URL = "https://jira.ngage.redacted.invalid.com"
+JIRA_BASE_URL = "https://issues.example.invalid"
 
 [mcp_servers.mastra-search]
 url = "${MASTRA_HTTP_URL}"
@@ -138,9 +138,9 @@ tool_timeout_sec = 30
 [mcp_servers.confluence.env]
 RUST_LOG = "warn"
 CONFLUENCE_USERNAME = "${CONFLUENCE_USERNAME}"
-HTTPS_PROXY = "http://svc-proxy.cls.eng.redacted.invalid.com:3128/"
+HTTPS_PROXY = "http://proxy.example.invalid:3128/"
 SSL_CERT_FILE = "/etc/pki/tls/certs/ca-bundle.crt"
-CONFLUENCE_BASE_URL = "https://redacted.invalid.atlassian.net/"
+CONFLUENCE_BASE_URL = "https://wiki.example.invalid/"
 CONFLUENCE_API_TOKEN = "${CONFLUENCE_TOKEN}"
 
 [mcp_servers.smartsolve]
@@ -149,10 +149,10 @@ startup_timeout_sec = 60
 tool_timeout_sec = 60
 
 [mcp_servers.smartsolve.env]
-SMARTSOLVE_COOKIE_PATH = "/u/redacted.invalid/tools/apex/.smart-solve-fleet-key"
+SMARTSOLVE_COOKIE_PATH = "/opt/apex/.smart-solve-fleet-key"
 SSL_CERT_FILE = "/etc/pki/tls/certs/ca-bundle.crt"
 NODE_EXTRA_CA_CERTS = "/etc/pki/tls/certs/ca-bundle.crt"
-HTTPS_PROXY = "http://svc-proxy.cls.eng.redacted.invalid.com:3128/"
+HTTPS_PROXY = "http://proxy.example.invalid:3128/"
 
 [mcp_servers.activeiq]
 command = "/x/eng/apex/activeiq_mcp_proxy/activeiq-mcp-proxy"
@@ -160,10 +160,10 @@ startup_timeout_sec = 90
 tool_timeout_sec = 90
 
 [mcp_servers.activeiq.env]
-AIQ_REMOTE_MCP_URL = "https://gql.aiq.redacted.invalid.com/mcp"
+AIQ_REMOTE_MCP_URL = "https://aiq.example.invalid/mcp"
 AIQ_TOKEN_COMMAND = "/x/eng/apex/apex-cse/refresh-aiq-token.sh"
 AIQ_CA_BUNDLE = "/x/eng/apex/activeiq_mcp_proxy/ca-bundle.pem"
-AIQ_HTTPS_PROXY = "http://svc-proxy.cls.eng.redacted.invalid.com:3128/"
+AIQ_HTTPS_PROXY = "http://proxy.example.invalid:3128/"
 
 [mcp_servers.cit]
 command = "${CIT_MCP_BIN}"

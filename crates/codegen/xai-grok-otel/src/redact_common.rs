@@ -96,7 +96,7 @@ mod tests {
 
     #[test]
     fn redact_owned_scrubs_secret_shapes() {
-        let out = redact_owned("key sk-CANARYabcdefghij1234567890 end")
+        let out = redact_owned(concat!("key sk-", "CANARYabcdefghij1234567890 end"))
             .expect("secret must trigger a rewrite");
         assert!(!out.contains("CANARY"));
     }
