@@ -2505,6 +2505,7 @@ impl ChatStateActor {
             self.state.native.install_generation.saturating_add(1);
         self.rebase_turn_capture_offset();
         self.state.sampling_config = snap.sampling_config;
+        self.clear_pending_projection_if_messages_client();
         // The snapshot's config carries its row's `supports_search_tool` flag and
         // `build_conversation_request` reads the flag off the installed config, so replacing the
         // config IS the refresh — a rewind to a pre-switch snapshot cannot leave the old row's

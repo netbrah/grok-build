@@ -1717,3 +1717,353 @@ async fn m2_native_switch_store_refused_and_pending_stays_none() {
         "pending_projection must remain None when M2 native switch store is refused"
     );
 }
+
+/// Steering `steer-m2-atomic-clear.md` #1/#2 (test (i)):
+/// an earlier `Selected` non-M2 (`Messages` + `Server`) row leaves `pending_projection = Some(...)`
+/// after a timed-out projection write; installing a `Messages` + `ToolSearchMode::Client` row
+/// clears `pending_projection` atomically inside that single command (`InstallTransportBinding`,
+/// `UpdateSamplingConfig`, `ReplaceExpectedTransportBinding`, and `RestoreSnapshot`), and an
+/// immediate `ReconcileNativeHistoryProjection` (as issued by mid-turn `CompactSession`) returns
+/// early without swapping conversation or disturbing an open M2 `answer_window`.
+#[tokio::test]
+async fn m2_row_install_atomically_clears_leftover_pending_projection() {
+    use std::sync::Mutex;
+    use std::sync::atomic::Ordering;
+    use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
+    use xai_grok_sampling_types::conversation::projection::{Boundary, TargetRoute};
+
+    struct HeldProjectionPersistence {
+        inner: MockChatPersistence,
+        hold_projection: Arc<AtomicBool>,
+        projection_calls: Arc<std::sync::atomic::AtomicUsize>,
+        held_acks: Arc<
+            Mutex<
+                Vec<
+                    tokio::sync::oneshot::Sender<
+                        Result<
+                            xai_grok_sampling_types::conversation::native_search_history::NativeCompoundAck,
+                            xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+                        >,
+                    >,
+                >,
+            >,
+        >,
+    }
+
+    impl crate::ChatPersistence for HeldProjectionPersistence {
+        fn persist_message(&mut self, item: &ConversationItem) {
+            self.inner.persist_message(item);
+        }
+        fn persist_working_directory_switch_and_ack(
+            &mut self,
+            item: &ConversationItem,
+        ) -> tokio::sync::oneshot::Receiver<Result<crate::StrictAppendAck, crate::StrictAppendError>>
+        {
+            self.inner.persist_working_directory_switch_and_ack(item)
+        }
+        fn replace_history(&mut self, items: &[ConversationItem]) {
+            self.inner.replace_history(items);
+        }
+        fn replace_history_for_strip_and_ack(
+            &mut self,
+            items: &[ConversationItem],
+        ) -> tokio::sync::oneshot::Receiver<std::io::Result<()>> {
+            self.inner.replace_history_for_strip_and_ack(items)
+        }
+        fn flush(&mut self) {
+            self.inner.flush();
+        }
+        fn read_native_history(
+            &mut self,
+        ) -> tokio::sync::oneshot::Receiver<
+            Result<crate::persistence::native::NativeRead, NativeUnavailable>,
+        > {
+            self.inner.read_native_history()
+        }
+        fn persist_native_generation_and_ack(
+            &mut self,
+            write: crate::persistence::native::NativeWrite,
+        ) -> tokio::sync::oneshot::Receiver<
+            Result<crate::persistence::native::NativeAppendAck, NativeUnavailable>,
+        > {
+            self.inner.persist_native_generation_and_ack(write)
+        }
+        fn persist_native_projection_and_ack(
+            &mut self,
+            write: crate::persistence::native::NativeProjectionWrite,
+        ) -> tokio::sync::oneshot::Receiver<
+            Result<
+                xai_grok_sampling_types::conversation::native_search_history::NativeCompoundAck,
+                NativeUnavailable,
+            >,
+        > {
+            self.projection_calls.fetch_add(1, Ordering::SeqCst);
+            if self.hold_projection.load(Ordering::SeqCst) {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                self.held_acks.lock().unwrap().push(tx);
+                return rx;
+            }
+            self.inner.persist_native_projection_and_ack(write)
+        }
+        fn persist_native_checkpoint_and_ack(
+            &mut self,
+            write: crate::persistence::native::NativeWrite,
+            pending: crate::persistence::native::NativePendingProtection,
+        ) -> tokio::sync::oneshot::Receiver<
+            Result<crate::persistence::native::NativeAppendAck, NativeUnavailable>,
+        > {
+            self.inner.persist_native_checkpoint_and_ack(write, pending)
+        }
+    }
+
+    async fn spawn_with_leftover_pending() -> (
+        crate::handle::ChatStateHandle,
+        Arc<std::sync::atomic::AtomicUsize>,
+        tokio_util::sync::CancellationToken,
+        SamplingConfig,
+    ) {
+        let mut server_config = m2_messages_config(ToolSearchMode::Server);
+        server_config.model = "claude-server-selected".to_owned();
+        server_config.supports_search_tool = true;
+        let hold_projection = Arc::new(AtomicBool::new(true));
+        let projection_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let held_acks = Arc::new(Mutex::new(Vec::new()));
+        let (mock, _rx) = MockChatPersistence::new();
+        let (event_tx, _event_rx) = mpsc::unbounded_channel();
+        let token = tokio_util::sync::CancellationToken::new();
+        let short = Duration::from_millis(20);
+        let timeouts = NativeTimeouts {
+            reconcile_ack: short,
+            reconcile_moved_read: short,
+            reconcile_moved_disk_read: short,
+            projection_ack: short,
+            projection_retry_ack: short,
+            ..NativeTimeouts::PRODUCTION
+        };
+        let handle = ChatStateActor::spawn_with_native_timeouts(
+            vec![ConversationItem::user("seed prompt")],
+            server_config.clone(),
+            PruningConfig::default(),
+            Box::new(HeldProjectionPersistence {
+                inner: mock,
+                hold_projection,
+                projection_calls: Arc::clone(&projection_calls),
+                held_acks,
+            }),
+            event_tx,
+            token.clone(),
+            timeouts,
+        );
+        let active = Arc::new(AtomicBool::new(true));
+        let domain = NativeReplayDomain {
+            backend: ApiBackend::Messages,
+            dialect: NativeReplayDialect::Messages,
+            model: server_config.model.clone(),
+            row: server_config.model.clone(),
+            provider: "offline".into(),
+            deployment: "unit".into(),
+            deployment_revision: "1".into(),
+            endpoint: format!("{}/messages", server_config.base_url),
+            principal: "nonsecret-unit".into(),
+        };
+        let guard = handle
+            .register_native_history_owner(
+                "mock".into(),
+                "owner-selected".into(),
+                domain,
+                NativeProjectionOwner::OwningPrimary,
+                active,
+            )
+            .await
+            .expect("register OwningPrimary");
+        let spec = ToolSpec {
+            name: "lookup_shipping_eta".to_owned(),
+            description: Some("Lookup shipping ETA".to_owned()),
+            parameters: json!({"type": "object"}),
+            exposure: ToolExposure::Deferred,
+            namespace: None,
+        };
+        let entry = crate::NativeHistoryEntry::captured(
+            NativeHistoryRequirement::Selected,
+            crate::NativeHistoryEntryIntent::OwningPrimary(guard.token()),
+        );
+        let candidates = crate::NativeToolCandidates::builtins_only(vec![spec.clone()])
+            .with_history_entry(entry)
+            .expect("history entry");
+        let (request, _binding) = handle
+            .build_request_with_binding(
+                candidates,
+                None,
+                false,
+                None,
+                "mock".into(),
+                "req-selected".into(),
+            )
+            .await
+            .expect("bound build");
+        let preparation = request
+            .native_bound_preparation
+            .clone()
+            .expect("Selected build produced NativeBoundPreparation");
+        let admission = xai_grok_sampling_types::SearchAdmission::for_row(true, &[spec]);
+        let route = TargetRoute::new(ApiBackend::Messages, Boundary::Vertex, admission);
+        let err = handle
+            .commit_native_history_projection(preparation, request, route)
+            .await
+            .expect_err("held projection ack times out as Indeterminate");
+        assert_eq!(err, NativeUnavailable::Indeterminate);
+        drop(guard);
+        assert_eq!(
+            handle.native_projection_pending().await,
+            Some(true),
+            "setup: timed-out Selected commit must leave pending_projection = Some"
+        );
+        (handle, projection_calls, token, server_config)
+    }
+
+    let mut m2_config = m2_messages_config(ToolSearchMode::Client);
+    m2_config.model = "claude-m2-client".to_owned();
+    m2_config.supports_search_tool = true;
+
+    // 1. Primary switch path (`InstallTransportBinding` from `handle_set_session_model`):
+    //    - Installing another Messages + Server row keeps pending_projection set.
+    //    - Installing Messages + Client atomically clears pending_projection inside that single
+    //      command, and an immediate mid-window `ReconcileNativeHistoryProjection` (CompactSession)
+    //      returns Ok(()) without swapping or disturbing the live M2 answer window.
+    {
+        let (handle, projection_calls, token, mut other_server) =
+            spawn_with_leftover_pending().await;
+        other_server.model = "claude-server-2".to_owned();
+        handle
+            .install_transport_binding(crate::RequestTransportBinding {
+                config: other_server,
+                credentials: crate::Credentials::default(),
+            })
+            .await;
+        assert_eq!(
+            handle.native_projection_pending().await,
+            Some(true),
+            "switching to another Messages + Server row must preserve pending_projection"
+        );
+
+        handle
+            .install_transport_binding(crate::RequestTransportBinding {
+                config: m2_config.clone(),
+                credentials: crate::Credentials::default(),
+            })
+            .await;
+        assert_eq!(
+            handle.native_projection_pending().await,
+            Some(false),
+            "InstallTransportBinding to Messages + Client must clear pending_projection atomically"
+        );
+
+        // Open an M2 answer window and queue a deferred user push.
+        handle.push_model_output(m2_call("toolu_m2_live"));
+        handle.push_assistant_response(ConversationItem::assistant(""));
+        let ack_h = handle.clone();
+        let deferred = tokio::spawn(async move {
+            ack_h
+                .push_user_message_and_ack(ConversationItem::user("deferred-during-m2-compact"))
+                .await
+        });
+        let _ = handle.get_conversation().await;
+        assert!(
+            !deferred.is_finished(),
+            "user push must remain deferred while M2 answer_window is open"
+        );
+
+        // Mid-window CompactSession reconcile returns early (no persistence call, no swap,
+        // no synthetic zero-hit Output).
+        let calls_before = projection_calls.load(Ordering::SeqCst);
+        handle
+            .reconcile_native_history_projection()
+            .await
+            .expect("reconcile returns Ok(()) early when pending_projection is None");
+        assert_eq!(
+            projection_calls.load(Ordering::SeqCst),
+            calls_before,
+            "reconcile must return early without issuing any persistence write"
+        );
+        assert!(
+            !deferred.is_finished(),
+            "early reconcile must leave M2 answer_window open (no premature flush)"
+        );
+
+        // Real M2 answer arrives intact (`AnswerNotLost`) and flushes deferred push after it.
+        handle.push_unreported_model_output(m2_output("toolu_m2_live", &["lookup_shipping_eta"]));
+        tokio::time::timeout(Duration::from_secs(2), deferred)
+            .await
+            .expect("deferred push flushes after real M2 Output")
+            .expect("deferred push join ok");
+        let conv = handle.get_conversation().await;
+        let out_pos = conv
+            .iter()
+            .position(|i| {
+                i.discovery()
+                    .is_some_and(|d| d.is_client_output() && d.call_id() == Some("toolu_m2_live"))
+            })
+            .expect("real M2 Output present");
+        let out_tools = conv[out_pos].discovery().unwrap().tools().len();
+        assert_eq!(out_tools, 1, "real M2 hits must survive intact (AnswerNotLost)");
+        let def_pos = conv
+            .iter()
+            .position(|i| matches!(i, ConversationItem::User(u) if user_text(u) == "deferred-during-m2-compact"))
+            .expect("deferred user push flushed");
+        assert!(
+            def_pos > out_pos,
+            "deferred user push must land strictly after real M2 Output"
+        );
+        token.cancel();
+    }
+
+    // 2. `UpdateSamplingConfig` atomically clears leftover `pending_projection`.
+    {
+        let (handle, _calls, token, _server) = spawn_with_leftover_pending().await;
+        handle.update_sampling_config(m2_config.clone());
+        assert_eq!(
+            handle.native_projection_pending().await,
+            Some(false),
+            "UpdateSamplingConfig to Messages + Client must clear pending_projection atomically"
+        );
+        token.cancel();
+    }
+
+    // 3. `ReplaceExpectedTransportBinding` atomically clears leftover `pending_projection`.
+    {
+        let (handle, _calls, token, server_config) = spawn_with_leftover_pending().await;
+        let applied = handle
+            .replace_expected_transport_binding(
+                crate::RequestTransportBinding {
+                    config: server_config,
+                    credentials: crate::Credentials::default(),
+                },
+                crate::RequestTransportBinding {
+                    config: m2_config.clone(),
+                    credentials: crate::Credentials::default(),
+                },
+            )
+            .await;
+        assert_eq!(applied, Some(true), "expected transport binding must match");
+        assert_eq!(
+            handle.native_projection_pending().await,
+            Some(false),
+            "ReplaceExpectedTransportBinding to Messages + Client must clear pending_projection atomically"
+        );
+        token.cancel();
+    }
+
+    // 4. `RestoreSnapshot` with a Messages + Client config atomically clears `pending_projection`.
+    {
+        let (handle, _calls, token, _server) = spawn_with_leftover_pending().await;
+        let mut snap = handle.snapshot().await.expect("snapshot");
+        snap.sampling_config = m2_config;
+        handle.restore_snapshot(snap);
+        assert_eq!(
+            handle.native_projection_pending().await,
+            Some(false),
+            "RestoreSnapshot to Messages + Client must clear pending_projection atomically"
+        );
+        token.cancel();
+    }
+}

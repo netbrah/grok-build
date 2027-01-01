@@ -912,6 +912,7 @@ impl ChatStateActor {
                 self.state.native.install_generation =
                     self.state.native.install_generation.saturating_add(1);
                 self.state.credentials = binding.credentials;
+                self.clear_pending_projection_if_messages_client();
                 let _ = reply.send(());
             }
             ChatStateCommand::CaptureTransportBinding { reply } => {
@@ -934,6 +935,7 @@ impl ChatStateActor {
                     self.state.native.install_generation =
                         self.state.native.install_generation.saturating_add(1);
                     self.state.credentials = binding.credentials;
+                    self.clear_pending_projection_if_messages_client();
                 }
                 let _ = reply.send(applied);
             }
@@ -1015,6 +1017,7 @@ impl ChatStateActor {
                 self.state.sampling_config = *config;
                 self.state.native.install_generation =
                     self.state.native.install_generation.saturating_add(1);
+                self.clear_pending_projection_if_messages_client();
             }
             ChatStateCommand::RecordAgentEditedPath { path } => {
                 self.state.agent_edited_paths.insert(path);
@@ -2142,6 +2145,19 @@ impl ChatStateActor {
         self.state.sampling_config.api_backend == xai_grok_sampling_types::ApiBackend::Messages
             && self.state.sampling_config.tool_search
                 == xai_grok_sampling_types::ToolSearchMode::Client
+    }
+
+    /// Atomically clear any leftover `pending_projection` (and `issued` preparation) from an
+    /// earlier `Selected` non-M2 row inside the exact same chat-state actor command that installs
+    /// a `Messages` + `ToolSearchMode::Client` row (`InstallTransportBinding`,
+    /// `ReplaceExpectedTransportBinding`, `UpdateSamplingConfig`, `RestoreSnapshot`), before the
+    /// command returns and before any `reconcile_native_projection` (including `CompactSession`
+    /// or `settle_native_rewrite`) can run (`steer-m2-atomic-clear.md`).
+    pub(super) fn clear_pending_projection_if_messages_client(&mut self) {
+        if self.is_messages_client_row() {
+            self.state.native.pending_projection = None;
+            self.state.native.issued = None;
+        }
     }
 
     /// Shared native-history execution pick for both `bound_build` and
