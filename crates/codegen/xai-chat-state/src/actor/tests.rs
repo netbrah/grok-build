@@ -13353,6 +13353,54 @@ fn native_rejected_closer_does_not_leave_live_group_completed() {
     }
 }
 
+/// apex r4 proposed test 4, shape E (lab 066ac14): after the rejected closer N+1 is undone, the
+/// next request N+2 re-closes S. Its result joins S's restored LivePending group, so history
+/// (call plus N+2's result) and the ledger (one Completed group with both) agree.
+#[test]
+fn native_rejected_closer_then_next_request_recloses_the_live_group() {
+    use S3lPublication::{Deferred, Legacy};
+    use s3l_history::*;
+    for profile in [S3lProfile::Legacy, S3lProfile::Observed] {
+        let (base, items, _) = s3l_base(profile, &["c1"]);
+        let result = s3l_result(profile);
+        let lease = s3l_lease("r2", 2);
+        let pending = s3l_capture(&base, &lease, &result, &items, Deferred).unwrap();
+        let intent = pending
+            .pending_primary(&lease, std::slice::from_ref(&result), &items)
+            .unwrap()
+            .unwrap();
+        let rejected = pending
+            .resolve_primary(&intent, NativePrimaryDecision::Rejected, &items)
+            .unwrap();
+        assert_eq!(rejected.ledger.groups, base.ledger.groups, "precondition: join undone");
+        let lease3 = s3l_lease("r3", rejected.source.producing_bindings.len() as u64 + 1);
+        let reclosed = s3l_capture(&rejected, &lease3, &result, &items, Legacy).unwrap();
+        assert_eq!(reclosed.extends(&rejected), Ok(()));
+        assert_eq!(reclosed.validate(), Ok(()));
+        let group = reclosed
+            .ledger
+            .groups
+            .iter()
+            .find(|group| group.key == base.ledger.groups[0].key)
+            .unwrap();
+        assert_eq!(group.state, "Completed", "N+2 re-closes S's group: {group:?}");
+        assert_eq!(group.members.len(), 2, "S's group holds the call and N+2's result");
+        assert!(
+            group.members[1].producing_binding == "r3",
+            "the closer member is N+2's, not the rejected N+1's: {group:?}"
+        );
+        assert_eq!(
+            reclosed.ledger.lifecycle.groups.get(&group.key),
+            Some(&group.state)
+        );
+        assert_eq!(
+            reclosed.ledger.groups.len(),
+            base.ledger.groups.len(),
+            "no stray group for the closer"
+        );
+    }
+}
+
 #[test]
 fn native_continuation_join_is_monotonic_across_checkpoints() {
     use S3lPublication::{Deferred, Legacy};

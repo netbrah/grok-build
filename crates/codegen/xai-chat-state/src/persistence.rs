@@ -4733,7 +4733,25 @@ pub mod native {
                     .iter()
                     .position(|binding| binding.request == lease.request())
                     .unwrap_or(bindings.len());
-                let Some(origin) = bindings[..position].last() else {
+                // A request whose primary was Rejected left nothing in history (its slice was
+                // rolled back, and its joins undone), so the continuation origin is the nearest
+                // earlier request that did not end that way (apex r4 shape E).
+                let records = primary_records(ledger).unwrap_or_default();
+                let rolled_back: BTreeSet<&str> = records
+                    .iter()
+                    .filter(|(_, record)| {
+                        records.iter().all(|(_, other)| {
+                            other.request != record.request
+                                || other.primary_resolution == "Rejected"
+                        })
+                    })
+                    .map(|(_, record)| record.request.as_str())
+                    .collect();
+                let Some(origin) = bindings[..position]
+                    .iter()
+                    .rev()
+                    .find(|binding| !rolled_back.contains(binding.request.as_str()))
+                else {
                     return BTreeMap::new();
                 };
                 if !native_results_continuation(source, ledger, items, origin) {
