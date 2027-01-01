@@ -3580,8 +3580,11 @@ impl ChatStateActor {
 }
 
 impl ChatStateActor {
-    /// Chat-state's view of row_native_history_eligible == Selected: only Messages rows whose
-    /// tool_search is not Client can be Selected.
+    /// Rows that may be native Selected: Messages rows whose tool_search is not Client. This is a
+    /// superset of the shell's row_native_history_eligible == Selected (which also needs
+    /// supports_search_tool and a searchable tool surface). What the R2b clear relies on is the
+    /// complement: an answer window only opens on a row where this is false (formal np-ship
+    /// 989fd449f item 4, harness-lab ecfa177).
     pub(super) fn row_can_be_native_selected(&self) -> bool {
         self.state.sampling_config.api_backend == xai_grok_sampling_types::ApiBackend::Messages
             && self.state.sampling_config.tool_search
