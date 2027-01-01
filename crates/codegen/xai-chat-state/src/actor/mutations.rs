@@ -5781,17 +5781,17 @@ fn note_partner_skip(site: &str, request: &str) {
     );
 }
 
-/// Pair-complete rollback by call_id (formal RMOUT, apex r3 "remove-both"): for every keyed
-/// Discovery half inside slice whose partner half is not also inside it, the index of that partner
-/// outside slice, in both directions. A Call's partner is the first Output with its call_id after
-/// it (before any later Call reusing the id); an Output's partner is the nearest Call with its
-/// call_id before it, when no other Output answers that Call first. Reused call_ids in other
-/// responses are therefore never taken. A protected (view-linked or ledgered) or committed
-/// (below committed_boundary) partner is never removed: Err when it is the Output of a Call in
-/// slice, since removing the Call alone would orphan it; no partner when it is the Call of a
-/// server Output in slice, since the Output leaves alone and the Call stays live-pending (fleet
-/// 5429d4779). Any other committed partner is an Err, and so is a Discovery item in slice
-/// without a call_id.
+/// Pair-complete rollback by call_id (formal RMOUT, apex r3 "remove-both"), group rule (formal
+/// np-ship af572640e addendum 1): for every keyed Discovery half inside slice, the indices outside
+/// slice that must leave with it. A Call takes its whole answer group: every Output with its
+/// call_id after it, up to the next Call that reuses the id. An Output takes its governing Call
+/// (the nearest earlier Call with its call_id) only when no other Output of that Call stays outside
+/// slice. Reused call_ids in other responses are therefore never taken, and a duplicate Output
+/// never orphans. A protected (view-linked or ledgered) or committed (below committed_boundary)
+/// partner is never removed: Err when it is an Output of a Call in slice, since removing the Call
+/// alone would orphan it; no partner when it is the Call of a server Output in slice, since the
+/// Output leaves alone and the Call stays live-pending (fleet 5429d4779). Any other committed
+/// partner is an Err, and so is a Discovery item in slice without a call_id.
 fn discovery_partners_outside(
     conversation: &[ConversationItem],
     slice: std::ops::Range<usize>,
@@ -5829,39 +5829,40 @@ fn discovery_partners_outside(
             }
             continue;
         };
-        let partner = if is_call {
-            // The Call's own Output: the first Output with this id after it, stopping at a later
-            // Call that reuses the id.
-            (idx + 1..conversation.len())
-                .map_while(|other| match half(other) {
-                    Some((true, id)) if id == call_id => None,
-                    found => Some((other, found)),
-                })
-                .find_map(|(other, found)| {
-                    matches!(found, Some((false, id)) if id == call_id).then_some(other)
-                })
-        } else {
-            // The Output's own Call: the nearest earlier Call with this id, unless another Output
-            // with the id sits between them (that Call is answered by that Output).
-            (0..idx)
-                .rev()
-                .map_while(|other| match half(other) {
-                    Some((false, id)) if id == call_id => None,
-                    found => Some((other, found)),
-                })
-                .find_map(|(other, found)| {
-                    matches!(found, Some((true, id)) if id == call_id).then_some(other)
-                })
+        let same = |other: usize, want_call: bool| {
+            matches!(half(other), Some((c, id)) if c == want_call && id == call_id)
         };
-        let Some(partner) = partner else {
-            continue;
+        // The end (exclusive) of the answer group of the Call at call: the next Call reusing the id.
+        let group_end = |call: usize| {
+            (call + 1..conversation.len())
+                .find(|&other| same(other, true))
+                .unwrap_or(conversation.len())
         };
-        if slice.contains(&partner) {
+        if is_call {
+            for other in idx + 1..group_end(idx) {
+                if !same(other, false) || slice.contains(&other) {
+                    continue;
+                }
+                if protected.contains(&other) || other < committed_boundary {
+                    // Removing the Call alone would orphan its committed Output.
+                    return Err(());
+                }
+                partners.push(other);
+            }
             continue;
         }
-        if protected.contains(&partner) || partner < committed_boundary {
-            if is_call || !is_server_output(idx) {
-                // Removing the Call alone would orphan its committed Output.
+        let Some(call) = (0..idx).rev().find(|&other| same(other, true)) else {
+            continue;
+        };
+        if slice.contains(&call)
+            || (call + 1..group_end(call))
+                .any(|other| other != idx && same(other, false) && !slice.contains(&other))
+        {
+            // The Call leaves with the slice, or another of its Outputs stays and keeps it.
+            continue;
+        }
+        if protected.contains(&call) || call < committed_boundary {
+            if !is_server_output(idx) {
                 return Err(());
             }
             // The server Output closes a committed live-pending server call (its request lost
@@ -5869,8 +5870,10 @@ fn discovery_partners_outside(
             // the Selected projection keeps by design (fleet 5429d4779).
             continue;
         }
-        partners.push(partner);
+        partners.push(call);
     }
+    partners.sort_unstable();
+    partners.dedup();
     Ok(partners)
 }
 

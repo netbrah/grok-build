@@ -36266,6 +36266,54 @@ fn rollback_discovery_partners_outside_pairs_by_half_and_call_id() {
     assert_eq!(p(&conv, 4..5, &none, 3), Ok(vec![]), "an Output whose Call is committed leaves alone");
 }
 
+/// Group rule, duplicate results (formal np-ship af572640e addendum 1, DiskSweepPairing dup): a
+/// Call in the slice takes every Output of its answer group, so a duplicate result outside the
+/// slice leaves with it; an Output in the slice keeps its Call out while another Output of that
+/// Call stays. Under the nearest-match rule both shapes orphan a result.
+#[test]
+fn rollback_discovery_partners_group_takes_duplicate_results() {
+    use std::collections::BTreeSet;
+    let conv = vec![
+        rc_server_call("srv_d"),   // 0
+        rc_server_result("srv_d"), // 1
+        rc_server_result("srv_d"), // 2  duplicate result of 0
+    ];
+    let none = BTreeSet::new();
+    let p = super::mutations::discovery_partners_outside_for_test;
+    assert_eq!(p(&conv, 0..2, &none, 0), Ok(vec![2]), "the duplicate leaves with its Call");
+    assert_eq!(p(&conv, 1..2, &none, 0), Ok(vec![]), "the Call stays while result 2 answers it");
+    assert_eq!(p(&conv, 2..3, &none, 0), Ok(vec![]), "the Call stays while result 1 answers it");
+    assert_eq!(p(&conv, 1..3, &none, 0), Ok(vec![0]), "both results leave, so the Call leaves");
+    assert_eq!(p(&conv, 0..2, &BTreeSet::from([2]), 0), Err(()), "a protected duplicate");
+    assert_eq!(p(&conv, 0..2, &none, 3), Err(()), "a committed duplicate");
+}
+
+/// Group rule, sequentially reused id (formal np-ship af572640e addendum 1, DiskSweepPairing
+/// bothseq): the answer group stops at the next Call reusing the id, so the later pair's result is
+/// never taken (the fleet's take-every-match removes it), while a duplicate inside the group is.
+#[test]
+fn rollback_discovery_partners_group_stops_at_reused_id() {
+    use std::collections::BTreeSet;
+    let conv = vec![
+        rc_server_call("srv_r"),   // 0
+        rc_server_result("srv_r"), // 1
+        rc_server_result("srv_r"), // 2  duplicate result of 0
+        rc_server_call("srv_r"),   // 3  reuses the id
+        rc_server_result("srv_r"), // 4  answers 3
+    ];
+    let none = BTreeSet::new();
+    let p = super::mutations::discovery_partners_outside_for_test;
+    assert_eq!(p(&conv, 0..2, &none, 0), Ok(vec![2]), "the duplicate leaves; 4 is not a partner");
+    assert_eq!(p(&conv, 3..4, &none, 0), Ok(vec![4]), "the later Call takes only its own result");
+    assert_eq!(p(&conv, 4..5, &none, 0), Ok(vec![3]), "the later result takes only its own Call");
+    let reuse = vec![
+        rc_server_call("srv_s"),   // 0
+        rc_server_call("srv_s"),   // 1  reuses the id before 0 is answered
+        rc_server_result("srv_s"), // 2  answers 1
+    ];
+    assert_eq!(p(&reuse, 0..1, &none, 0), Ok(vec![]), "the reused pair's result is not taken");
+}
+
 /// A live-pending closer rolled back (apex r4 shape A): request 1 commits a live-pending server
 /// call S next to a client call, the client result follows, and request 2's closer (S's result
 /// plus a new client call) loses its commit. Returns the history after reconcile.
@@ -36359,12 +36407,9 @@ async fn live_pending_rollback_then_user_text_drops_server_call_at_encode() {
 /// also removes a server tool_search partner that sits outside the matched window, so no orphan
 /// half of the pair survives the rollback.
 ///
-/// np port (fleet 2c602b201), ignored pending a formal ruling: the stray is a duplicate result
-/// for the window's Call, and np's discovery_partners_outside pairs positionally (a Call's partner
-/// is the first Output after it, so reused ids are never taken), so the Call's partner is the
-/// result inside the window and the stray stays. On np this test fails with or without 1ddcc12e6.
+/// np: passes under the group rule (formal np-ship af572640e addendum 1); the stray is a duplicate
+/// result of the window's Call, so it is in that Call's answer group.
 #[tokio::test]
-#[ignore = "fleet pairs by call_id, np positionally: the stray duplicate result stays; awaiting formal"]
 async fn remove_both_disk_sweep_removes_server_partner_outside_window() {
     use crate::persistence::native::NativePrimaryDecision;
     use xai_grok_sampling_types::conversation::native_search_history::*;
