@@ -317,15 +317,10 @@ impl ChatStateActor {
                         install_generation: self.state.native.install_generation,
                         issued_request: req_id.clone(),
                         target,
-                        execution: if binding.config.api_backend
-                            == xai_grok_sampling_types::ApiBackend::Messages
-                            && binding.config.tool_search
-                                != xai_grok_sampling_types::ToolSearchMode::Client
-                        {
-                            NativeHistoryExecution::Server
-                        } else {
-                            NativeHistoryExecution::Client
-                        },
+                        execution: Self::native_history_execution_for_row(
+                            &binding.config.api_backend,
+                            binding.config.tool_search,
+                        ),
                         original_admission: request.search_admission?,
                         versions: NativeHistoryVersions {
                             schema: checkpoint.record.schema_version,
@@ -1741,6 +1736,15 @@ impl ChatStateActor {
         let Some(pending) = self.state.native.pending_projection.clone() else {
             return Ok(());
         };
+        // If a prior Selected turn left a pending projection before switching onto an M2 row
+        // and a concurrent reconcile (e.g. `SessionCommand::CompactSession`, which has no
+        // turn-active check) arrives while an M2 answer_window is open, repair and flush before
+        // reading or swapping history so `swap_native_conversation` never strands the window.
+        self.replace_history_releasing_answer_window(
+            AnswerWindowReleaseMode::TransformExisting,
+            |_| (),
+        )
+        .await;
         // n15 (RECON=split): a refused turn's projection can land after the refusal, and memory
         // can grow before this runs. Only an unchanged memory re-sends the staged write.
         let count = usize::try_from(pending.stage.write.commit.before.boundary.items)
@@ -1899,6 +1903,10 @@ impl ChatStateActor {
         &mut self,
         conversation: Vec<xai_grok_sampling_types::ConversationItem>,
     ) {
+        debug_assert!(
+            self.state.answer_window.is_empty() && self.state.deferred_pushes.is_empty(),
+            "swap_native_conversation must not run while answer_window is open or deferred_pushes is non-empty"
+        );
         // kp-bud N-me1: add what the swap added to the history's own estimate, so a provider
         // overhead already in the estimate is kept. Flooring the estimate to the new history's
         // size lost that overhead and let a history over the window by it through.
@@ -2139,6 +2147,25 @@ impl ChatStateActor {
 }
 
 impl ChatStateActor {
+    /// Shared native-history execution pick for both `bound_build` and
+    /// `project_native_switch_history`: `Server` only on Messages rows whose
+    /// `tool_search` is not `Client` (matching `row_native_history_eligible` in
+    /// `xai-grok-shell`, which marks Messages + `Client` `Inactive`), `Client`
+    /// everywhere else.
+    pub(super) fn native_history_execution_for_row(
+        backend: &xai_grok_sampling_types::ApiBackend,
+        tool_search: xai_grok_sampling_types::ToolSearchMode,
+    ) -> xai_grok_sampling_types::conversation::native_search_history::NativeHistoryExecution {
+        use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryExecution;
+        if *backend == xai_grok_sampling_types::ApiBackend::Messages
+            && tool_search != xai_grok_sampling_types::ToolSearchMode::Client
+        {
+            NativeHistoryExecution::Server
+        } else {
+            NativeHistoryExecution::Client
+        }
+    }
+
     async fn project_native_switch_history(
         &mut self,
         candidates: crate::NativeToolCandidates,
@@ -2238,11 +2265,10 @@ impl ChatStateActor {
                 .owner_target
                 .clone()
                 .ok_or(NativeUnavailable::Incomplete)?,
-            execution: if route.backend() == xai_grok_sampling_types::ApiBackend::Messages {
-                NativeHistoryExecution::Server
-            } else {
-                NativeHistoryExecution::Client
-            },
+            execution: Self::native_history_execution_for_row(
+                &self.state.sampling_config.api_backend,
+                self.state.sampling_config.tool_search,
+            ),
             original_admission: admission,
             versions: NativeHistoryVersions {
                 schema: checkpoint.record.schema_version,

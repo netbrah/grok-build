@@ -4498,6 +4498,8 @@ impl SessionActor {
                 if tools_dropped > 0 {
                     raw_output["tools_dropped"] = serde_json::json!(tools_dropped);
                 }
+                #[cfg(test)]
+                m2_test_window_abort_hook("before_push_answer_output").await;
                 // Harness-authored definitions are not included in provider token usage.
                 self.chat_state_handle
                     .push_unreported_model_output(ConversationItem::Discovery { item: answer });

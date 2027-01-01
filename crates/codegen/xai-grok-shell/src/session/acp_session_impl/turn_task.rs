@@ -429,6 +429,14 @@ impl AgentTask {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
     }
+
+    #[cfg(test)]
+    pub(crate) fn has_join_handle(&self) -> bool {
+        self.join_handle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+    }
 }
 
 /// Holds at most one spawned task; arming a new one aborts the previous.

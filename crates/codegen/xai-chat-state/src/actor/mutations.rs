@@ -2036,6 +2036,12 @@ impl ChatStateActor {
             return;
         }
         if self.is_orphan_client_discovery_output(&item) {
+            // Drop the orphan without appending, and remove its call_id from `answer_window`
+            // so `ChatStateCommand::PushUnreportedModelOutput` flushes `deferred_pushes` if
+            // this was the last open id.
+            if let Some(call_id) = item.discovery().and_then(|d| d.call_id()) {
+                self.state.answer_window.remove(call_id);
+            }
             return;
         }
         self.observe_answer_window_on_committed_item(&item);

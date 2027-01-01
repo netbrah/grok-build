@@ -1120,3 +1120,325 @@ async fn c10_f1_shell_aborted_turn_late_release_preserves_next_turn() {
         })
         .await;
 }
+
+/// Apex r1 item 3: `row_native_history_eligible` returns `Inactive` for `Messages` +
+/// `ToolSearchMode::Client` (M2), while keeping `Selected` for `Messages` + `Server` (and
+/// legacy `Off` with `supports_search_tool = true`), and `vote_native_history` /
+/// `current_row_native_history` under `ROW_SELECTOR_OPT_IN` honor that gate.
+#[tokio::test(flavor = "current_thread")]
+async fn m2_row_native_history_eligible_returns_inactive_for_messages_client() {
+    assert_eq!(
+        super::switch_projection::row_native_history_eligible(
+            ApiBackend::Messages,
+            true,
+            ToolSearchMode::Client,
+            true,
+        ),
+        NativeHistoryRequirement::Inactive,
+        "Messages + ToolSearchMode::Client must be Inactive for native history"
+    );
+    assert_eq!(
+        super::switch_projection::row_native_history_eligible(
+            ApiBackend::Messages,
+            true,
+            ToolSearchMode::Server,
+            true,
+        ),
+        NativeHistoryRequirement::Selected,
+        "Messages + ToolSearchMode::Server with searchable tools remains Selected"
+    );
+    assert_eq!(
+        super::switch_projection::row_native_history_eligible(
+            ApiBackend::Messages,
+            true,
+            ToolSearchMode::Off,
+            true,
+        ),
+        NativeHistoryRequirement::Selected,
+        "legacy supports_search_tool=true Messages row (tool_search=Off) remains Selected"
+    );
+    assert_eq!(
+        super::switch_projection::row_native_history_eligible(
+            ApiBackend::Responses,
+            true,
+            ToolSearchMode::Client,
+            true,
+        ),
+        NativeHistoryRequirement::Inactive
+    );
+
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let server = MockInferenceServer::start().await.expect("mock server");
+            let client_actor = configure_m2_messages_actor(&server, ToolSearchMode::Client).await;
+            let server_actor = configure_m2_messages_actor(&server, ToolSearchMode::Server).await;
+
+            let specs = vec![xai_grok_sampling_types::ToolSpec {
+                name: "read_file".to_owned(),
+                description: None,
+                parameters: serde_json::json!({"type": "object"}),
+                exposure: ToolExposure::Deferred,
+                namespace: None,
+            }];
+
+            super::switch_projection::ROW_SELECTOR_OPT_IN
+                .scope((), async {
+                    let client_vote = super::switch_projection::vote_native_history(
+                        &ApiBackend::Messages,
+                        true,
+                        ToolSearchMode::Client,
+                        &specs,
+                        |s| s.name.as_str(),
+                    );
+                    assert_eq!(
+                        client_vote.settle(&[]),
+                        NativeHistoryRequirement::Inactive,
+                        "vote_native_history must resolve Inactive on Messages + Client"
+                    );
+                    assert_eq!(
+                        client_actor.current_row_native_history().await,
+                        NativeHistoryRequirement::Inactive,
+                        "current_row_native_history must resolve Inactive on Messages + Client"
+                    );
+                    assert_eq!(
+                        server_actor.current_row_native_history().await,
+                        NativeHistoryRequirement::Selected,
+                        "current_row_native_history must stay Selected on Messages + Server"
+                    );
+                })
+                .await;
+        })
+        .await;
+}
+
+/// Acceptance #32 (F2): cancel during the M2 answer arm with a LIVE `JoinHandle`
+/// (installed via `maybe_start_running_task` -> `AgentTask::new_prompt`, NOT
+/// `AgentTask::new` which passes `None`). `cancel_running_task` aborts and joins
+/// the live turn task BEFORE `repair_dangling_after_harness_halt`, so exactly one
+/// Output exists for `c1`, no user item lands between the Call and its Output, and
+/// debug builds do not panic.
+#[tokio::test(flavor = "current_thread")]
+async fn c10_cancel_race_skip_keeps_one_output() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let server = MockInferenceServer::start().await.expect("mock server");
+            // Part 1: cancel right before `push_unreported_model_output` inside the answer arm.
+            server.enqueue_response(
+                "/v1/messages",
+                messages_sse_response(
+                    vec![serde_json::json!({
+                        "type": "tool_use",
+                        "id": "c1",
+                        "name": SEARCH_TOOL_NAME,
+                        "input": { "query": "select:shipping__lookup_eta", "max_results": 3 }
+                    })],
+                    "tool_use",
+                ),
+            );
+            // Part 2: cancel right after `push_unreported_model_output` (at `after_send_tool_search_close`).
+            server.enqueue_response(
+                "/v1/messages",
+                messages_sse_response(
+                    vec![serde_json::json!({
+                        "type": "tool_use",
+                        "id": "c2",
+                        "name": SEARCH_TOOL_NAME,
+                        "input": { "query": "select:shipping__lookup_eta", "max_results": 3 }
+                    })],
+                    "tool_use",
+                ),
+            );
+
+            let actor = configure_m2_messages_actor(&server, ToolSearchMode::Client).await;
+            let (completion_tx, _completion_rx) =
+                tokio::sync::mpsc::unbounded_channel::<super::turn_task::TurnCompletionMsg>();
+            let esc = || crate::session::CancelOptions {
+                cancel_subagents: true,
+                trigger: Some(crate::session::CancelTrigger::Esc),
+                user_initiated: true,
+                ..Default::default()
+            };
+
+            // --- Part 1: cancel paused right before `push_unreported_model_output` for `c1` ---
+            let (ready1_tx, ready1_rx) = tokio::sync::oneshot::channel();
+            let (_resume1_tx, resume1_rx) = tokio::sync::oneshot::channel();
+            super::turn::M2_WINDOW_ABORT_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some(("before_push_answer_output", ready1_tx, resume1_rx));
+            });
+
+            let (item1, rpc_rx1) = super::support::user_item_with_rx("prompt-c1", "owner");
+            actor.state.lock().await.pending_inputs.push_back(item1);
+            actor
+                .clone()
+                .maybe_start_running_task(completion_tx.clone())
+                .await;
+            assert!(
+                actor
+                    .state
+                    .lock()
+                    .await
+                    .running_task
+                    .as_ref()
+                    .expect("live AgentTask installed")
+                    .has_join_handle(),
+                "must exercise the real AgentTask::new_prompt path with a live JoinHandle"
+            );
+
+            tokio::time::timeout(Duration::from_secs(5), ready1_rx)
+                .await
+                .expect("turn reaches before_push_answer_output")
+                .expect("hook signaled");
+
+            // Queue a concurrent user push while c1's answer_window is open; C10 must defer it.
+            let ack_h1 = actor.chat_state_handle.clone();
+            let deferred1 = tokio::task::spawn_local(async move {
+                ack_h1
+                    .push_user_message_and_ack(ConversationItem::user(
+                        "interjection-during-c1-cancel-race",
+                    ))
+                    .await
+            });
+            let _ = actor.chat_state_handle.get_conversation().await;
+            assert!(
+                !deferred1.is_finished(),
+                "user push must be deferred while c1's answer_window is open"
+            );
+
+            // Real cancel path: aborts task, awaits live JoinHandle, then runs cancel repair.
+            let outcome1 = actor.cancel_running_task(esc()).await;
+            assert!(outcome1.turn_stopped, "cancel must stop the live turn");
+            assert_eq!(
+                rpc_rx1
+                    .await
+                    .expect("cancel resolves prompt RPC")
+                    .map(|ok| ok.stop_reason),
+                Ok(acp::StopReason::Cancelled)
+            );
+            tokio::time::timeout(Duration::from_secs(5), deferred1)
+                .await
+                .expect("deferred push flushes after cancel release")
+                .expect("deferred push ack ok");
+            pump_local_tasks().await;
+
+            let conv1 = actor.chat_state_handle.get_conversation().await;
+            let c1_call_pos = conv1
+                .iter()
+                .position(|i| {
+                    i.discovery()
+                        .is_some_and(|d| d.kind() == ToolSearchKind::Call && d.call_id() == Some("c1"))
+                })
+                .expect("Call c1 committed in history");
+            let c1_output_positions: Vec<usize> = conv1
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, i)| {
+                    i.discovery()
+                        .is_some_and(|d| d.is_client_output() && d.call_id() == Some("c1"))
+                        .then_some(idx)
+                })
+                .collect();
+            assert_eq!(
+                c1_output_positions.len(),
+                1,
+                "exactly one Output for call c1 after cancel race: {conv1:#?}"
+            );
+            let c1_out_pos = c1_output_positions[0];
+            assert!(
+                c1_out_pos > c1_call_pos,
+                "Output for c1 must follow Call c1"
+            );
+            assert!(
+                !conv1[c1_call_pos..c1_out_pos]
+                    .iter()
+                    .any(|i| matches!(i, ConversationItem::User(_))),
+                "no User item may appear between Call c1 and its Output: {conv1:#?}"
+            );
+            let deferred1_pos = conv1
+                .iter()
+                .position(|i| {
+                    matches!(i, ConversationItem::User(u) if u.content.iter().any(|p| {
+                        matches!(p, xai_grok_sampling_types::ContentPart::Text { text } if text.as_ref() == "interjection-during-c1-cancel-race")
+                    }))
+                })
+                .expect("deferred user push flushed to history");
+            assert!(
+                deferred1_pos > c1_out_pos,
+                "deferred user push must land strictly after c1 Output: {conv1:#?}"
+            );
+
+            // --- Part 2: cancel right after `push_unreported_model_output` for `c2` ---
+            let (ready2_tx, ready2_rx) = tokio::sync::oneshot::channel();
+            let (_resume2_tx, resume2_rx) = tokio::sync::oneshot::channel();
+            super::turn::M2_WINDOW_ABORT_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some(("after_send_tool_search_close", ready2_tx, resume2_rx));
+            });
+
+            let (item2, rpc_rx2) = super::support::user_item_with_rx("prompt-c2", "owner");
+            actor.state.lock().await.pending_inputs.push_back(item2);
+            actor
+                .clone()
+                .maybe_start_running_task(completion_tx.clone())
+                .await;
+            assert!(
+                actor
+                    .state
+                    .lock()
+                    .await
+                    .running_task
+                    .as_ref()
+                    .expect("live AgentTask installed for turn 2")
+                    .has_join_handle(),
+                "turn 2 must also hold a live JoinHandle"
+            );
+
+            tokio::time::timeout(Duration::from_secs(5), ready2_rx)
+                .await
+                .expect("turn 2 reaches after_send_tool_search_close")
+                .expect("hook 2 signaled");
+
+            let outcome2 = actor.cancel_running_task(esc()).await;
+            assert!(outcome2.turn_stopped);
+            assert_eq!(
+                rpc_rx2
+                    .await
+                    .expect("cancel resolves turn 2 RPC")
+                    .map(|ok| ok.stop_reason),
+                Ok(acp::StopReason::Cancelled)
+            );
+            pump_local_tasks().await;
+
+            let conv2 = actor.chat_state_handle.get_conversation().await;
+            let c2_call_pos = conv2
+                .iter()
+                .position(|i| {
+                    i.discovery()
+                        .is_some_and(|d| d.kind() == ToolSearchKind::Call && d.call_id() == Some("c2"))
+                })
+                .expect("Call c2 committed in history");
+            let c2_outputs: Vec<(usize, usize)> = conv2
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, i)| {
+                    i.discovery()
+                        .filter(|d| d.is_client_output() && d.call_id() == Some("c2"))
+                        .map(|d| (idx, d.tools().len()))
+                })
+                .collect();
+            assert_eq!(
+                c2_outputs.len(),
+                1,
+                "exactly one Output for call c2 after post-push cancel: {conv2:#?}"
+            );
+            assert_eq!(
+                c2_outputs[0].1, 1,
+                "real hit for c2 must be preserved when cancel lands after push_unreported_model_output"
+            );
+            assert!(
+                !conv2[c2_call_pos..c2_outputs[0].0]
+                    .iter()
+                    .any(|i| matches!(i, ConversationItem::User(_))),
+                "no User item may appear between Call c2 and its Output: {conv2:#?}"
+            );
+        })
+        .await;
+}

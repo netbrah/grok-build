@@ -629,8 +629,12 @@ where
         xai_grok_sampling_types::SearchAdmission::for_row(supports_search_tool, &surface)
             .has_searchable_tools
     };
-    let requirement =
-        select_native_history(backend.clone(), supports_search_tool, has_searchable_tools);
+    let requirement = select_native_history_for_mode(
+        backend.clone(),
+        supports_search_tool,
+        tool_search,
+        has_searchable_tools,
+    );
     NativeModeVote {
         requirement,
         needs_history: requirement == NativeHistoryRequirement::Selected && !history_s3_forced(),
@@ -728,17 +732,20 @@ pub(crate) fn log_native_history_defect(message: &str) {
 }
 
 /// Per-row eligibility (r2, `switch_projection.rs:227-246@5b1fcd2d`):
-/// `Selected` only for Messages with the catalog search flag and a non-empty
-/// declared tool surface; every other row is `Inactive`. The xAI capability
-/// field is not on the row, so this does not consult a base URL. Do not key
-/// this decision off the model name.
+/// `Selected` only for Messages with the catalog search flag, non-`Client`
+/// `tool_search` mode (M2 client tool search is always `Inactive`), and a
+/// non-empty declared tool surface; every other row is `Inactive`. The xAI
+/// capability field is not on the row, so this does not consult a base URL.
+/// Do not key this decision off the model name.
 pub(crate) fn row_native_history_eligible(
     backend: xai_grok_sampling_types::ApiBackend,
     supports_search_tool: bool,
+    tool_search: xai_grok_sampling_types::ToolSearchMode,
     has_searchable_tools: bool,
 ) -> NativeHistoryRequirement {
     if backend == xai_grok_sampling_types::ApiBackend::Messages
         && supports_search_tool
+        && tool_search != xai_grok_sampling_types::ToolSearchMode::Client
         && has_searchable_tools
     {
         NativeHistoryRequirement::Selected
@@ -822,9 +829,10 @@ fn row_selector_opted_in() -> bool {
 /// Inactive and match base behaviour). The per-row predicate is wired but
 /// only answers when a test opts in with `ROW_SELECTOR_OPT_IN`;
 /// `HISTORY_S3_TEST_REQUIREMENT`, when set, still wins.
-pub(crate) fn select_native_history(
+pub(crate) fn select_native_history_for_mode(
     backend: xai_grok_sampling_types::ApiBackend,
     supports_search_tool: bool,
+    tool_search: xai_grok_sampling_types::ToolSearchMode,
     has_searchable_tools: bool,
 ) -> NativeHistoryRequirement {
     #[cfg(test)]
@@ -832,10 +840,27 @@ pub(crate) fn select_native_history(
         return requirement;
     }
     if row_selector_opted_in() {
-        return row_native_history_eligible(backend, supports_search_tool, has_searchable_tools);
+        return row_native_history_eligible(
+            backend,
+            supports_search_tool,
+            tool_search,
+            has_searchable_tools,
+        );
     }
-    let _ = (backend, supports_search_tool, has_searchable_tools);
+    let _ = (backend, supports_search_tool, tool_search, has_searchable_tools);
     NativeHistoryRequirement::Inactive
+}
+
+pub(crate) fn select_native_history(
+    backend: xai_grok_sampling_types::ApiBackend,
+    supports_search_tool: bool,
+    has_searchable_tools: bool,
+) -> NativeHistoryRequirement {
+    let tool_search = xai_grok_sampling_types::ToolSearchMode::from_legacy_flag(
+        supports_search_tool,
+        backend.clone(),
+    );
+    select_native_history_for_mode(backend, supports_search_tool, tool_search, has_searchable_tools)
 }
 
 /// The projection harness forced a mode. Demote and the Selected-implies-admitted

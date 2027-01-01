@@ -313,9 +313,10 @@ impl SessionActor {
         // `Selected`, which takes the defensive send-only neutral-text arm in
         // `parent_cached_request_with_history_entry`. Move onto `vote_native_history`
         // at cutover (`CUTOVER.md`).
-        let requirement = super::switch_projection::select_native_history(
+        let requirement = super::switch_projection::select_native_history_for_mode(
             binding.config.api_backend.clone(),
             binding.config.supports_search_tool,
+            binding.config.tool_search,
             false,
         );
         let history_entry = xai_chat_state::NativeHistoryEntry::send_only(requirement);
@@ -2989,6 +2990,7 @@ pub(super) mod tests {
             super::super::switch_projection::row_native_history_eligible(
                 ApiBackend::Interactions,
                 true,
+                xai_grok_sampling_types::ToolSearchMode::Client,
                 true,
             ),
             NativeHistoryRequirement::Inactive

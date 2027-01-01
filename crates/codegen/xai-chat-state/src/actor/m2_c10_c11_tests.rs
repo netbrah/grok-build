@@ -18,6 +18,7 @@ use xai_grok_sampling_types::{
     SamplingConfig, SyntheticReason, ToolExposure, ToolSearchMode, ToolSpec, UserItem,
 };
 
+use crate::commands::ChatStateCommand;
 use super::{ChatStateActor, NativeTimeouts};
 use crate::actor::state::ChatState;
 use crate::events::ChatStateEvent;
@@ -187,7 +188,7 @@ async fn c10_pushes_deferred_until_answer_output() {
 /// a direct duplicate Discovery Output for an already-answered call_id is caught by the backstop
 /// (debug_assert in debug, dropped without appending a second Output).
 #[tokio::test]
-async fn answer_arm_skip_is_backstop_only() {
+async fn answer_arm_skip_drops_second_output() {
     // Part 1: C10 prevents the inject-then-answer sequence from reaching the backstop at all.
     let (handle, _events, _token) = spawn_actor(
         vec![ConversationItem::user("prompt")],
@@ -617,11 +618,12 @@ async fn c10_control_commands_not_deferred() {
         .expect("ack ok");
 }
 
-/// F1 (formal r3b, REQUIRED): abort turn A, start turn B with a live client Call, deliver
-/// turn A's late `ReleaseAnswerWindow { call_ids: [call_A] }`, and assert that turn B's
-/// window stays open (deferred pushes remain held) and turn B's real hits survive.
+/// Acceptance #31 (F1, formal r3b, REQUIRED): abort turn A, start turn B with a live client Call,
+/// deliver turn A's late `ReleaseAnswerWindow { call_ids: [call_A] }`, and assert that turn B's
+/// window stays open (deferred pushes remain held) and turn B's real hits survive; also assert
+/// a Release for already-closed ids is a no-op.
 #[tokio::test]
-async fn c10_f1_late_release_from_aborted_turn_preserves_next_turns_live_window() {
+async fn c10_release_scoped_to_own_window() {
     let (handle, _events, _token) = spawn_actor(
         vec![ConversationItem::user("turn A prompt")],
         m2_messages_config(ToolSearchMode::Client),
@@ -700,6 +702,15 @@ async fn c10_f1_late_release_from_aborted_turn_preserves_next_turns_live_window(
     assert!(
         out_pos < def_pos,
         "Turn B's real Output must land before the flushed deferred push"
+    );
+
+    // A Release for already-closed ids is a complete no-op.
+    handle.release_answer_window(vec!["toolu_turn_a".to_owned(), "toolu_turn_b".to_owned()]);
+    let after_noop = handle.get_conversation().await;
+    assert_eq!(
+        after_noop.len(),
+        final_conv.len(),
+        "ReleaseAnswerWindow for already-closed ids must be a no-op"
     );
 }
 
@@ -1454,5 +1465,192 @@ async fn c10_m1_orphan_client_discovery_output_after_rewind_is_dropped() {
     assert!(
         !conv.iter().any(|i| i.discovery().is_some()),
         "rewound conversation must contain no orphaned Discovery Output: {conv:#?}"
+    );
+}
+
+/// Apex r1 item 2: dropping an orphaned client `Discovery(Output)` in
+/// `push_unreported_model_output` must also remove that `call_id` from `answer_window`,
+/// and flush `deferred_pushes` when the window becomes empty (without flushing prematurely
+/// while another `call_id` remains open).
+#[tokio::test]
+async fn c10_orphan_output_drop_removes_call_id_and_flushes_when_empty() {
+    let make_actor = |conversation: Vec<ConversationItem>| {
+        let (mock, _rx) = MockChatPersistence::new();
+        let (event_tx, _event_rx) = mpsc::unbounded_channel();
+        let (_cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        ChatStateActor {
+            state: ChatState::new(conversation, m2_messages_config(ToolSearchMode::Client)),
+            pruning_config: PruningConfig::default(),
+            persistence: Box::new(mock),
+            cmd_rx,
+            event_tx,
+            cancellation_token: tokio_util::sync::CancellationToken::new(),
+            native_build_sequence: 0,
+            hosted_mcp_drop_ledger: crate::HostedMcpDropLedger::default(),
+            actor_nonce: 1,
+            native_timeouts: NativeTimeouts::PRODUCTION,
+        }
+    };
+
+    // Part 1: two open ids (`toolu_orphan` absent from history, `toolu_live` present).
+    // Dropping the orphan Output removes ONLY `toolu_orphan` and does NOT flush while
+    // `toolu_live` is still open.
+    let mut actor = make_actor(vec![
+        ConversationItem::user("prompt"),
+        m2_call("toolu_live"),
+        ConversationItem::assistant(""),
+    ]);
+    actor.state.answer_window.insert("toolu_orphan".to_owned());
+    actor.state.answer_window.insert("toolu_live".to_owned());
+    let (ack1_tx, mut ack1_rx) = tokio::sync::oneshot::channel();
+    actor
+        .handle_command(ChatStateCommand::PushUserMessageAndAck {
+            item: ConversationItem::user("deferred-while-live-open"),
+            reply: ack1_tx,
+        })
+        .await;
+    assert_eq!(actor.state.deferred_pushes.len(), 1);
+    assert!(ack1_rx.try_recv().is_err());
+
+    actor
+        .handle_command(ChatStateCommand::PushUnreportedModelOutput {
+            item: m2_output("toolu_orphan", &["ghost_tool"]),
+        })
+        .await;
+    assert!(
+        !actor.state.answer_window.contains("toolu_orphan"),
+        "orphan Output drop must remove its call_id from answer_window"
+    );
+    assert!(
+        actor.state.answer_window.contains("toolu_live"),
+        "other live call_id must stay in answer_window"
+    );
+    assert!(
+        ack1_rx.try_recv().is_err(),
+        "deferred push must remain held while another call_id is still open"
+    );
+    assert!(
+        !actor
+            .state
+            .conversation
+            .iter()
+            .any(|i| i.discovery().is_some_and(|d| d.call_id() == Some("toolu_orphan"))),
+        "orphaned Output must not be appended to conversation"
+    );
+
+    // Part 2: `toolu_orphan_last` is the ONLY open id in `answer_window` (no matching Call in
+    // history). Dropping its orphan Output empties `answer_window` and flushes all deferred
+    // pushes in FIFO order.
+    let mut actor = make_actor(vec![ConversationItem::user("prompt-2")]);
+    actor
+        .state
+        .answer_window
+        .insert("toolu_orphan_last".to_owned());
+    actor
+        .handle_command(ChatStateCommand::PushUserMessage {
+            item: ConversationItem::user("deferred-first"),
+        })
+        .await;
+    let (ack2_tx, mut ack2_rx) = tokio::sync::oneshot::channel();
+    actor
+        .handle_command(ChatStateCommand::PushUserMessageAndAck {
+            item: ConversationItem::user("deferred-second"),
+            reply: ack2_tx,
+        })
+        .await;
+    assert_eq!(actor.state.deferred_pushes.len(), 2);
+    assert!(ack2_rx.try_recv().is_err());
+
+    actor
+        .handle_command(ChatStateCommand::PushUnreportedModelOutput {
+            item: m2_output("toolu_orphan_last", &["ghost_tool"]),
+        })
+        .await;
+    assert!(
+        actor.state.answer_window.is_empty(),
+        "answer_window must be empty after last orphan Output drop"
+    );
+    assert!(
+        actor.state.deferred_pushes.is_empty(),
+        "deferred_pushes must be flushed when orphan Output drop empties answer_window"
+    );
+    assert!(
+        ack2_rx.try_recv().is_ok(),
+        "deferred acked push must be acknowledged on flush"
+    );
+    assert!(
+        !actor
+            .state
+            .conversation
+            .iter()
+            .any(|i| i.discovery().is_some()),
+        "orphaned Output must not be appended to conversation"
+    );
+    let user_texts: Vec<String> = actor
+        .state
+        .conversation
+        .iter()
+        .filter_map(|i| match i {
+            ConversationItem::User(u) => Some(user_text(u)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        user_texts,
+        vec![
+            "prompt-2".to_owned(),
+            "deferred-first".to_owned(),
+            "deferred-second".to_owned(),
+        ],
+        "deferred pushes must flush in FIFO order after orphan Output empties answer_window"
+    );
+}
+
+/// Apex r1 item 3 (chat-state half): `bound_build` and `project_native_switch_history` share
+/// `ChatStateActor::native_history_execution_for_row`, picking `Client` on Messages + `Client`
+/// (and all non-Messages backends) and `Server` only on Messages + non-`Client`.
+#[test]
+fn m2_native_execution_predicate_shared_across_build_and_switch() {
+    assert_eq!(
+        ChatStateActor::native_history_execution_for_row(
+            &ApiBackend::Messages,
+            ToolSearchMode::Client,
+        ),
+        NativeHistoryExecution::Client
+    );
+    assert_eq!(
+        ChatStateActor::native_history_execution_for_row(
+            &ApiBackend::Messages,
+            ToolSearchMode::Server,
+        ),
+        NativeHistoryExecution::Server
+    );
+    assert_eq!(
+        ChatStateActor::native_history_execution_for_row(
+            &ApiBackend::Messages,
+            ToolSearchMode::Off,
+        ),
+        NativeHistoryExecution::Server
+    );
+    assert_eq!(
+        ChatStateActor::native_history_execution_for_row(
+            &ApiBackend::Responses,
+            ToolSearchMode::Client,
+        ),
+        NativeHistoryExecution::Client
+    );
+    assert_eq!(
+        ChatStateActor::native_history_execution_for_row(
+            &ApiBackend::Responses,
+            ToolSearchMode::Server,
+        ),
+        NativeHistoryExecution::Client
+    );
+    assert_eq!(
+        ChatStateActor::native_history_execution_for_row(
+            &ApiBackend::Interactions,
+            ToolSearchMode::Client,
+        ),
+        NativeHistoryExecution::Client
     );
 }
