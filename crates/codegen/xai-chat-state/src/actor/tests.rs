@@ -35925,3 +35925,162 @@ fn rollback_discovery_partners_outside_pairs_by_half_and_call_id() {
     );
     assert_eq!(p(&conv, 4..5, &none, 3), Ok(vec![]), "an Output whose Call is committed leaves alone");
 }
+
+/// A live-pending closer rolled back (apex r4 shape A): request 1 commits a live-pending server
+/// call S next to a client call, the client result follows, and request 2's closer (S's result
+/// plus a new client call) loses its commit. Returns the history after reconcile.
+async fn live_pending_rolled_back_history(server_id: &str, client_id: &str) -> Vec<ConversationItem> {
+    let (_disk, mut actor, _items, _base) = n15w_session().await;
+    actor.push_user_message(ConversationItem::user("what time is it"));
+    actor.push_message(f3_server_tool_use(server_id));
+    actor.push_message(f3_client_call(client_id));
+    actor.push_message(ConversationItem::tool_result(client_id, "12:00"));
+    let committed_len = actor.state.conversation.len();
+    remove_both_commit_to(&mut actor, committed_len);
+    remove_both_arm(
+        &mut actor,
+        vec![
+            f3_tool_search_result(server_id),
+            f3_client_call(&format!("{client_id}_next")),
+        ],
+        "live-pending-closer",
+    );
+    assert!(actor.reconcile_unsettled_primary_commits().await);
+    let conv = actor.state.conversation.clone();
+    assert_eq!(conv.len(), committed_len, "only the closer's slice is rolled back: {conv:?}");
+    live_pending_assert_history_keeps_lone(&conv, server_id);
+    assert!(matches!(conv.last(), Some(ConversationItem::ToolResult(_))));
+    conv
+}
+
+/// Stored history still holds S, and nothing in it answers S.
+fn live_pending_assert_history_keeps_lone(conv: &[ConversationItem], server_id: &str) {
+    assert_eq!(
+        remove_both_server_ids(conv, server_id).len(),
+        1,
+        "stored history holds S and no result for it: {conv:?}"
+    );
+    assert!(f3_history_server_tool_use_ids(conv).contains(&server_id.to_owned()));
+}
+
+fn live_pending_replay(conv: &[ConversationItem]) -> TestHarness {
+    let h = TestHarness::new();
+    for item in conv {
+        match item {
+            ConversationItem::System(_) => {}
+            ConversationItem::User(_) => h.handle.push_user_message(item.clone()),
+            ConversationItem::ToolResult(_) => h.handle.push_tool_result(item.clone()),
+            _ => h.handle.push_model_output(item.clone()),
+        }
+    }
+    h
+}
+
+/// apex r4 proposed test 1: after a live-pending closer is rolled back, the next build whose
+/// following user turn is tool_results only still sends S (the q1 shape, accepted by the wire).
+#[tokio::test]
+async fn live_pending_rollback_then_tool_results_only_sends_server_call_q1() {
+    let conv = live_pending_rolled_back_history("srvtoolu_lp_q1", "toolu_lp_q1").await;
+    let h = live_pending_replay(&conv);
+    let request = h
+        .handle
+        .build_request(vec![], None, false, None, "c".into(), "r".into())
+        .await
+        .unwrap();
+    assert!(
+        f3_wire_server_tool_use_ids(&f3_selected_wire(&request))
+            .contains(&"srvtoolu_lp_q1".to_owned()),
+        "q1: S is sent before a tool_results-only user turn"
+    );
+}
+
+/// apex r4 proposed test 2: the same rollback followed by user text. S is dropped at encode
+/// (drop_lone_server_tool_uses), stored history still holds S, and no lone server_tool_use (the
+/// q4 400 shape) reaches the wire.
+#[tokio::test]
+async fn live_pending_rollback_then_user_text_drops_server_call_at_encode() {
+    let conv = live_pending_rolled_back_history("srvtoolu_lp_q4", "toolu_lp_q4").await;
+    let h = live_pending_replay(&conv);
+    h.handle.push_user_message(ConversationItem::user("thanks, now list files"));
+    let request = h
+        .handle
+        .build_request(vec![], None, false, None, "c".into(), "r".into())
+        .await
+        .unwrap();
+    let wire = f3_selected_wire(&request);
+    assert!(
+        !f3_wire_server_tool_use_ids(&wire).contains(&"srvtoolu_lp_q4".to_owned()),
+        "S is dropped from the request before user text: {wire:?}"
+    );
+    live_pending_assert_history_keeps_lone(&h.handle.get_conversation().await, "srvtoolu_lp_q4");
+}
+
+/// remove-both: an ordinary text-only rollback is unchanged.
+#[tokio::test]
+async fn remove_both_normal_rollback_unchanged() {
+    let (_disk, mut actor, _items, _base) = n15w_session().await;
+    actor.push_user_message(ConversationItem::user("remove-both plain prompt"));
+    let prompt_len = actor.state.conversation.len();
+    remove_both_arm(&mut actor, vec![ConversationItem::assistant("plain answer")], "plain");
+    assert!(actor.reconcile_unsettled_primary_commits().await);
+    assert_eq!(actor.state.conversation.len(), prompt_len);
+    assert!(matches!(actor.state.conversation.last(), Some(ConversationItem::User(_))));
+    assert!(actor.state.native.unsettled_primary_commits.is_empty());
+}
+
+/// remove-both helper: push a rejected slice, arm an unsettled entry for it, return the slice start.
+fn remove_both_arm(actor: &mut ChatStateActor, slice: Vec<ConversationItem>, tag: &str) -> usize {
+    use crate::persistence::native::{UnsettledPrimaryCommit, history_boundary};
+    let start = actor.state.conversation.len();
+    for item in slice {
+        actor.push_message(item);
+    }
+    let digests = actor.state.conversation[start..]
+        .iter()
+        .map(|item| history_boundary(std::slice::from_ref(item)).unwrap().digest)
+        .collect();
+    actor
+        .state
+        .native
+        .unsettled_primary_commits
+        .push(UnsettledPrimaryCommit {
+            request: format!("remove-both-never-recorded-{tag}"),
+            lease: u64::MAX,
+            attempt: 1,
+            history_start: u64::try_from(start).unwrap(),
+            ordinary_digests: digests,
+            tool_call_ids: Vec::new(),
+            append_seq_at_build: actor.state.native.append_seq,
+        });
+    start
+}
+
+fn remove_both_discovery(raw: serde_json::Value) -> ConversationItem {
+    ConversationItem::Discovery {
+        item: xai_grok_sampling_types::conversation::tool_search::ToolSearchItem::from_wire(raw)
+            .unwrap(),
+    }
+}
+
+fn remove_both_boundary(actor: &ChatStateActor) -> usize {
+    usize::try_from(actor.state.native.checkpoint.as_ref().unwrap().record.history_boundary.items)
+        .unwrap()
+}
+
+/// Moves the committed boundary to items, standing in for a landed primary commit.
+fn remove_both_commit_to(actor: &mut ChatStateActor, items: usize) {
+    std::sync::Arc::make_mut(actor.state.native.checkpoint.as_mut().unwrap())
+        .record
+        .history_boundary
+        .items = u64::try_from(items).unwrap();
+}
+
+fn remove_both_server_ids(conv: &[ConversationItem], id: &str) -> Vec<usize> {
+    conv.iter()
+        .enumerate()
+        .filter(|(_, item)| {
+            matches!(item, ConversationItem::Discovery { item } if item.call_id() == Some(id))
+        })
+        .map(|(idx, _)| idx)
+        .collect()
+}
