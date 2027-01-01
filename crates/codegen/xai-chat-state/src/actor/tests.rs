@@ -35524,14 +35524,15 @@ async fn reconcile_rollback_removes_server_discovery_call_outside_slice() {
     rc_no_orphan_discovery(&actor);
 }
 
-/// apex r3 test 3: the partner is view-linked (protected). Nothing is removed for the entry; under
-/// DropEntry it leaves the set and the reconcile still returns true.
+/// remove-both skip: the slice holds a server call whose result is protected (view-linked), so
+/// removing the call alone would orphan that result. The entry is skipped (DropEntry): the
+/// reconcile still returns true, nothing is removed, and the entry leaves the set.
 #[tokio::test]
 async fn reconcile_rollback_defers_when_partner_protected() {
     let (_disk, mut actor, _items, _base) = n15w_session().await;
-    let partner = actor.state.conversation.len();
-    actor.push_message(rc_server_call("srvtoolu_rc_prot"));
     let s = actor.state.conversation.len();
+    actor.push_message(rc_server_call("srvtoolu_rc_prot"));
+    let partner = actor.state.conversation.len();
     actor.push_message(rc_server_result("srvtoolu_rc_prot"));
     let entry = rc_entry(&actor, "rc-protected", s, 1);
     actor.state.native.unsettled_primary_commits.push(entry);
@@ -35558,31 +35559,59 @@ async fn reconcile_rollback_defers_when_partner_protected() {
     );
 }
 
-/// The committed-boundary arm of the same rule: a partner below the committed boundary defers
-/// the entry.
+/// Narrowed remove-both (ported from the fleet hotfix 5429d4779): a request that closes a
+/// live-pending server call committed by the previous request, then loses its commit, rolls its
+/// result back alone. The committed call stays live-pending, the entry settles, and no skip is
+/// taken (a skip would panic here in debug).
 #[tokio::test]
-async fn reconcile_rollback_defers_when_partner_committed() {
+async fn remove_both_committed_call_keeps_call_and_removes_result() {
     let (_disk, mut actor, _items, _base) = n15w_session().await;
-    let partner = actor.state.conversation.len();
+    let call = actor.state.conversation.len();
     actor.push_message(rc_server_call("srvtoolu_rc_comm"));
     let s = actor.state.conversation.len();
     actor.push_message(rc_server_result("srvtoolu_rc_comm"));
-    let entry = rc_entry(&actor, "rc-committed", s, 1);
+    actor.push_message(ConversationItem::assistant("rc closing answer"));
+    let entry = rc_entry(&actor, "rc-committed", s, 2);
     actor.state.native.unsettled_primary_commits.push(entry);
     let mut checkpoint = (**actor.state.native.checkpoint.as_ref().unwrap()).clone();
-    checkpoint.record.history_boundary.items = u64::try_from(partner + 1).unwrap();
+    checkpoint.record.history_boundary.items = u64::try_from(call + 1).unwrap();
     actor.state.native.checkpoint = Some(std::sync::Arc::new(checkpoint));
-    let before = rc_jsonl(&actor.state.conversation);
-    let _expected = RcSkipExpected::new();
-    assert!(
-        actor.reconcile_unsettled_primary_commits().await,
-        "a skipped entry never makes the reconcile return false"
+    let kept = rc_jsonl(&actor.state.conversation[..s]);
+    assert!(actor.reconcile_unsettled_primary_commits().await);
+    assert_eq!(
+        rc_jsonl(&actor.state.conversation),
+        kept,
+        "only the slice is removed; the committed call stays live-pending"
     );
-    assert_eq!(rc_jsonl(&actor.state.conversation), before, "nothing is removed");
-    assert!(
-        actor.state.native.unsettled_primary_commits.is_empty(),
-        "DropEntry: the skipped entry does not stay in the set"
-    );
+    assert!(rc_contains(&actor, &rc_server_call("srvtoolu_rc_comm")));
+    assert!(actor.state.native.unsettled_primary_commits.is_empty());
+}
+
+/// The protected arm of the narrowing: a view-linked live-pending call keeps, its closing result
+/// in the slice is rolled back alone, and the entry settles without a skip.
+#[tokio::test]
+async fn reconcile_rollback_removes_result_alone_when_call_protected() {
+    let (_disk, mut actor, _items, _base) = n15w_session().await;
+    let call = actor.state.conversation.len();
+    actor.push_message(rc_server_call("srvtoolu_rc_pcall"));
+    let s = actor.state.conversation.len();
+    actor.push_message(rc_server_result("srvtoolu_rc_pcall"));
+    let entry = rc_entry(&actor, "rc-pcall", s, 1);
+    actor.state.native.unsettled_primary_commits.push(entry);
+    let mut checkpoint = (**actor.state.native.checkpoint.as_ref().unwrap()).clone();
+    let mut link = checkpoint
+        .active
+        .view_links
+        .first()
+        .cloned()
+        .expect("setup: the checkpoint has a view link to copy");
+    link.view_item = Some(u64::try_from(call).unwrap());
+    checkpoint.active.view_links.push(link);
+    actor.state.native.checkpoint = Some(std::sync::Arc::new(checkpoint));
+    let kept = rc_jsonl(&actor.state.conversation[..s]);
+    assert!(actor.reconcile_unsettled_primary_commits().await);
+    assert_eq!(rc_jsonl(&actor.state.conversation), kept, "the result leaves alone");
+    assert!(actor.state.native.unsettled_primary_commits.is_empty());
 }
 
 /// apex r3 test 4: a Call and its Output from the same response are one slice and go together.
@@ -35682,15 +35711,15 @@ impl Drop for RcSkipExpected {
     }
 }
 
-/// harness-lead skip policy: a skipped entry (protected partner) does not make the reconcile
-/// return false and does not stay in the set, while another entry in the same pass still rolls
-/// back.
+/// harness-lead skip policy: a skipped entry (a Call whose Output is protected) does not make the
+/// reconcile return false and does not stay in the set, while another entry in the same pass still
+/// rolls back.
 #[tokio::test]
 async fn reconcile_skipped_entry_drops_and_does_not_return_false() {
     let (_disk, mut actor, _items, _base) = n15w_session().await;
-    let partner = actor.state.conversation.len();
-    actor.push_message(rc_server_call("srvtoolu_rc_skipdrop"));
     let skipped_at = actor.state.conversation.len();
+    actor.push_message(rc_server_call("srvtoolu_rc_skipdrop"));
+    let partner = actor.state.conversation.len();
     actor.push_message(rc_server_result("srvtoolu_rc_skipdrop"));
     let skipped = rc_entry(&actor, "rc-skip-drop", skipped_at, 1);
     actor.push_message(ConversationItem::assistant("other rejected slice"));
@@ -35698,9 +35727,7 @@ async fn reconcile_skipped_entry_drops_and_does_not_return_false() {
     let other = rc_entry(&actor, "rc-skip-other", other_at, 1);
     actor.state.native.unsettled_primary_commits.push(skipped);
     actor.state.native.unsettled_primary_commits.push(other);
-    let mut checkpoint = (**actor.state.native.checkpoint.as_ref().unwrap()).clone();
-    checkpoint.record.history_boundary.items = u64::try_from(partner + 1).unwrap();
-    actor.state.native.checkpoint = Some(std::sync::Arc::new(checkpoint));
+    rc_protect(&mut actor, partner);
     let _expected = RcSkipExpected::new();
     assert!(actor.reconcile_unsettled_primary_commits().await);
     assert!(actor.state.native.unsettled_primary_commits.is_empty());
@@ -35712,22 +35739,34 @@ async fn reconcile_skipped_entry_drops_and_does_not_return_false() {
     );
 }
 
-/// The skip branch is unreachable under the gates, so it asserts in debug builds.
+/// The skip branch asserts in debug builds.
 #[cfg(debug_assertions)]
 #[tokio::test]
 #[should_panic(expected = "rollback skipped an entry")]
 async fn reconcile_partner_skip_asserts_in_debug() {
     let (_disk, mut actor, _items, _base) = n15w_session().await;
-    let partner = actor.state.conversation.len();
-    actor.push_message(rc_server_call("srvtoolu_rc_skipassert"));
     let s = actor.state.conversation.len();
+    actor.push_message(rc_server_call("srvtoolu_rc_skipassert"));
+    let partner = actor.state.conversation.len();
     actor.push_message(rc_server_result("srvtoolu_rc_skipassert"));
     let entry = rc_entry(&actor, "rc-skip-assert", s, 1);
     actor.state.native.unsettled_primary_commits.push(entry);
-    let mut checkpoint = (**actor.state.native.checkpoint.as_ref().unwrap()).clone();
-    checkpoint.record.history_boundary.items = u64::try_from(partner + 1).unwrap();
-    actor.state.native.checkpoint = Some(std::sync::Arc::new(checkpoint));
+    rc_protect(&mut actor, partner);
     let _ = actor.reconcile_unsettled_primary_commits().await;
+}
+
+/// View-links conversation[idx] in the checkpoint, making it protected for the rollback.
+fn rc_protect(actor: &mut ChatStateActor, idx: usize) {
+    let mut checkpoint = (**actor.state.native.checkpoint.as_ref().unwrap()).clone();
+    let mut link = checkpoint
+        .active
+        .view_links
+        .first()
+        .cloned()
+        .expect("setup: the checkpoint has a view link to copy");
+    link.view_item = Some(u64::try_from(idx).unwrap());
+    checkpoint.active.view_links.push(link);
+    actor.state.native.checkpoint = Some(std::sync::Arc::new(checkpoint));
 }
 
 /// formal xcheck point 3: the boot/reload rollback (reconcile_rejected_primary_slices_from_disk)
@@ -35815,7 +35854,8 @@ fn rc_tail_without_repairs(actor: &ChatStateActor, n: usize) -> Vec<String> {
 
 /// discovery_partners_outside (both rollback paths): a half's partner outside the slice is found
 /// in both directions, a pair inside the slice needs none, a reused call_id in another response
-/// is not a partner, and a protected or committed partner is an Err.
+/// is not a partner, a Call whose Output is protected or committed is an Err, and an Output whose
+/// Call is protected or committed needs no partner (the Call stays live-pending).
 #[test]
 fn rollback_discovery_partners_outside_pairs_by_half_and_call_id() {
     use std::collections::BTreeSet;
@@ -35834,6 +35874,12 @@ fn rollback_discovery_partners_outside_pairs_by_half_and_call_id() {
     assert_eq!(p(&conv, 4..5, &none, 0), Ok(vec![2]), "Output inside, its Call outside (not 0)");
     assert_eq!(p(&conv, 5..7, &none, 0), Ok(vec![]), "a pair inside needs no partner");
     assert_eq!(p(&conv, 0..2, &none, 0), Ok(vec![]), "the reused id's later pair is not a partner");
-    assert_eq!(p(&conv, 4..5, &BTreeSet::from([2]), 0), Err(()), "protected partner");
-    assert_eq!(p(&conv, 4..5, &none, 3), Err(()), "committed partner");
+    assert_eq!(p(&conv, 2..3, &BTreeSet::from([4]), 0), Err(()), "a Call whose Output is protected");
+    assert_eq!(p(&conv, 2..3, &none, 5), Err(()), "a Call whose Output is committed");
+    assert_eq!(
+        p(&conv, 4..5, &BTreeSet::from([2]), 0),
+        Ok(vec![]),
+        "an Output whose Call is protected leaves alone; the Call stays live-pending"
+    );
+    assert_eq!(p(&conv, 4..5, &none, 3), Ok(vec![]), "an Output whose Call is committed leaves alone");
 }

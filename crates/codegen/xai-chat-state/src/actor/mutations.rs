@@ -5574,8 +5574,11 @@ fn note_partner_skip(site: &str, request: &str) {
 /// outside slice, in both directions. A Call's partner is the first Output with its call_id after
 /// it (before any later Call reusing the id); an Output's partner is the nearest Call with its
 /// call_id before it, when no other Output answers that Call first. Reused call_ids in other
-/// responses are therefore never taken. Err when a partner is protected (view-linked or
-/// ledgered) or below committed_boundary.
+/// responses are therefore never taken. A protected (view-linked or ledgered) or committed
+/// (below committed_boundary) partner is never removed: Err when it is the Output of a Call in
+/// slice, since removing the Call alone would orphan it; no partner when it is the Call of a
+/// server Output in slice, since the Output leaves alone and the Call stays live-pending (fleet
+/// 5429d4779). Any other committed partner is an Err.
 fn discovery_partners_outside(
     conversation: &[ConversationItem],
     slice: std::ops::Range<usize>,
@@ -5592,6 +5595,16 @@ fn discovery_partners_outside(
             K::Output | K::ToolSearchToolResult | K::InteractionsOutput => false,
         };
         Some((is_call, item.call_id()?))
+    };
+    let is_server_output = |idx: usize| -> bool {
+        let Some(ConversationItem::Discovery { item }) = conversation.get(idx) else {
+            return false;
+        };
+        match item.kind() {
+            K::ToolSearchToolResult => true,
+            K::Output => item.is_server_executed(),
+            _ => false,
+        }
     };
     let mut partners = Vec::new();
     for idx in slice.clone() {
@@ -5629,7 +5642,14 @@ fn discovery_partners_outside(
             continue;
         }
         if protected.contains(&partner) || partner < committed_boundary {
-            return Err(());
+            if is_call || !is_server_output(idx) {
+                // Removing the Call alone would orphan its committed Output.
+                return Err(());
+            }
+            // The server Output closes a committed live-pending server call (its request lost
+            // its commit). The Output leaves alone; the committed Call stays live-pending, which
+            // the Selected projection keeps by design (fleet 5429d4779).
+            continue;
         }
         partners.push(partner);
     }
