@@ -2261,6 +2261,12 @@ fn finding2_live_pending_closing_request_lost_commit_ack_never_landed_preserves_
                         "turn 2 after live-pending closing commit loss ok",
                     ),
                 );
+                server.enqueue_response(
+                    "/v1/messages",
+                    super::length_salvage_tests::messages_stop_sse(
+                        "turn 3 after live-pending closing commit loss ok",
+                    ),
+                );
 
                 let directory = tempfile::tempdir().unwrap();
                 let config = xai_grok_sampler::SamplerConfig {
@@ -2592,6 +2598,36 @@ fn finding2_live_pending_closing_request_lost_commit_ack_never_landed_preserves_
                 assert_eq!(
                     checkpoint.ledger.lifecycle.groups.get(&group.key),
                     Some(&group.state)
+                );
+
+                // formal B1 (lab 469e5b6): the session must not wedge on a later Selected
+                // request either. Shape E (the same exchange re-closing S after the Rejected
+                // closer) is not reachable here: the turn refuses on the Rejected primary and
+                // every later request is a fresh prompt, so S is dropped from the wire and no
+                // server can re-close it. The re-close projection is pinned in chat-state
+                // (native_rejected_closer_reclose_then_selected_projection_accepts).
+                let turn3 = run_native_history_prompt(
+                    &actor,
+                    "third selected turn after live-pending closing loss",
+                    "finding2-lp-turn-3",
+                )
+                .await;
+                assert!(
+                    turn3.is_ok(),
+                    "Turn 3 Selected prompt must succeed: code={} msg={}",
+                    catalog_error_field(&turn3, "code"),
+                    catalog_error_field(&turn3, "message")
+                );
+                let requests: Vec<_> = server
+                    .requests()
+                    .into_iter()
+                    .filter(|r| r.path == "/v1/messages")
+                    .collect();
+                assert_eq!(requests.len(), 4, "expected req1, req2, turn 2 and turn 3 reqs");
+                let turn3_body = serde_json::to_string(&requests[3].body).unwrap();
+                assert!(
+                    !turn3_body.contains(REQ2_CALL_ID),
+                    "Turn 3 wire request must not contain rolled-back REQ2_CALL_ID: {turn3_body}"
                 );
 
                 for task in tasks {
