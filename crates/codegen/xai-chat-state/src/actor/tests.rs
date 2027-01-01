@@ -28960,6 +28960,7 @@ async fn fleet_finding2_reused_tool_call_id_unanswered_rejected_slice_rolls_back
                     history_start: 0,
                     ordinary_digests: Vec::new(),
                     tool_call_ids: Vec::new(),
+                    append_seq_at_build: actor.state.native.append_seq,
                 });
             }
             assert_eq!(
@@ -35221,3 +35222,618 @@ async fn fleet_finding2_reused_tool_call_id_unanswered_rejected_slice_rolls_back
         );
         worker.abort();
     }
+
+
+// ── np port of the late-write recovery: reconcile x M2 answer window (formal
+// HANDOFF-formal-reconcile-order.md, apex HANDOFF-apex-reconcile-window.md r2/r3) ──
+
+fn rc_digest(item: &ConversationItem) -> String {
+    crate::persistence::native::history_boundary(std::slice::from_ref(item))
+        .unwrap()
+        .digest
+}
+
+/// A rejected (never recorded) primary entry whose slice is conversation[start..start+len].
+fn rc_entry(
+    actor: &ChatStateActor,
+    request: &str,
+    start: usize,
+    len: usize,
+) -> crate::persistence::native::UnsettledPrimaryCommit {
+    crate::persistence::native::UnsettledPrimaryCommit {
+        request: request.into(),
+        lease: u64::MAX,
+        attempt: 1,
+        history_start: u64::try_from(start).unwrap(),
+        ordinary_digests: actor.state.conversation[start..start + len]
+            .iter()
+            .map(rc_digest)
+            .collect(),
+        tool_call_ids: Vec::new(),
+        append_seq_at_build: actor.state.native.append_seq,
+    }
+}
+
+fn rc_server_call(id: &str) -> ConversationItem {
+    ConversationItem::Discovery {
+        item: xai_grok_sampling_types::tool_search::ToolSearchItem::from_wire(serde_json::json!({
+            "type":"server_tool_use","id":id,"name":"tool_search_tool_regex","input":{"query":"account"}
+        }))
+        .unwrap(),
+    }
+}
+
+fn rc_server_result(id: &str) -> ConversationItem {
+    ConversationItem::Discovery {
+        item: xai_grok_sampling_types::tool_search::ToolSearchItem::from_wire(serde_json::json!({
+            "type":"tool_search_tool_result","tool_use_id":id,
+            "content":{"type":"tool_search_tool_search_result","tool_references":[]}
+        }))
+        .unwrap(),
+    }
+}
+
+fn rc_client_call(id: &str) -> ConversationItem {
+    ConversationItem::Discovery {
+        item: xai_grok_sampling_types::tool_search::ToolSearchItem::client_call(
+            id,
+            serde_json::json!({"query":"lookup_shipping_eta","max_results":5}),
+        ),
+    }
+}
+
+fn rc_client_output(id: &str) -> ConversationItem {
+    ConversationItem::Discovery {
+        item: xai_grok_sampling_types::tool_search::ToolSearchItem::client_answer(id, Vec::new()),
+    }
+}
+
+fn rc_jsonl(items: &[ConversationItem]) -> Vec<String> {
+    items
+        .iter()
+        .map(|item| serde_json::to_string(item).unwrap())
+        .collect()
+}
+
+fn rc_contains(actor: &ChatStateActor, item: &ConversationItem) -> bool {
+    let want = serde_json::to_string(item).unwrap();
+    rc_jsonl(&actor.state.conversation).contains(&want)
+}
+
+fn rc_no_orphan_discovery(actor: &ChatStateActor) {
+    let unpaired = xai_grok_sampling_types::conversation::tool_search::unpaired_discovery_indices(
+        &actor.state.conversation,
+    );
+    assert!(
+        unpaired.is_empty(),
+        "the rollback left an unpaired Discovery item at {unpaired:?}: {:?}",
+        actor.state.conversation
+    );
+}
+
+/// apex r2 test 1: a rejected leftover entry never takes an M2 client Call/Output pair, with the
+/// answer window open (the settle path calls the reconcile mid-window) and with it closed (a
+/// quiet-site user push).
+#[tokio::test]
+async fn reconcile_never_removes_client_discovery_pair() {
+    let (_disk, mut actor, _items, _base) = n15w_session().await;
+    actor.push_message(ConversationItem::assistant("rejected answer one"));
+    let s1 = actor.state.conversation.len() - 1;
+    let entry = rc_entry(&actor, "rc-client-pair-1", s1, 1);
+    actor.state.native.unsettled_primary_commits.push(entry);
+    let call = rc_client_call("toolu_rc_pair");
+    actor
+        .handle_command(crate::commands::ChatStateCommand::PushUnreportedModelOutput {
+            item: call.clone(),
+        })
+        .await;
+    assert!(actor.state.answer_window.contains("toolu_rc_pair"), "setup: the window is open");
+    assert!(actor.reconcile_unsettled_primary_commits().await);
+    assert!(!rc_contains(&actor, &ConversationItem::assistant("rejected answer one")), "S removed");
+    assert!(rc_contains(&actor, &call), "the open Call survives the mid-window rollback");
+    let output = rc_client_output("toolu_rc_pair");
+    actor
+        .handle_command(crate::commands::ChatStateCommand::PushUnreportedModelOutput {
+            item: output.clone(),
+        })
+        .await;
+    assert!(actor.state.answer_window.is_empty(), "setup: the window closed");
+    actor.push_message(ConversationItem::assistant("rejected answer two"));
+    let s2 = actor.state.conversation.len() - 1;
+    let entry = rc_entry(&actor, "rc-client-pair-2", s2, 1);
+    actor.state.native.unsettled_primary_commits.push(entry);
+    actor
+        .handle_command(crate::commands::ChatStateCommand::PushUserMessage {
+            item: ConversationItem::user("next prompt"),
+        })
+        .await;
+    assert!(!rc_contains(&actor, &ConversationItem::assistant("rejected answer two")), "S2 removed");
+    assert!(rc_contains(&actor, &call) && rc_contains(&actor, &output), "the M2 pair is kept");
+    assert!(actor.state.native.unsettled_primary_commits.is_empty());
+    rc_no_orphan_discovery(&actor);
+}
+
+/// apex r2 test 2, under the cleared order (reconcile at flush): with C committed and the window
+/// open, a user push defers and does NOT reconcile; when O lands the FIFO flush reconciles first
+/// (S removed), then replays U after O. C10 and AnswerNotLost hold.
+#[tokio::test]
+async fn reconcile_before_defer_with_window_open_keeps_answer() {
+    let (_disk, mut actor, _items, _base) = n15w_session().await;
+    actor.push_message(ConversationItem::assistant("rejected slice"));
+    let s = actor.state.conversation.len() - 1;
+    let entry = rc_entry(&actor, "rc-defer", s, 1);
+    actor.state.native.unsettled_primary_commits.push(entry);
+    let call = rc_client_call("toolu_rc_defer");
+    actor
+        .handle_command(crate::commands::ChatStateCommand::PushUnreportedModelOutput {
+            item: call.clone(),
+        })
+        .await;
+    actor
+        .handle_command(crate::commands::ChatStateCommand::PushUserMessage {
+            item: ConversationItem::user("deferred prompt"),
+        })
+        .await;
+    assert_eq!(actor.state.deferred_pushes.len(), 1, "the push deferred");
+    assert!(
+        rc_contains(&actor, &ConversationItem::assistant("rejected slice")),
+        "no reconcile runs mid-window"
+    );
+    assert_eq!(actor.state.native.unsettled_primary_commits.len(), 1);
+    let output = rc_client_output("toolu_rc_defer");
+    actor
+        .handle_command(crate::commands::ChatStateCommand::PushUnreportedModelOutput {
+            item: output.clone(),
+        })
+        .await;
+    assert!(actor.state.deferred_pushes.is_empty(), "the FIFO flushed");
+    assert!(!rc_contains(&actor, &ConversationItem::assistant("rejected slice")), "S removed at flush");
+    assert_eq!(
+        rc_tail_without_repairs(&actor, 3),
+        rc_jsonl(&[call, output, ConversationItem::user("deferred prompt")]),
+        "C, O, then the deferred U (integrity repairs of older calls aside)"
+    );
+    rc_no_orphan_discovery(&actor);
+}
+
+/// apex r2 test 3: an entry armed while a push waits is reconciled by the flush once O lands; C
+/// and O stay adjacent.
+#[tokio::test]
+async fn reconcile_at_flush_after_output_keeps_pair() {
+    let (_disk, mut actor, _items, _base) = n15w_session().await;
+    actor.push_message(ConversationItem::assistant("late rejected slice"));
+    let s = actor.state.conversation.len() - 1;
+    let call = rc_client_call("toolu_rc_flush");
+    actor
+        .handle_command(crate::commands::ChatStateCommand::PushUnreportedModelOutput {
+            item: call.clone(),
+        })
+        .await;
+    actor
+        .handle_command(crate::commands::ChatStateCommand::PushUserMessage {
+            item: ConversationItem::user("waiting prompt"),
+        })
+        .await;
+    assert_eq!(actor.state.deferred_pushes.len(), 1, "setup: the push waits");
+    // Armed while the push waits: the slice predates the open Call.
+    let mut entry = rc_entry(&actor, "rc-flush", s, 1);
+    entry.append_seq_at_build = entry.append_seq_at_build.wrapping_sub(1);
+    actor.state.native.unsettled_primary_commits.push(entry);
+    let output = rc_client_output("toolu_rc_flush");
+    actor
+        .handle_command(crate::commands::ChatStateCommand::PushUnreportedModelOutput {
+            item: output.clone(),
+        })
+        .await;
+    assert!(!rc_contains(&actor, &ConversationItem::assistant("late rejected slice")), "S removed");
+    assert_eq!(
+        rc_tail_without_repairs(&actor, 3),
+        rc_jsonl(&[call, output, ConversationItem::user("waiting prompt")])
+    );
+    assert!(actor.state.native.unsettled_primary_commits.is_empty());
+    rc_no_orphan_discovery(&actor);
+}
+
+/// apex r2 test 4: on settling storage an IntegrityRepair rollback is a queued intent; an item
+/// appended between the queue and the settle is kept (the intent replays memory past its base).
+#[tokio::test]
+async fn reconcile_settle_keeps_tail_appended_after_intent() {
+    use super::mutations::HistoryRewrite;
+    let (_disk, mut actor, _items, _base) = n15w_session().await;
+    actor.push_message(ConversationItem::assistant("queued rollback slice"));
+    let s = actor.state.conversation.len() - 1;
+    assert!(actor.rewrites_settle(), "setup: settling storage");
+    let _ = actor.rewrite_history(HistoryRewrite::IntegrityRepair, |conversation| {
+        conversation.remove(s);
+        1usize
+    });
+    assert!(actor.state.native.pending_rewrite.is_some(), "setup: the rollback is a queued intent");
+    let tail = ConversationItem::assistant("answer appended after the intent");
+    actor.push_message(tail.clone());
+    assert!(actor.settle_native_rewrite().await, "the intent settles");
+    assert!(!rc_contains(&actor, &ConversationItem::assistant("queued rollback slice")));
+    assert_eq!(
+        rc_jsonl(actor.state.conversation.last().into_iter().cloned().collect::<Vec<_>>().as_slice()),
+        rc_jsonl(&[tail]),
+        "the tail appended after the intent survives the settle"
+    );
+}
+
+/// apex-harness fallback finding (ported from the fleet hotfix): when a rejected primary's
+/// recorded history_start is stale, the latest-match fallback must not pick a content-identical
+/// text-only Assistant appended by the live turn; it rolls back the rejected attempt's own slice.
+#[tokio::test]
+async fn reconcile_fallback_does_not_match_live_turn() {
+    let (_disk, mut actor, _items, _base) = n15w_session().await;
+    actor.push_user_message(ConversationItem::user("rejected turn prompt"));
+    let slice_at = actor.state.conversation.len();
+    actor.push_message(ConversationItem::assistant("Done."));
+    let mut entry = rc_entry(&actor, "apex-fallback-never-recorded", slice_at, 1);
+    // A stale recorded start: the preferred match misses and the fallback search runs.
+    entry.history_start = u64::try_from(slice_at + 1).unwrap();
+    actor.state.native.unsettled_primary_commits.push(entry);
+    actor.push_user_message(ConversationItem::user("live turn prompt"));
+    actor.push_message(ConversationItem::assistant("Done."));
+    let live_len = actor.state.conversation.len();
+    assert!(actor.reconcile_unsettled_primary_commits().await);
+    let conv = actor.state.conversation.clone();
+    assert_eq!(conv.len(), live_len - 1, "exactly one item is rolled back: {conv:?}");
+    assert!(
+        matches!(conv.last(), Some(ConversationItem::Assistant(_))),
+        "the live turn's answer survives at the tail: {conv:?}"
+    );
+    assert!(
+        matches!(&conv[slice_at], ConversationItem::User(_)),
+        "the rejected attempt's own slice is the one rolled back: {conv:?}"
+    );
+}
+
+/// apex r3 test 1 / formal RMOUT: the slice holds a server Call; its Output sits outside the
+/// slice. Both go, and no orphan Discovery remains.
+#[tokio::test]
+async fn reconcile_rollback_removes_server_discovery_output_outside_slice() {
+    let (_disk, mut actor, _items, _base) = n15w_session().await;
+    actor.push_message(ConversationItem::assistant("before"));
+    let s = actor.state.conversation.len();
+    actor.push_message(rc_server_call("srvtoolu_rc_out"));
+    let entry = rc_entry(&actor, "rc-server-out", s, 1);
+    actor.state.native.unsettled_primary_commits.push(entry);
+    actor.push_message(ConversationItem::assistant("between"));
+    actor.push_message(rc_server_result("srvtoolu_rc_out"));
+    assert!(actor.reconcile_unsettled_primary_commits().await);
+    assert!(!rc_contains(&actor, &rc_server_call("srvtoolu_rc_out")));
+    assert!(!rc_contains(&actor, &rc_server_result("srvtoolu_rc_out")), "the partner Output went too");
+    assert!(rc_contains(&actor, &ConversationItem::assistant("between")));
+    rc_no_orphan_discovery(&actor);
+}
+
+/// apex r3 test 2: the reverse, the slice holds the Output and the Call sits before it.
+#[tokio::test]
+async fn reconcile_rollback_removes_server_discovery_call_outside_slice() {
+    let (_disk, mut actor, _items, _base) = n15w_session().await;
+    actor.push_message(rc_server_call("srvtoolu_rc_in"));
+    actor.push_message(ConversationItem::assistant("between"));
+    let s = actor.state.conversation.len();
+    actor.push_message(rc_server_result("srvtoolu_rc_in"));
+    let entry = rc_entry(&actor, "rc-server-in", s, 1);
+    actor.state.native.unsettled_primary_commits.push(entry);
+    assert!(actor.reconcile_unsettled_primary_commits().await);
+    assert!(!rc_contains(&actor, &rc_server_result("srvtoolu_rc_in")));
+    assert!(!rc_contains(&actor, &rc_server_call("srvtoolu_rc_in")), "the partner Call went too");
+    assert!(rc_contains(&actor, &ConversationItem::assistant("between")));
+    rc_no_orphan_discovery(&actor);
+}
+
+/// apex r3 test 3: the partner is view-linked (protected). Nothing is removed for the entry; under
+/// PartnerSkipPolicy::DropEntry it leaves the set and the reconcile still returns true.
+#[tokio::test]
+async fn reconcile_rollback_defers_when_partner_protected() {
+    let (_disk, mut actor, _items, _base) = n15w_session().await;
+    let partner = actor.state.conversation.len();
+    actor.push_message(rc_server_call("srvtoolu_rc_prot"));
+    let s = actor.state.conversation.len();
+    actor.push_message(rc_server_result("srvtoolu_rc_prot"));
+    let entry = rc_entry(&actor, "rc-protected", s, 1);
+    actor.state.native.unsettled_primary_commits.push(entry);
+    let mut checkpoint = (**actor.state.native.checkpoint.as_ref().unwrap()).clone();
+    let mut link = checkpoint
+        .active
+        .view_links
+        .first()
+        .cloned()
+        .expect("setup: the checkpoint has a view link to copy");
+    link.view_item = Some(u64::try_from(partner).unwrap());
+    checkpoint.active.view_links.push(link);
+    actor.state.native.checkpoint = Some(std::sync::Arc::new(checkpoint));
+    let before = rc_jsonl(&actor.state.conversation);
+    let _expected = RcSkipExpected::new();
+    assert!(
+        actor.reconcile_unsettled_primary_commits().await,
+        "a skipped entry never makes the reconcile return false"
+    );
+    assert_eq!(rc_jsonl(&actor.state.conversation), before, "nothing is removed");
+    assert!(
+        actor.state.native.unsettled_primary_commits.is_empty(),
+        "DropEntry: the skipped entry does not stay in the set"
+    );
+}
+
+/// The committed-boundary arm of the same rule: a partner below the committed boundary defers
+/// the entry.
+#[tokio::test]
+async fn reconcile_rollback_defers_when_partner_committed() {
+    let (_disk, mut actor, _items, _base) = n15w_session().await;
+    let partner = actor.state.conversation.len();
+    actor.push_message(rc_server_call("srvtoolu_rc_comm"));
+    let s = actor.state.conversation.len();
+    actor.push_message(rc_server_result("srvtoolu_rc_comm"));
+    let entry = rc_entry(&actor, "rc-committed", s, 1);
+    actor.state.native.unsettled_primary_commits.push(entry);
+    let mut checkpoint = (**actor.state.native.checkpoint.as_ref().unwrap()).clone();
+    checkpoint.record.history_boundary.items = u64::try_from(partner + 1).unwrap();
+    actor.state.native.checkpoint = Some(std::sync::Arc::new(checkpoint));
+    let before = rc_jsonl(&actor.state.conversation);
+    let _expected = RcSkipExpected::new();
+    assert!(
+        actor.reconcile_unsettled_primary_commits().await,
+        "a skipped entry never makes the reconcile return false"
+    );
+    assert_eq!(rc_jsonl(&actor.state.conversation), before, "nothing is removed");
+    assert!(
+        actor.state.native.unsettled_primary_commits.is_empty(),
+        "DropEntry: the skipped entry does not stay in the set"
+    );
+}
+
+/// apex r3 test 4: a Call and its Output from the same response are one slice and go together.
+#[tokio::test]
+async fn reconcile_rollback_same_response_pair_removed_together() {
+    let (_disk, mut actor, _items, _base) = n15w_session().await;
+    actor.push_message(ConversationItem::assistant("kept before"));
+    let s = actor.state.conversation.len();
+    actor.push_message(rc_server_call("srvtoolu_rc_same"));
+    actor.push_message(rc_server_result("srvtoolu_rc_same"));
+    let entry = rc_entry(&actor, "rc-same", s, 2);
+    actor.state.native.unsettled_primary_commits.push(entry);
+    let len = actor.state.conversation.len();
+    assert!(actor.reconcile_unsettled_primary_commits().await);
+    assert_eq!(actor.state.conversation.len(), len - 2, "exactly the pair is removed");
+    assert!(rc_contains(&actor, &ConversationItem::assistant("kept before")));
+    rc_no_orphan_discovery(&actor);
+}
+
+/// apex r3 test 5 (debug only): a client-executed Discovery item in the removal set trips the
+/// assert instead of being skipped silently.
+#[cfg(debug_assertions)]
+#[tokio::test]
+#[should_panic(expected = "unsettled primary rollback must never remove a client-executed Discovery item")]
+async fn reconcile_asserts_no_client_discovery_in_removal() {
+    let (_disk, mut actor, _items, _base) = n15w_session().await;
+    let s = actor.state.conversation.len();
+    actor.state.conversation.push(rc_client_call("toolu_rc_assert"));
+    actor.state.conversation.push(rc_client_output("toolu_rc_assert"));
+    let entry = rc_entry(&actor, "rc-assert", s, 2);
+    actor.state.native.unsettled_primary_commits.push(entry);
+    let _ = actor.reconcile_unsettled_primary_commits().await;
+}
+
+/// formal NoOrphanOut (X_rb_EL 21817/9648/14): the settle fails, a zero-hit Output is written for
+/// the rejected Call, and the next quiet-site reconcile rolls the Call back. The zero-hit Output
+/// goes with it; no orphan is left.
+#[tokio::test]
+async fn reconcile_settle_err_rollback_leaves_no_orphan_zero_hit() {
+    let (_disk, mut actor, _items, _base) = n15w_session().await;
+    let s = actor.state.conversation.len();
+    actor.push_message(rc_server_call("srvtoolu_rc_zero"));
+    let entry = rc_entry(&actor, "rc-zero-hit", s, 1);
+    actor.state.native.unsettled_primary_commits.push(entry);
+    // The zero-hit placeholder lands after the rejected slice (outside it).
+    actor.push_message(rc_server_result("srvtoolu_rc_zero"));
+    actor
+        .handle_command(crate::commands::ChatStateCommand::PushUserMessage {
+            item: ConversationItem::user("after the failed settle"),
+        })
+        .await;
+    assert!(!rc_contains(&actor, &rc_server_call("srvtoolu_rc_zero")));
+    assert!(!rc_contains(&actor, &rc_server_result("srvtoolu_rc_zero")), "no orphan zero-hit");
+    assert!(actor.state.native.unsettled_primary_commits.is_empty());
+    rc_no_orphan_discovery(&actor);
+}
+
+/// Cleared order: an empty BatchAndAck fence never reconciles; a non-empty batch does.
+#[tokio::test]
+async fn reconcile_skips_empty_batch_ack_fence() {
+    let (_disk, mut actor, _items, _base) = n15w_session().await;
+    actor.push_message(ConversationItem::assistant("fence slice"));
+    let s = actor.state.conversation.len() - 1;
+    let entry = rc_entry(&actor, "rc-fence", s, 1);
+    actor.state.native.unsettled_primary_commits.push(entry);
+    let (tx, _rx) = tokio::sync::oneshot::channel();
+    actor
+        .handle_command(crate::commands::ChatStateCommand::PushUserMessagesBatchAndAck {
+            items: Vec::new(),
+            reply: tx,
+        })
+        .await;
+    assert!(rc_contains(&actor, &ConversationItem::assistant("fence slice")), "the fence did not reconcile");
+    let (tx, _rx) = tokio::sync::oneshot::channel();
+    actor
+        .handle_command(crate::commands::ChatStateCommand::PushUserMessagesBatchAndAck {
+            items: vec![ConversationItem::interjection("real batch")],
+            reply: tx,
+        })
+        .await;
+    assert!(!rc_contains(&actor, &ConversationItem::assistant("fence slice")), "a real batch reconciles");
+}
+
+/// Silences the partner-skip debug assert for one test (the skip branch is driven on purpose).
+struct RcSkipExpected;
+
+impl RcSkipExpected {
+    fn new() -> Self {
+        super::mutations::PARTNER_SKIP_EXPECTED.with(|flag| flag.set(true));
+        Self
+    }
+}
+
+impl Drop for RcSkipExpected {
+    fn drop(&mut self) {
+        super::mutations::PARTNER_SKIP_EXPECTED.with(|flag| flag.set(false));
+    }
+}
+
+/// harness-lead skip policy: a skipped entry (protected partner) does not make the reconcile
+/// return false and does not stay in the set, while another entry in the same pass still rolls
+/// back.
+#[tokio::test]
+async fn reconcile_skipped_entry_drops_and_does_not_return_false() {
+    let (_disk, mut actor, _items, _base) = n15w_session().await;
+    let partner = actor.state.conversation.len();
+    actor.push_message(rc_server_call("srvtoolu_rc_skipdrop"));
+    let skipped_at = actor.state.conversation.len();
+    actor.push_message(rc_server_result("srvtoolu_rc_skipdrop"));
+    let skipped = rc_entry(&actor, "rc-skip-drop", skipped_at, 1);
+    actor.push_message(ConversationItem::assistant("other rejected slice"));
+    let other_at = actor.state.conversation.len() - 1;
+    let other = rc_entry(&actor, "rc-skip-other", other_at, 1);
+    actor.state.native.unsettled_primary_commits.push(skipped);
+    actor.state.native.unsettled_primary_commits.push(other);
+    let mut checkpoint = (**actor.state.native.checkpoint.as_ref().unwrap()).clone();
+    checkpoint.record.history_boundary.items = u64::try_from(partner + 1).unwrap();
+    actor.state.native.checkpoint = Some(std::sync::Arc::new(checkpoint));
+    let _expected = RcSkipExpected::new();
+    assert!(actor.reconcile_unsettled_primary_commits().await);
+    assert!(actor.state.native.unsettled_primary_commits.is_empty());
+    assert!(rc_contains(&actor, &rc_server_call("srvtoolu_rc_skipdrop")));
+    assert!(rc_contains(&actor, &rc_server_result("srvtoolu_rc_skipdrop")), "the skipped pair is kept");
+    assert!(
+        !rc_contains(&actor, &ConversationItem::assistant("other rejected slice")),
+        "the other entry still rolls back"
+    );
+}
+
+/// The skip branch is unreachable under the gates, so it asserts in debug builds.
+#[cfg(debug_assertions)]
+#[tokio::test]
+#[should_panic(expected = "rollback skipped an entry")]
+async fn reconcile_partner_skip_asserts_in_debug() {
+    let (_disk, mut actor, _items, _base) = n15w_session().await;
+    let partner = actor.state.conversation.len();
+    actor.push_message(rc_server_call("srvtoolu_rc_skipassert"));
+    let s = actor.state.conversation.len();
+    actor.push_message(rc_server_result("srvtoolu_rc_skipassert"));
+    let entry = rc_entry(&actor, "rc-skip-assert", s, 1);
+    actor.state.native.unsettled_primary_commits.push(entry);
+    let mut checkpoint = (**actor.state.native.checkpoint.as_ref().unwrap()).clone();
+    checkpoint.record.history_boundary.items = u64::try_from(partner + 1).unwrap();
+    actor.state.native.checkpoint = Some(std::sync::Arc::new(checkpoint));
+    let _ = actor.reconcile_unsettled_primary_commits().await;
+}
+
+/// formal xcheck point 3: the boot/reload rollback (reconcile_rejected_primary_slices_from_disk)
+/// runs the same pair-complete partner check; a later response reusing the window's call_id is
+/// not a partner and is kept.
+#[tokio::test]
+async fn reconcile_from_disk_keeps_reused_call_id_pair_outside_window() {
+    use crate::persistence::native::NativePrimaryDecision;
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let disk = KpbDisk::default();
+    let (control, handle, token, worker) = fleet_fifo_spawn(
+        &disk,
+        crate::actor::NativeTimeouts {
+            primary_write: KPIH_SHORT_LIMIT,
+            reload_read: KPIH_SHORT_LIMIT,
+            ..crate::actor::NativeTimeouts::PRODUCTION
+        },
+    );
+    handle.push_user_message(ConversationItem::user("from-disk partner user 1"));
+    let lease = fleet_commit_capture_turn(&handle, "fleet-np-disk-partner", 1, "diskpartner").await;
+    let (entered, release) = control.arm_native_write();
+    assert_eq!(
+        handle
+            .resolve_native_primary(lease, NativePrimaryDecision::Committed)
+            .await
+            .err(),
+        Some(NativeUnavailable::Indeterminate)
+    );
+    entered.await.unwrap();
+    release.send(FleetGateAction::Abort).unwrap();
+    assert!(handle.read_native_history().await.is_ok());
+    assert_eq!(n17p_resolutions(&disk), vec!["Rejected".to_string()]);
+    let slice_history = disk.history.lock().unwrap().clone();
+    assert_eq!(slice_history.len(), 3, "setup: [User1, slice of 2]");
+    token.cancel();
+    worker.abort();
+
+    let (_control2, persistence2, worker2) = FleetFifoControl::new(disk.clone());
+    let (event_tx2, _event_rx2) = mpsc::unbounded_channel();
+    let token2 = tokio_util::sync::CancellationToken::new();
+    let (mut actor, _cmd_tx) = ChatStateActor::assemble(
+        slice_history.clone(),
+        test_config(),
+        Default::default(),
+        Box::new(persistence2),
+        event_tx2,
+        token2.clone(),
+    );
+    let read = actor.persistence.read_native_history().await.unwrap().unwrap();
+    actor.state.native.lineage = Some(read.lineage);
+    actor.install_native_checkpoint(read.checkpoint);
+    actor.raise_native_generation_floors();
+    // A later response reuses the window's call_id for its own complete pair; it is not the
+    // window's partner and must survive the rollback.
+    let reused: Vec<ConversationItem> = slice_history[1..].to_vec();
+    actor.push_message(ConversationItem::assistant("between"));
+    for item in &reused {
+        actor.push_message(item.clone());
+    }
+    actor.reconcile_rejected_primary_slices_from_disk(false).await;
+    let mut want = vec![
+        ConversationItem::user("from-disk partner user 1"),
+        ConversationItem::assistant("between"),
+    ];
+    want.extend(reused);
+    assert_eq!(
+        rc_jsonl(&actor.state.conversation),
+        rc_jsonl(&want),
+        "the Rejected window goes; the later reused-id pair is kept"
+    );
+    token2.cancel();
+    worker2.abort();
+}
+
+fn rc_tail_without_repairs(actor: &ChatStateActor, n: usize) -> Vec<String> {
+    let kept: Vec<ConversationItem> = actor
+        .state
+        .conversation
+        .iter()
+        .filter(|item| !matches!(item, ConversationItem::ToolResult(result) if result.repair.is_some()))
+        .cloned()
+        .collect();
+    rc_jsonl(&kept[kept.len() - n..])
+}
+
+/// discovery_partners_outside (both rollback paths): a half's partner outside the slice is found
+/// in both directions, a pair inside the slice needs none, a reused call_id in another response
+/// is not a partner, and a protected or committed partner is an Err.
+#[test]
+fn rollback_discovery_partners_outside_pairs_by_half_and_call_id() {
+    use std::collections::BTreeSet;
+    let conv = vec![
+        rc_server_call("srv_a"),               // 0
+        rc_server_result("srv_a"),             // 1  earlier pair reusing srv_a
+        rc_server_call("srv_a"),               // 2
+        ConversationItem::assistant("x"),      // 3
+        rc_server_result("srv_a"),             // 4
+        rc_server_call("srv_b"),               // 5
+        rc_server_result("srv_b"),             // 6
+    ];
+    let none = BTreeSet::new();
+    let p = super::mutations::discovery_partners_outside_for_test;
+    assert_eq!(p(&conv, 2..4, &none, 0), Ok(vec![4]), "Call inside, its Output outside");
+    assert_eq!(p(&conv, 4..5, &none, 0), Ok(vec![2]), "Output inside, its Call outside (not 0)");
+    assert_eq!(p(&conv, 5..7, &none, 0), Ok(vec![]), "a pair inside needs no partner");
+    assert_eq!(p(&conv, 0..2, &none, 0), Ok(vec![]), "the reused id's later pair is not a partner");
+    assert_eq!(p(&conv, 4..5, &BTreeSet::from([2]), 0), Err(()), "protected partner");
+    assert_eq!(p(&conv, 4..5, &none, 3), Err(()), "committed partner");
+}

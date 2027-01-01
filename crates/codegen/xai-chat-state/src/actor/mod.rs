@@ -221,6 +221,10 @@ impl ChatStateActor {
                 return None;
             }
         }
+        // Validation passed with no side effect; roll back any rejected unsettled primary before
+        // integrity repair, the window clear and the flush (formal xcheck: A, lab 03811e6). The L2
+        // latch re-check after the flush below runs before before_builder.
+        self.reconcile_unsettled_if_queued().await;
         self.state.native.last_bound_requirement = Some(captured_entry.requirement());
         if captured_entry.requirement() == NativeHistoryRequirement::Selected {
             if !matches!(
@@ -1296,11 +1300,7 @@ impl ChatStateActor {
                 route,
                 reply,
             } => {
-                // Quiet site only: with an answer window open the entries stay queued
-                // for the next quiet site (a non-deferred push or the FIFO flush).
-                if self.state.answer_window.is_empty() {
-                    self.reconcile_unsettled_at_quiet_site().await;
-                }
+                // The unsettled-primary reconcile runs inside, after validation.
                 let result = self
                     .project_native_switch_history(candidates, target_model, target_pin, route)
                     .await;
@@ -1382,11 +1382,7 @@ impl ChatStateActor {
                 route,
                 reply,
             } => {
-                // Quiet site only: with an answer window open the entries stay queued
-                // for the next quiet site (a non-deferred push or the FIFO flush).
-                if self.state.answer_window.is_empty() {
-                    self.reconcile_unsettled_at_quiet_site().await;
-                }
+                self.reconcile_unsettled_if_queued().await;
                 let result = self
                     .commit_native_history_projection(preparation, *request, route)
                     .await;
@@ -1400,7 +1396,7 @@ impl ChatStateActor {
                         .deferred_pushes
                         .push_back(state::DeferredUserPush::PushUserMessage { item });
                 } else {
-                    self.reconcile_unsettled_at_quiet_site().await;
+                    self.reconcile_unsettled_if_queued().await;
                     self.push_user_message(item);
                 }
             }
@@ -1412,7 +1408,7 @@ impl ChatStateActor {
                             .push_back(state::DeferredUserPush::PushUserMessagesBatch { items });
                     }
                 } else {
-                    self.reconcile_unsettled_at_quiet_site().await;
+                    self.reconcile_unsettled_if_queued().await;
                     self.push_user_messages_batch(items);
                 }
             }
@@ -1425,7 +1421,7 @@ impl ChatStateActor {
                 } else {
                     // An empty batch-ack fence carries no items: no reconcile.
                     if !items.is_empty() {
-                        self.reconcile_unsettled_at_quiet_site().await;
+                        self.reconcile_unsettled_if_queued().await;
                     }
                     self.push_user_messages_batch(items);
                     let _ = reply.send(());
@@ -1437,7 +1433,7 @@ impl ChatStateActor {
                         .deferred_pushes
                         .push_back(state::DeferredUserPush::PushUserMessageAndAck { item, reply });
                 } else {
-                    self.reconcile_unsettled_at_quiet_site().await;
+                    self.reconcile_unsettled_if_queued().await;
                     self.push_user_message(item);
                     let _ = reply.send(());
                 }
@@ -1456,7 +1452,7 @@ impl ChatStateActor {
                         },
                     );
                 } else {
-                    self.reconcile_unsettled_at_quiet_site().await;
+                    self.reconcile_unsettled_if_queued().await;
                     self.handle_append_working_directory_switch_and_ack(
                         content,
                         cwd_generation,
@@ -1605,7 +1601,7 @@ impl ChatStateActor {
                         state::DeferredUserPush::PushUserMessageWithRepairReason { item, reason },
                     );
                 } else {
-                    self.reconcile_unsettled_at_quiet_site().await;
+                    self.reconcile_unsettled_if_queued().await;
                     self.push_user_message_with_repair_reason(item, reason);
                 }
             }
@@ -1993,8 +1989,7 @@ impl ChatStateActor {
                 self.state.seal_harness_trace_turn();
             }
             ChatStateCommand::RepairDanglingAfterHarnessHalt { class, answers } => {
-                // HOLD(formal): placement pending. Reconcile before the repair and the
-                // window clear, as auto-merged from 065565f87.
+                // Formal xcheck A: reconcile, then repair, then clear, then flush.
                 if !self.state.native.unsettled_primary_commits.is_empty() {
                     let _ = self.reconcile_unsettled_primary_commits().await;
                 }
@@ -2037,8 +2032,7 @@ impl ChatStateActor {
                 req_id,
                 reply,
             } => {
-                // HOLD(formal): placement pending. Reconcile before the integrity repair
-                // and the window clear, as auto-merged from 065565f87.
+                // Formal xcheck A: reconcile before ensure_conversation_integrity.
                 if !self.state.native.unsettled_primary_commits.is_empty() {
                     let _ = self.reconcile_unsettled_primary_commits().await;
                 }
@@ -2067,12 +2061,6 @@ impl ChatStateActor {
                 req_id,
                 reply,
             } => {
-                // HOLD(formal): placement pending. Reconcile before bound_build (and so
-                // before its window clear and flush) as in 065565f87; the build placement is
-                // still being adjudicated.
-                if !self.state.native.unsettled_primary_commits.is_empty() {
-                    let _ = self.reconcile_unsettled_primary_commits().await;
-                }
                 let built = self
                     .bound_build(
                         tool_candidates,
@@ -3590,6 +3578,14 @@ impl ChatStateActor {
 }
 
 impl ChatStateActor {
+    /// Chat-state's view of row_native_history_eligible == Selected: only Messages rows whose
+    /// tool_search is not Client can be Selected.
+    pub(super) fn row_can_be_native_selected(&self) -> bool {
+        self.state.sampling_config.api_backend == xai_grok_sampling_types::ApiBackend::Messages
+            && self.state.sampling_config.tool_search
+                != xai_grok_sampling_types::ToolSearchMode::Client
+    }
+
     pub(super) fn is_messages_client_row(&self) -> bool {
         self.state.sampling_config.api_backend == xai_grok_sampling_types::ApiBackend::Messages
             && self.state.sampling_config.tool_search
@@ -3602,8 +3598,14 @@ impl ChatStateActor {
     /// `ReplaceExpectedTransportBinding`, `UpdateSamplingConfig`, `RestoreSnapshot`), before the
     /// command returns and before any `reconcile_native_projection` (including `CompactSession`
     /// or `settle_native_rewrite`) can run (`steer-m2-atomic-clear.md`).
+    ///
+    /// R2b (formal xcheck point 5): the clear covers every row that cannot be Selected, i.e.
+    /// where xai-grok-shell's row_native_history_eligible is not Selected (any non-Messages row
+    /// and any Messages row with ToolSearchMode::Client), not only Messages + Client: a Selected
+    /// row's leftover pending projection must not survive into a Responses + Client row, where
+    /// an answer window can be open when the next prelude swap runs.
     pub(super) fn clear_pending_projection_if_messages_client(&mut self) {
-        if self.is_messages_client_row() {
+        if !self.row_can_be_native_selected() {
             self.state.native.pending_projection = None;
             self.state.native.issued = None;
         }
@@ -3703,6 +3705,22 @@ impl ChatStateActor {
             |_| (),
         )
         .await;
+        // After validation and the window release (the flush reconciles only when deferred pushes
+        // were waiting): roll back any rejected unsettled primary before the projection reads
+        // history, then re-check the latch (L2 check #2), since the reconcile can latch it.
+        self.reconcile_unsettled_if_queued().await;
+        if let Some(reason) = self.state.native.unavailable {
+            self.record_native_refusal("switch_projection", "native_unavailable", Some(reason));
+            return Err(reason);
+        }
+        if self.state.native.reload_after_reject {
+            self.record_native_refusal(
+                "switch_projection",
+                "reload_pending",
+                Some(NativeUnavailable::Indeterminate),
+            );
+            return Err(NativeUnavailable::Indeterminate);
+        }
         let history = crate::persistence::native::history_boundary(&self.state.conversation)?;
         let checkpoint = match self.state.native.checkpoint.clone() {
             Some(checkpoint) => checkpoint,
@@ -3930,19 +3948,17 @@ impl ChatStateActor {
         replace(self)
     }
 
-    /// Rolls back rejected unsettled primary slices at a quiet site only.
+    /// Rolls back rejected unsettled primary slices when any are queued.
     ///
-    /// The quiet-window assert lives here, at the call sites, and not inside
-    /// `reconcile_unsettled_primary_commits`: `settle_native_primary_commit` calls that
-    /// function with the turn's own answer window open (formal AssertQuietSettle).
-    async fn reconcile_unsettled_at_quiet_site(&mut self) {
+    /// Callers choose the placement (formal HANDOFF-formal-reconcile-order-xcheck.md, lab
+    /// 03811e6): user arms only in the non-deferred branch and at the top of the FIFO flush
+    /// (B_pre); halt and request build before integrity repair; bound build and the native switch
+    /// inside, after validation. No window-empty assert: settle and halt/build reach the
+    /// reconcile with a window open on benign paths (AssertQuietSettle / AssertQuietSites V).
+    async fn reconcile_unsettled_if_queued(&mut self) {
         if self.state.native.unsettled_primary_commits.is_empty() {
             return;
         }
-        debug_assert!(
-            self.state.answer_window.is_empty(),
-            "unsettled primary reconcile must not run with the answer window open"
-        );
         let _ = self.reconcile_unsettled_primary_commits().await;
     }
 
@@ -3962,7 +3978,7 @@ impl ChatStateActor {
         }
         // Reconcile once before replaying: deferred pushes see any entry armed while
         // they waited, and the rollback never runs with the window open.
-        self.reconcile_unsettled_at_quiet_site().await;
+        self.reconcile_unsettled_if_queued().await;
         while let Some(deferred) = self.state.deferred_pushes.pop_front() {
             match deferred {
                 state::DeferredUserPush::PushUserMessage { item } => {

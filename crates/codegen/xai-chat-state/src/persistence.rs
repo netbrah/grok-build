@@ -324,6 +324,9 @@ pub mod native {
         /// settlement confirms whether the commit landed (`Committed`, discard) or did not
         /// (`Rejected`, roll back the uncommitted ordinary slice).
         pub unsettled_primary_commits: Vec<UnsettledPrimaryCommit>,
+        /// Count of items appended to the conversation (model output, tool results, user messages).
+        /// Bounds the unsettled-primary rollback to items that existed when the entry was built.
+        pub append_seq: u64,
         /// Set to `true` when `reconcile_rejected_primary_slices_from_disk` actually settled a
         /// rollback of an uncommitted rejected primary slice. Used by shell spawn bring-up
         /// (`GetBootstrapReconciledConversation`) so resumed sessions only sync from the actor
@@ -473,6 +476,9 @@ pub mod native {
         pub history_start: u64,
         pub ordinary_digests: Vec<String>,
         pub tool_call_ids: Vec<String>,
+        /// NativeActorState::append_seq when this entry was built (the attempt's slice is already
+        /// in memory). Items appended since then belong to later turns and are never rolled back.
+        pub append_seq_at_build: u64,
     }
 
     /// Snapshot of an unacknowledged rewrite retained for C3 late-landing adoption (compound or plain).

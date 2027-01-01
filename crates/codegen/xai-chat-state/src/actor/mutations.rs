@@ -3206,6 +3206,7 @@ impl ChatStateActor {
             history_start: pending.history_start(),
             ordinary_digests,
             tool_call_ids,
+            append_seq_at_build: self.state.native.append_seq,
         }
     }
 
@@ -3357,12 +3358,32 @@ impl ChatStateActor {
                         .any(|item| matches!(item, ConversationItem::Discovery { .. }))
                 })
         };
+        // Per-entry matched slice [start, end), in reconcile_entries order.
+        let mut entry_slices: Vec<Option<(usize, usize)>> = Vec::with_capacity(reconcile_entries.len());
         for entry in &reconcile_entries {
             if entry.ordinary_digests.is_empty() {
+                entry_slices.push(None);
                 continue;
             }
+            // apex fallback bound: the rejected attempt's slice ends no later than the items that
+            // existed when the entry was built; anything appended since (the live turn) is out of
+            // reach for both the preferred match and the latest-match fallback.
+            let appended_since = usize::try_from(
+                self.state
+                    .native
+                    .append_seq
+                    .wrapping_sub(entry.append_seq_at_build),
+            )
+            .unwrap_or(usize::MAX);
+            let end_limit = item_digests.len().saturating_sub(appended_since);
+            let within_limit = |start: usize| {
+                start
+                    .checked_add(entry.ordinary_digests.len())
+                    .is_some_and(|end| end <= end_limit)
+            };
             let preferred = usize::try_from(entry.history_start).ok();
             let matched_start = if let Some(start) = preferred
+                && within_limit(start)
                 && (start >= committed_boundary
                     || window_has_discovery(
                         start,
@@ -3377,9 +3398,7 @@ impl ChatStateActor {
                     &item_digests,
                 ) {
                 Some(start)
-            } else if let Some(max_start) =
-                item_digests.len().checked_sub(entry.ordinary_digests.len())
-            {
+            } else if let Some(max_start) = end_limit.checked_sub(entry.ordinary_digests.len()) {
                 (0..=max_start).rev().find(|&start| {
                     (start >= committed_boundary
                         || window_has_discovery(
@@ -3402,8 +3421,54 @@ impl ChatStateActor {
                 for offset in 0..entry.ordinary_digests.len() {
                     remove_indices.insert(start + offset);
                 }
+                entry_slices.push(Some((start, start + entry.ordinary_digests.len())));
+            } else {
+                entry_slices.push(None);
             }
         }
+        // Pair-complete rollback by call_id (formal RMOUT, apex r3 "remove-both"): a Discovery
+        // Call or Output inside a rolled-back slice takes every Discovery item with the same
+        // call_id outside the slice with it, in both directions, so the rollback never leaves an
+        // orphan Output (NoOrphanOut) or an unanswered Call. If any such partner is protected
+        // (view-linked or ledgered) or below the committed boundary, the whole entry is skipped
+        // and left pending, removing nothing for it, as for a rewrite that does not commit.
+        let mut entry_blocked = vec![false; reconcile_entries.len()];
+        let mut partner_indices: BTreeSet<usize> = BTreeSet::new();
+        for (entry_idx, slice) in entry_slices.iter().enumerate() {
+            let Some((start, end)) = *slice else {
+                continue;
+            };
+            match discovery_partners_outside(
+                &self.state.conversation,
+                start..end,
+                &protected,
+                committed_boundary,
+            ) {
+                Ok(partners) => partner_indices.extend(partners),
+                Err(()) => {
+                    entry_blocked[entry_idx] = true;
+                    for idx in start..end {
+                        remove_indices.remove(&idx);
+                    }
+                }
+            }
+        }
+        remove_indices.extend(partner_indices);
+        let mut settleable_entries = Vec::with_capacity(reconcile_entries.len());
+        for (entry, blocked) in reconcile_entries.into_iter().zip(entry_blocked) {
+            if !blocked {
+                settleable_entries.push(entry);
+                continue;
+            }
+            // A skipped entry never makes this function return false (formal xcheck point 8: a
+            // false return turns every later Rejected settle into R3 until compaction).
+            note_partner_skip("reconcile_unsettled_primary_commits", &entry.request);
+            match PARTNER_SKIP_POLICY {
+                PartnerSkipPolicy::LeavePending => keep_pending.push(entry),
+                PartnerSkipPolicy::DropEntry => {}
+            }
+        }
+        let reconcile_entries = settleable_entries;
         // Also remove any orphaned synthetic `ToolResult` items for `tool_call_id`s belonging to
         // rolled-back uncommitted `Assistant` items (including when a prior C3 adoption already
         // removed the `Assistant` item after a transient outage had synthesized its `ToolResult`).
@@ -3440,6 +3505,24 @@ impl ChatStateActor {
                     remove_indices.insert(idx);
                 }
             }
+        }
+        // Only Selected turns arm entries and a Selected turn never emits a client-executed
+        // (M2) Discovery item, so none can be in the removal set. Assert it, do not filter it:
+        // a silent skip would itself split a pair.
+        let client_discovery_in_removal = remove_indices.iter().any(|&idx| {
+            matches!(
+                self.state.conversation.get(idx),
+                Some(ConversationItem::Discovery { item }) if item.is_client_executed()
+            )
+        });
+        debug_assert!(
+            !client_discovery_in_removal,
+            "unsettled primary rollback must never remove a client-executed Discovery item"
+        );
+        if client_discovery_in_removal {
+            tracing::error!(
+                "Unsettled primary rollback removal set holds a client-executed Discovery item"
+            );
         }
         if remove_indices.is_empty() {
             self.state.native.unsettled_primary_commits = keep_pending;
@@ -3691,6 +3774,8 @@ impl ChatStateActor {
             .collect();
         let mut claimed_indices = BTreeSet::new();
         let mut remove_indices = BTreeSet::new();
+        let disk_committed_boundary =
+            usize::try_from(checkpoint.record.history_boundary.items).unwrap_or(usize::MAX);
         let mut rolled_back_leases: Vec<(String, u64)> = Vec::new();
         let mut deferred_dangling = false;
         let matches_window = |start: usize,
@@ -3779,6 +3864,27 @@ impl ChatStateActor {
                     }
                     continue;
                 }
+                // Same remove-both-by-call_id partner cleanup as the unsettled rollback (formal
+                // xcheck point 3): a safety net, since a split pair is unreachable (pause_turn is
+                // terminal and seals no evidence), kept so the two rollback paths stay identical.
+                // Every Discovery item in the window is removed on both arms below.
+                let partners = match discovery_partners_outside(
+                    &self.state.conversation,
+                    start..start + len,
+                    &protected,
+                    disk_committed_boundary,
+                ) {
+                    Ok(partners) => partners,
+                    Err(()) => {
+                        // Disk candidates are re-derived on every boot/reload, so LeavePending and
+                        // DropEntry are the same here: skip the rollback for this candidate now.
+                        note_partner_skip("reconcile_rejected_primary_slices_from_disk", &cand.request);
+                        for offset in 0..len {
+                            claimed_indices.insert(start + offset);
+                        }
+                        continue;
+                    }
+                };
                 rolled_back_leases.push((cand.request.clone(), cand.lease));
                 for offset in 0..len {
                     let idx = start + offset;
@@ -3792,6 +3898,7 @@ impl ChatStateActor {
                         remove_indices.insert(idx);
                     }
                 }
+                remove_indices.extend(partners);
             }
         }
         if remove_indices.is_empty() {
@@ -4619,6 +4726,7 @@ impl ChatStateActor {
             self.state.estimated_tokens_since_model +=
                 super::state::estimate_item_tokens(&authoritative);
             self.state.conversation.push(authoritative);
+            self.state.native.append_seq = self.state.native.append_seq.wrapping_add(1);
         }
     }
 
@@ -4847,6 +4955,7 @@ impl ChatStateActor {
             disk_items.push(item.clone());
         }
         self.state.conversation.push(item);
+        self.state.native.append_seq = self.state.native.append_seq.wrapping_add(1);
         self.note_native_history_change();
     }
 
@@ -4905,7 +5014,11 @@ impl ChatStateActor {
                 "ChatState: push_user_messages_batch updated estimated_tokens_since_model"
             );
             self.persistence.persist_message(&item);
+            if let Some((disk_items, _)) = self.state.native.load_disk_baseline.as_mut() {
+                disk_items.push(item.clone());
+            }
             self.state.conversation.push(item);
+            self.state.native.append_seq = self.state.native.append_seq.wrapping_add(1);
             if !is_user_item {
                 pushed_non_user_since_repair = true;
             }
@@ -4964,6 +5077,7 @@ impl ChatStateActor {
             disk_items.push(item.clone());
         }
         self.state.conversation.push(item);
+        self.state.native.append_seq = self.state.native.append_seq.wrapping_add(1);
         self.note_native_history_change();
         self.prune_retained_conversation();
     }
@@ -5430,4 +5544,120 @@ mod tests {
             payload
         );
     }
+}
+
+/// What a rollback does with an entry whose Discovery partner (same call_id, outside the
+/// rolled-back slice) is protected or below the committed boundary. One place to swap while
+/// formal models skip-and-drop against leave-pending (harness-lead, formal xcheck point 8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+enum PartnerSkipPolicy {
+    /// Keep the entry queued. It never resolves until compaction clears the set (EntryResolves V).
+    LeavePending,
+    /// Skip the rollback for the entry and drop it from the unsettled set.
+    DropEntry,
+}
+
+const PARTNER_SKIP_POLICY: PartnerSkipPolicy = PartnerSkipPolicy::DropEntry;
+
+#[cfg(test)]
+thread_local! {
+    /// Tests that drive the skip branch on purpose silence its debug assert.
+    pub(super) static PARTNER_SKIP_EXPECTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A partner skip is unreachable under the gates (a split pair needs a non-terminal pause), so it
+/// asserts in debug builds and logs in release.
+fn note_partner_skip(site: &str, request: &str) {
+    #[cfg(test)]
+    let expected = PARTNER_SKIP_EXPECTED.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    let expected = false;
+    debug_assert!(
+        expected,
+        "rollback skipped an entry: a Discovery partner is protected or committed ({site})"
+    );
+    tracing::warn!(
+        site,
+        request,
+        policy = ?PARTNER_SKIP_POLICY,
+        "Rollback skipped an entry: a Discovery partner is protected or committed"
+    );
+}
+
+/// Pair-complete rollback by call_id (formal RMOUT, apex r3 "remove-both"): for every keyed
+/// Discovery half inside slice whose partner half is not also inside it, the index of that partner
+/// outside slice, in both directions. A Call's partner is the first Output with its call_id after
+/// it (before any later Call reusing the id); an Output's partner is the nearest Call with its
+/// call_id before it, when no other Output answers that Call first. Reused call_ids in other
+/// responses are therefore never taken. Err when a partner is protected (view-linked or
+/// ledgered) or below committed_boundary.
+fn discovery_partners_outside(
+    conversation: &[ConversationItem],
+    slice: std::ops::Range<usize>,
+    protected: &std::collections::BTreeSet<usize>,
+    committed_boundary: usize,
+) -> Result<Vec<usize>, ()> {
+    use xai_grok_sampling_types::conversation::tool_search::ToolSearchKind as K;
+    let half = |idx: usize| -> Option<(bool, &str)> {
+        let ConversationItem::Discovery { item } = conversation.get(idx)? else {
+            return None;
+        };
+        let is_call = match item.kind() {
+            K::Call | K::ServerToolUse | K::InteractionsCall => true,
+            K::Output | K::ToolSearchToolResult | K::InteractionsOutput => false,
+        };
+        Some((is_call, item.call_id()?))
+    };
+    let mut partners = Vec::new();
+    for idx in slice.clone() {
+        let Some((is_call, call_id)) = half(idx) else {
+            continue;
+        };
+        let partner = if is_call {
+            // The Call's own Output: the first Output with this id after it, stopping at a later
+            // Call that reuses the id.
+            (idx + 1..conversation.len())
+                .map_while(|other| match half(other) {
+                    Some((true, id)) if id == call_id => None,
+                    found => Some((other, found)),
+                })
+                .find_map(|(other, found)| {
+                    matches!(found, Some((false, id)) if id == call_id).then_some(other)
+                })
+        } else {
+            // The Output's own Call: the nearest earlier Call with this id, unless another Output
+            // with the id sits between them (that Call is answered by that Output).
+            (0..idx)
+                .rev()
+                .map_while(|other| match half(other) {
+                    Some((false, id)) if id == call_id => None,
+                    found => Some((other, found)),
+                })
+                .find_map(|(other, found)| {
+                    matches!(found, Some((true, id)) if id == call_id).then_some(other)
+                })
+        };
+        let Some(partner) = partner else {
+            continue;
+        };
+        if slice.contains(&partner) {
+            continue;
+        }
+        if protected.contains(&partner) || partner < committed_boundary {
+            return Err(());
+        }
+        partners.push(partner);
+    }
+    Ok(partners)
+}
+
+#[cfg(test)]
+pub(super) fn discovery_partners_outside_for_test(
+    conversation: &[ConversationItem],
+    slice: std::ops::Range<usize>,
+    protected: &std::collections::BTreeSet<usize>,
+    committed_boundary: usize,
+) -> Result<Vec<usize>, ()> {
+    discovery_partners_outside(conversation, slice, protected, committed_boundary)
 }
