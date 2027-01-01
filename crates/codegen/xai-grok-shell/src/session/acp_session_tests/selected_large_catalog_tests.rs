@@ -2197,9 +2197,13 @@ fn finding2_lost_commit_ack_that_landed_proceeds_with_continuation() {
 /// 3. Turn 1 settles behind FIFO, rolls back Request 2's slice while keeping Request 1's committed
 ///    `view_links` and `ToolResult` intact, refuses with `native_history_read_refused` BEFORE
 ///    running `toolu_req2_must_not_run`, and retains held inputs.
-/// 4. Turn 2 (`Selected`) succeeds cleanly WITHOUT `InvalidHistory` (neutralizing the incomplete
-///    group via `F`) and emits neither `toolu_req2_must_not_run` nor any synthetic cancel result
-///    on the Turn 2 wire request.
+/// 4. The rollback removes Request 2's closing result alone (remove-both: its server call is
+///    committed) and the Rejected arm undoes the closer's continuation join, so the one surviving
+///    Discovery is Request 1's `server_tool_use` and its ledger group is `LivePending` again.
+/// 5. Turn 2 (`Selected`) succeeds cleanly WITHOUT `InvalidHistory`: its user text follows the
+///    unanswered `server_tool_use`, so the Messages encoder drops that lone call from the request
+///    (`drop_lone_server_tool_uses`) while stored history keeps it. The Turn 2 wire request has no
+///    unanswered `server_tool_use`, no `toolu_req2_must_not_run`, and no synthetic cancel result.
 #[test]
 fn finding2_live_pending_closing_request_lost_commit_ack_never_landed_preserves_req1_and_next_selected_ok()
 {
@@ -2505,6 +2509,21 @@ fn finding2_live_pending_closing_request_lost_commit_ack_never_landed_preserves_
                     discovery_count, 1,
                     "only Request 1's committed server_tool_use Discovery may remain (Request 2's unlinked tool_search_tool_result must be rolled back)"
                 );
+                let surviving = conv_after_t1
+                    .iter()
+                    .find_map(|item| match item {
+                        ConversationItem::Discovery { item } => Some(item),
+                        _ => None,
+                    })
+                    .expect("one Discovery survives");
+                assert_eq!(
+                    (surviving.kind(), surviving.call_id()),
+                    (
+                        xai_grok_sampling_types::tool_search::ToolSearchKind::ServerToolUse,
+                        Some(LIVE_SRV_ID)
+                    ),
+                    "the surviving Discovery is Request 1's server_tool_use, not its result"
+                );
 
                 // Turn 2 (Selected) must succeed WITHOUT InvalidHistory!
                 let turn2 = run_native_history_prompt(
@@ -2533,6 +2552,46 @@ fn finding2_live_pending_closing_request_lost_commit_ack_never_landed_preserves_
                 assert!(
                     !turn2_body.contains("Tool execution was cancelled by the user"),
                     "Turn 2 wire request must not contain synthetic cancel tool result: {turn2_body}"
+                );
+                let turn2_json = requests[2].body.clone().expect("turn 2 body");
+                let blocks: Vec<&serde_json::Value> = turn2_json["messages"]
+                    .as_array()
+                    .expect("turn 2 body has messages")
+                    .iter()
+                    .filter_map(|message| message["content"].as_array())
+                    .flatten()
+                    .collect();
+                let has_block = |kind: &str, field: &str| {
+                    blocks
+                        .iter()
+                        .any(|block| block["type"] == kind && block[field] == LIVE_SRV_ID)
+                };
+                assert!(
+                    !has_block("server_tool_use", "id")
+                        || has_block("tool_search_tool_result", "tool_use_id"),
+                    "Turn 2 wire request must not carry an unanswered server_tool_use for {LIVE_SRV_ID}: {turn2_body}"
+                );
+                let checkpoint = actor
+                    .chat_state_handle
+                    .read_native_history()
+                    .await
+                    .expect("native read after turn 2")
+                    .checkpoint
+                    .expect("a checkpoint after turn 2");
+                let group = checkpoint
+                    .ledger
+                    .groups
+                    .iter()
+                    .find(|group| group.validated_join.as_deref() == Some(LIVE_SRV_ID))
+                    .expect("S's ledger group");
+                assert_eq!(
+                    (group.state.as_str(), group.members.len()),
+                    ("LivePending", 1),
+                    "the rejected closer's join is undone: S's group is LivePending with only its call: {group:?}"
+                );
+                assert_eq!(
+                    checkpoint.ledger.lifecycle.groups.get(&group.key),
+                    Some(&group.state)
                 );
 
                 for task in tasks {
