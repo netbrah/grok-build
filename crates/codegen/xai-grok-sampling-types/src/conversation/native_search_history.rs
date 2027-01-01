@@ -467,6 +467,8 @@ pub(super) struct NativeValidatedGroup {
         NativeItemShape,
     )>,
     pub accepted: bool,
+    /// Join undo on reject: a Rejected closer's result left this LivePending group.
+    pub(super) join_undone: bool,
 }
 
 #[derive(Default)]
@@ -738,20 +740,46 @@ pub(super) fn native_validate_groups(
             }
         }
         groups.push(NativeValidatedGroup {
+            join_undone: false,
             record: record.clone(),
             state,
             primary,
             accepted,
         });
     }
-    if seen.len() != raw.len()
-        || raw.keys().any(|ordinal| {
-            !seen
-                .iter()
-                .any(|coordinate| coordinate.occurrence == *ordinal)
-        })
-    {
+    // Join undo on reject (formal addendum 2, harness-lab 758dbc9): the closing result of a
+    // response whose primary was Rejected left the LivePending group it had joined. It stays in
+    // the source as a record but belongs to no group, and that group is marked join_undone;
+    // every other block belongs to exactly one group.
+    if seen.len() > raw.len() {
         return Err(NativeUnavailable::InvalidReference);
+    }
+    for (ordinal, item) in raw {
+        if seen
+            .iter()
+            .any(|coordinate| coordinate.occurrence == *ordinal)
+        {
+            continue;
+        }
+        let rejected = source
+            .ordered_blocks
+            .get(*ordinal as usize)
+            .is_some_and(|block| {
+                ledger.transitions.iter().any(|value| {
+                    value.get("primary_resolution").and_then(Value::as_str) == Some("Rejected")
+                        && value.get("occurrence").and_then(Value::as_u64)
+                            == Some(block.coordinates.response)
+                })
+            });
+        let group = groups.iter_mut().find(|group: &&mut NativeValidatedGroup| {
+            matches!(group.state, NativeGroupState::LivePending)
+                && item.kind() == super::tool_search::ToolSearchKind::ToolSearchToolResult
+                && group.record.validated_join.as_deref() == item.call_id()
+        });
+        match (rejected, group) {
+            (true, Some(group)) => group.join_undone = true,
+            _ => return Err(NativeUnavailable::InvalidReference),
+        }
     }
 
     let mut ordered: Vec<_> = groups
@@ -1117,10 +1145,19 @@ pub(super) fn native_pending_action(
             Err(NativeUnavailable::Incomplete)
         };
     }
+    let live = context.live_binding.as_ref() == Some(&group.record.origin_ref);
+    // Join undo on reject (formal addendum 2): the request that closed this call was Rejected and
+    // its join undone, so the call is LivePending again. While its exchange is still live the
+    // next request may re-close it (below). Once fresh input follows or the exchange is no longer
+    // live, nothing will answer it, so it is omitted from the send (the lone-call drop) and stays
+    // in stored history.
+    if (matches!(context.next, NativeNextInput::Fresh) || !live) && group.join_undone {
+        return Ok((NativeHistoryAction::OmitSendOnly, Vec::new()));
+    }
     if matches!(context.next, NativeNextInput::Fresh) {
         return Err(NativeUnavailable::Incomplete);
     }
-    if context.live_binding.as_ref() != Some(&group.record.origin_ref) {
+    if !live {
         return Err(NativeUnavailable::Incomplete);
     }
     let mut waiting = Vec::new();
@@ -9832,6 +9869,7 @@ mod tests {
             occurrence: 0,
         };
         let group = NativeValidatedGroup {
+            join_undone: false,
             record: NativeGroupRecord {
                 key: "o5b".into(),
                 family: "Messages".into(),
@@ -9962,6 +10000,7 @@ mod tests {
             occurrence: 0,
         };
         let group = NativeValidatedGroup {
+            join_undone: false,
             record: NativeGroupRecord {
                 key: "c2".into(),
                 family: "Messages".into(),
@@ -10089,6 +10128,7 @@ mod tests {
             occurrence: 3,
         };
         let make_group = |state_str: &str, state: NativeGroupState| NativeValidatedGroup {
+            join_undone: false,
             record: NativeGroupRecord {
                 key: "req2-group".into(),
                 family: "Messages".into(),
@@ -10314,6 +10354,7 @@ mod tests {
                 occurrence: response,
             };
             NativeValidatedGroup {
+                join_undone: false,
                 record: NativeGroupRecord {
                     key: format!("{binding}-group"),
                     family: "Messages".into(),
@@ -10816,6 +10857,7 @@ mod tests {
             occurrence: 0,
         };
         let group = NativeValidatedGroup {
+            join_undone: false,
             record: NativeGroupRecord {
                 key: "c2".into(),
                 family: "Messages".into(),
@@ -11016,6 +11058,7 @@ mod tests {
         json!({"type":"server_tool_use","id":"srvtoolu_s3f","name":"tool_search_tool_regex","input":{"query":"lookup"}})).unwrap();
         let shape = native_item_shape(&item, NativeIdAuthorship::Provider).unwrap();
         let group = NativeValidatedGroup {
+            join_undone: false,
             record: record.clone(),
             state: NativeGroupState::LivePending,
             primary: vec![(coordinate, item, shape)],
