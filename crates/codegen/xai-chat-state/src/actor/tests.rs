@@ -36186,3 +36186,27 @@ fn remove_both_server_ids(conv: &[ConversationItem], id: &str) -> Vec<usize> {
         .map(|(idx, _)| idx)
         .collect()
 }
+
+/// formal np-ship item 7: a Discovery item without a call_id inside a rolled-back slice has no
+/// findable partner, so removing it could orphan its other half. The helper refuses the entry
+/// (Err, which the rollback turns into a DropEntry skip) instead of removing it blind.
+#[test]
+fn rollback_discovery_partners_outside_refuses_unkeyed_discovery() {
+    use std::collections::BTreeSet;
+    let unkeyed = ConversationItem::Discovery {
+        item: xai_grok_sampling_types::conversation::tool_search::ToolSearchItem::from_wire(
+            serde_json::json!({
+                "type": "tool_search_call", "execution": "server", "status": "completed",
+                "arguments": {"query": "lookup"}
+            }),
+        )
+        .expect("setup: an unkeyed server tool_search_call parses"),
+    };
+    let ConversationItem::Discovery { item } = &unkeyed else {
+        unreachable!()
+    };
+    assert_eq!(item.call_id(), None, "setup: the item has no call_id");
+    let conv = vec![ConversationItem::assistant("x"), unkeyed];
+    let p = super::mutations::discovery_partners_outside_for_test;
+    assert_eq!(p(&conv, 1..2, &BTreeSet::new(), 0), Err(()), "an unkeyed Discovery item refuses");
+}

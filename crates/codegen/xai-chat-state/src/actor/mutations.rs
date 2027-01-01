@@ -5589,7 +5589,8 @@ fn note_partner_skip(site: &str, request: &str) {
 /// (below committed_boundary) partner is never removed: Err when it is the Output of a Call in
 /// slice, since removing the Call alone would orphan it; no partner when it is the Call of a
 /// server Output in slice, since the Output leaves alone and the Call stays live-pending (fleet
-/// 5429d4779). Any other committed partner is an Err.
+/// 5429d4779). Any other committed partner is an Err, and so is a Discovery item in slice
+/// without a call_id.
 fn discovery_partners_outside(
     conversation: &[ConversationItem],
     slice: std::ops::Range<usize>,
@@ -5620,6 +5621,11 @@ fn discovery_partners_outside(
     let mut partners = Vec::new();
     for idx in slice.clone() {
         let Some((is_call, call_id)) = half(idx) else {
+            if matches!(conversation.get(idx), Some(ConversationItem::Discovery { .. })) {
+                // An unkeyed Discovery half has no findable partner; removing it blind could
+                // orphan the other half (formal np-ship item 7), so the entry is refused.
+                return Err(());
+            }
             continue;
         };
         let partner = if is_call {
