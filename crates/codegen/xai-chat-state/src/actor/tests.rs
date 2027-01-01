@@ -31233,6 +31233,7 @@ async fn fleet_finding2_reused_tool_call_id_unanswered_rejected_slice_rolls_back
                 },
                 mint_tag: Some("pin-a".into()),
                 source_backend: None,
+                redacted_thinking: None,
             });
             let lease = actor
                 .begin_native_capture(
@@ -34447,6 +34448,7 @@ async fn fleet_finding2_reused_tool_call_id_unanswered_rejected_slice_rolls_back
                 },
                 mint_tag: Some("pin-a".into()),
                 source_backend: None,
+                redacted_thinking: None,
             });
             let initial = vec![u_img.clone(), r_enc.clone()];
             let initial_boundary = history_boundary(&initial).unwrap();
