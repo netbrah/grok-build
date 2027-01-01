@@ -5669,21 +5669,43 @@ fn unsettled_item_digests(conversation: &[ConversationItem]) -> Vec<Option<Strin
 /// history before a rewrite to the history after it. Always errs low: a slice end that lands too
 /// early only misses a rollback (the entry is then dropped and logged), while one too late could
 /// reach the live turn.
-/// - Same length: an in-place rewrite, the end stays.
+/// - Same length and unchanged: the end stays.
 /// - Shorter and a subsequence: removal. Each kept item matches the latest possible earlier
 ///   item, so removed items count as early as possible; the end is the number of kept items
 ///   that were before it.
 /// - Longer and a supersequence: insertion. Each old item matches the earliest possible new
 ///   item; the end follows the slice's last item.
-/// - Anything else: assume every removed item was before the end.
+/// - Anything else (an in-place edit, or one rewrite that both removes and inserts, formal F1,
+///   harness-lab 5093801): keep the common prefix and suffix. An end inside the prefix stays,
+///   an end past the start of the common suffix shifts by the length change, and an end whose
+///   last item sits in the changed middle drops to the prefix length.
 fn retarget_history_end(end: u64, before: &[Option<String>], after: &[Option<String>]) -> u64 {
     let end = usize::try_from(end).unwrap_or(usize::MAX).min(before.len());
     let fallback = || {
-        end.min(after.len())
-            .saturating_sub(before.len().saturating_sub(after.len()))
+        let prefix = before
+            .iter()
+            .zip(after)
+            .take_while(|(old, new)| old == new)
+            .count();
+        let suffix = before
+            .iter()
+            .rev()
+            .zip(after.iter().rev())
+            .take(before.len().min(after.len()) - prefix)
+            .take_while(|(old, new)| old == new)
+            .count();
+        if end <= prefix {
+            end
+        } else if end > before.len() - suffix {
+            end + after.len() - before.len()
+        } else {
+            prefix
+        }
     };
-    let new_end = if after.len() == before.len() {
+    let new_end = if before == after {
         end
+    } else if after.len() == before.len() {
+        fallback()
     } else if after.len() < before.len() {
         let mut kept_before_end = 0usize;
         let mut next = before.len();
@@ -5908,4 +5930,40 @@ pub(super) fn discovery_partners_outside_for_test(
     committed_boundary: usize,
 ) -> Result<Vec<usize>, ()> {
     discovery_partners_outside(conversation, slice, protected, committed_boundary)
+}
+
+#[cfg(test)]
+mod retarget_tests {
+    use super::retarget_history_end;
+
+    fn keys(items: &[&str]) -> Vec<Option<String>> {
+        items.iter().map(|item| Some((*item).to_owned())).collect()
+    }
+
+    /// formal F1 (harness-lab 5093801, H_mixed__EndSafe V): one rewrite that removes an item
+    /// before the slice end and inserts one after it (IntegrityRepair's dedup plus dangling
+    /// repair in one closure) must not carry the end past the slice.
+    #[test]
+    fn retarget_mixed_remove_before_insert_after_never_overshoots() {
+        // Slice "s" ends at 3; "a" is removed below it and "n" inserted just after it.
+        let before = keys(&["a", "b", "s", "live"]);
+        let after = keys(&["b", "s", "n", "live"]);
+        let end = retarget_history_end(3, &before, &after);
+        assert!(end <= 2, "the end stays at or before the slice's last item (index 1): {end}");
+        // Net-shorter mixed edit (the fallback branch).
+        let before = keys(&["a", "c", "b", "s", "live"]);
+        let after = keys(&["b", "s", "n", "live"]);
+        let end = retarget_history_end(4, &before, &after);
+        assert!(end <= 2, "fallback: the end stays at or before the slice: {end}");
+    }
+
+    /// F1 keeps in-place edits exact away from the end: an edit below the slice (an image strip of
+    /// an older item) or past it leaves the end where it was.
+    #[test]
+    fn retarget_in_place_edit_keeps_the_end() {
+        let before = keys(&["img", "b", "s", "live"]);
+        assert_eq!(retarget_history_end(3, &before, &keys(&["stripped", "b", "s", "live"])), 3);
+        assert_eq!(retarget_history_end(3, &before, &keys(&["img", "b", "s", "edited"])), 3);
+        assert_eq!(retarget_history_end(3, &before, &before), 3);
+    }
 }
