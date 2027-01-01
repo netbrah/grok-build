@@ -36355,6 +36355,80 @@ async fn live_pending_rollback_then_user_text_drops_server_call_at_encode() {
     live_pending_assert_history_keeps_lone(&h.handle.get_conversation().await, "srvtoolu_lp_q4");
 }
 
+/// remove-both parity (formal, lab 03811e6): the boot/reload sweep of a Rejected primary's slice
+/// also removes a server tool_search partner that sits outside the matched window, so no orphan
+/// half of the pair survives the rollback.
+///
+/// np port (fleet 2c602b201), ignored pending a formal ruling: the stray is a duplicate result
+/// for the window's Call, and np's discovery_partners_outside pairs positionally (a Call's partner
+/// is the first Output after it, so reused ids are never taken), so the Call's partner is the
+/// result inside the window and the stray stays. On np this test fails with or without 1ddcc12e6.
+#[tokio::test]
+#[ignore = "fleet pairs by call_id, np positionally: the stray duplicate result stays; awaiting formal"]
+async fn remove_both_disk_sweep_removes_server_partner_outside_window() {
+    use crate::persistence::native::NativePrimaryDecision;
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let disk = KpbDisk::default();
+    let (control, handle, token, worker) = fleet_fifo_spawn(
+        &disk,
+        crate::actor::NativeTimeouts {
+            primary_write: KPIH_SHORT_LIMIT,
+            reload_read: KPIH_SHORT_LIMIT,
+            ..crate::actor::NativeTimeouts::PRODUCTION
+        },
+    );
+    handle.push_user_message(ConversationItem::user("remove-both disk user 1"));
+    let lease = fleet_commit_capture_turn(&handle, "remove-both-disk", 1, "rbdisk").await;
+    let (entered, release) = control.arm_native_write();
+    assert_eq!(
+        handle
+            .resolve_native_primary(lease, NativePrimaryDecision::Committed)
+            .await
+            .err(),
+        Some(NativeUnavailable::Indeterminate)
+    );
+    entered.await.unwrap();
+    release.send(FleetGateAction::Abort).unwrap();
+    assert!(handle.read_native_history().await.is_ok());
+    assert_eq!(n17p_resolutions(&disk), vec!["Rejected".to_string()]);
+    let slice_history = disk.history.lock().unwrap().clone();
+    assert_eq!(slice_history.len(), 3);
+    token.cancel();
+    worker.abort();
+
+    let (_control2, persistence2, worker2) = FleetFifoControl::new(disk.clone());
+    let (event_tx2, _event_rx2) = mpsc::unbounded_channel();
+    let token2 = tokio_util::sync::CancellationToken::new();
+    let (mut actor, _cmd_tx) = ChatStateActor::assemble(
+        slice_history,
+        test_config(),
+        Default::default(),
+        Box::new(persistence2),
+        event_tx2,
+        token2.clone(),
+    );
+    let read = actor.persistence.read_native_history().await.unwrap().unwrap();
+    actor.state.native.lineage = Some(read.lineage);
+    actor.install_native_checkpoint(read.checkpoint);
+    actor.raise_native_generation_floors();
+    // A stray copy of the slice's server result, outside the window and uncommitted.
+    actor.push_message(remove_both_discovery(serde_json::json!({
+        "type": "tool_search_tool_result", "tool_use_id": "srvtoolu_rbdisk",
+        "content": {"type": "tool_search_tool_search_result", "tool_references": []}
+    })));
+    assert_eq!(remove_both_server_ids(&actor.state.conversation, "srvtoolu_rbdisk").len(), 3);
+
+    actor.reconcile_rejected_primary_slices_from_disk(false).await;
+    let conv = actor.state.conversation.clone();
+    assert!(
+        remove_both_server_ids(&conv, "srvtoolu_rbdisk").is_empty(),
+        "the window and the server partner outside it are both removed: {conv:?}"
+    );
+    assert_eq!(conv.len(), 1, "only the user prompt stays: {conv:?}");
+    token2.cancel();
+    worker2.abort();
+}
+
 /// remove-both: an ordinary text-only rollback is unchanged.
 #[tokio::test]
 async fn remove_both_normal_rollback_unchanged() {
@@ -36392,6 +36466,7 @@ fn rollback_discovery_partners_outside_refuses_unkeyed_discovery() {
     let p = super::mutations::discovery_partners_outside_for_test;
     assert_eq!(p(&conv, 1..2, &BTreeSet::new(), 0), Err(()), "an unkeyed Discovery item refuses");
 }
+
 
 /// Formal np-ship 989fd449f (b), the test seam for 800994176: on the switch-projection path the
 /// reconcile rolls back a rejected unsettled primary before the deferred-dangling resolve runs, so
