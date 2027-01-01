@@ -1339,7 +1339,7 @@ async fn c10_cancel_race_skip_keeps_one_output() {
 
             // --- Part 1: cancel paused right before `push_unreported_model_output` for `c1` ---
             let (ready1_tx, ready1_rx) = tokio::sync::oneshot::channel();
-            let (_resume1_tx, resume1_rx) = tokio::sync::oneshot::channel();
+            let (resume1_tx, resume1_rx) = tokio::sync::oneshot::channel();
             super::turn::M2_WINDOW_ABORT_HOOK.with(|slot| {
                 *slot.borrow_mut() = Some(("before_push_answer_output", ready1_tx, resume1_rx));
             });
@@ -1376,10 +1376,26 @@ async fn c10_cancel_race_skip_keeps_one_output() {
                     ))
                     .await
             });
-            let _ = actor.chat_state_handle.get_conversation().await;
+            let conv1_before_cancel = actor.chat_state_handle.get_conversation().await;
             assert!(
                 !deferred1.is_finished(),
                 "user push must be deferred while c1's answer_window is open"
+            );
+            assert!(
+                conv1_before_cancel.iter().any(|i| {
+                    i.discovery().is_some_and(|d| {
+                        d.kind() == ToolSearchKind::Call && d.call_id() == Some("c1")
+                    })
+                }),
+                "Call c1 must already be committed before cancel: {conv1_before_cancel:#?}"
+            );
+            assert!(
+                !conv1_before_cancel.iter().any(|i| {
+                    i.discovery().is_some_and(|d| {
+                        d.kind() == ToolSearchKind::Output && d.call_id() == Some("c1")
+                    })
+                }),
+                "no Output for c1 may exist before cancel: {conv1_before_cancel:#?}"
             );
 
             // Real cancel path (`cancel_subagents: false` exercises `cancel.rs:754-756`
@@ -1391,6 +1407,7 @@ async fn c10_cancel_race_skip_keeps_one_output() {
                 ..Default::default()
             };
             let outcome1 = actor.cancel_running_task(cancel_keep_subagents).await;
+            drop(resume1_tx);
             assert!(outcome1.turn_stopped, "cancel must stop the live turn");
             assert_eq!(
                 rpc_rx1
@@ -1453,7 +1470,7 @@ async fn c10_cancel_race_skip_keeps_one_output() {
 
             // --- Part 2: cancel right after `push_unreported_model_output` for `c2` ---
             let (ready2_tx, ready2_rx) = tokio::sync::oneshot::channel();
-            let (_resume2_tx, resume2_rx) = tokio::sync::oneshot::channel();
+            let (resume2_tx, resume2_rx) = tokio::sync::oneshot::channel();
             super::turn::M2_WINDOW_ABORT_HOOK.with(|slot| {
                 *slot.borrow_mut() = Some(("after_send_tool_search_close", ready2_tx, resume2_rx));
             });
@@ -1482,6 +1499,7 @@ async fn c10_cancel_race_skip_keeps_one_output() {
                 .expect("hook 2 signaled");
 
             let outcome2 = actor.cancel_running_task(esc()).await;
+            drop(resume2_tx);
             assert!(outcome2.turn_stopped);
             assert_eq!(
                 rpc_rx2
