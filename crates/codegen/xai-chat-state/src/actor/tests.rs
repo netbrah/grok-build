@@ -35967,6 +35967,45 @@ async fn f2_memory_reminder_insert_keeps_pending_rollback() {
     assert!(actor.state.native.unsettled_primary_commits.is_empty());
 }
 
+/// formal F3 (harness-lab 5093801): history_start is the reconcile's preferred window. An insert
+/// below a pending rejected slice must carry it with the slice (like history_end), so the
+/// preferred window still names the slice instead of the item that now sits at the old index.
+#[tokio::test]
+async fn f3_history_start_follows_an_insert_below_the_slice() {
+    use crate::persistence::native::history_boundary;
+    let (_disk, mut actor) = asb_session().await;
+    actor.push_user_message(ConversationItem::user("f3 committed prompt"));
+    actor.push_message(ConversationItem::assistant("f3 committed answer"));
+    let committed_len = actor.state.conversation.len();
+    let boundary = history_boundary(&actor.state.conversation[..committed_len]).unwrap();
+    std::sync::Arc::make_mut(actor.state.native.checkpoint.as_mut().unwrap())
+        .record
+        .history_boundary = boundary;
+    let slice_at = actor.state.conversation.len();
+    actor.push_message(ConversationItem::assistant("f3 rejected answer"));
+    asb_arm(&mut actor, slice_at, "f3");
+    actor.rewrite_history(super::mutations::HistoryRewrite::IntegrityRepair, |conversation| {
+        conversation.insert(1, ConversationItem::user("f3 plain-rewrite insert"));
+        1
+    });
+    let entry = &actor.state.native.unsettled_primary_commits[0];
+    assert_eq!(
+        entry.history_start,
+        u64::try_from(slice_at + 1).unwrap(),
+        "the preferred window follows the slice"
+    );
+    let start = usize::try_from(entry.history_start).unwrap();
+    assert_eq!(
+        asb_texts(&actor.state.conversation[start..=start]),
+        vec!["a:f3 rejected answer".to_string()],
+        "history_start names the slice's first item"
+    );
+    assert!(actor.reconcile_unsettled_primary_commits().await);
+    let conv = actor.state.conversation.clone();
+    assert!(!asb_texts(&conv).contains(&"a:f3 rejected answer".to_string()), "{conv:?}");
+    assert!(asb_texts(&conv).contains(&"a:f3 committed answer".to_string()), "{conv:?}");
+}
+
 /// remove-both helper: push a rejected slice, arm an unsettled entry for it, return the slice start.
 fn remove_both_arm(actor: &mut ChatStateActor, slice: Vec<ConversationItem>, tag: &str) -> usize {
     use crate::persistence::native::{UnsettledPrimaryCommit, history_boundary};

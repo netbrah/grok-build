@@ -3259,6 +3259,7 @@ impl ChatStateActor {
                 .values_mut()
                 .filter_map(|owner| owner.unsettled_primary_commit.as_mut()),
         ) {
+            entry.history_start = retarget_history_start(entry.history_start, &before, &after);
             entry.history_end = retarget_history_end(entry.history_end, &before, &after);
             entry.committed_floor = retarget_history_end(entry.committed_floor, &before, &after);
         }
@@ -3346,6 +3347,8 @@ impl ChatStateActor {
             let settled = self.settle_native_rewrite().await;
             let after = unsettled_item_digests(&self.state.conversation);
             for entry in reconcile_entries.iter_mut().chain(keep_pending.iter_mut()) {
+                entry.history_start =
+                    retarget_history_start(entry.history_start, &before, &after);
                 entry.history_end = retarget_history_end(entry.history_end, &before, &after);
                 entry.committed_floor =
                     retarget_history_end(entry.committed_floor, &before, &after);
@@ -3631,10 +3634,14 @@ impl ChatStateActor {
                 removed_items = remove_indices.len(),
                 "Reconciled uncommitted primary response items after non-landing commit"
             );
-            // formal item 6: the entries left pending keep their slice end across this rollback
-            // (it removed exactly remove_indices from the pre-rollback history).
+            // formal item 6 / F3: the entries left pending keep their slice start and end across
+            // this rollback (it removed exactly remove_indices from the pre-rollback history).
             for entry in &mut keep_pending {
-                for index in [&mut entry.history_end, &mut entry.committed_floor] {
+                for index in [
+                    &mut entry.history_start,
+                    &mut entry.history_end,
+                    &mut entry.committed_floor,
+                ] {
                     let bound = usize::try_from(*index).unwrap_or(usize::MAX);
                     let below = remove_indices.range(..bound).count();
                     *index = index.saturating_sub(u64::try_from(below).unwrap_or(u64::MAX));
@@ -5754,6 +5761,18 @@ fn retarget_history_end(end: u64, before: &[Option<String>], after: &[Option<Str
         }
     };
     u64::try_from(new_end).unwrap_or(u64::MAX)
+}
+
+/// formal F3 (harness-lab 5093801): carry a slice's first index (the reconcile's preferred
+/// window) through a rewrite: the new end of the one-item slice that starts there, minus one.
+/// Same err-low rule as retarget_history_end; a start that lands early only misses the
+/// preferred window, and the reconcile's digest search still finds the slice.
+fn retarget_history_start(start: u64, before: &[Option<String>], after: &[Option<String>]) -> u64 {
+    let index = usize::try_from(start).unwrap_or(usize::MAX);
+    if index >= before.len() {
+        return retarget_history_end(start, before, after);
+    }
+    retarget_history_end(start.saturating_add(1), before, after).saturating_sub(1)
 }
 
 /// formal item 5 (harness-lab 3d9031f): the checkpoint's committed item count, trusted only
