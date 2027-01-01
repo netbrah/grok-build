@@ -13401,6 +13401,60 @@ fn native_rejected_closer_then_next_request_recloses_the_live_group() {
     }
 }
 
+/// formal B1 (lab 469e5b6, FcJoinUndoProj J_c2693 ProjAccepts V): after the rejected closer N+1
+/// is undone and N+2 re-closes S, the rejected N+1 result is still in the native source but in
+/// no group, while S's group is Completed again. The Selected projection (core_for_request,
+/// i.e. prepare_native_history_reproject) must accept that and not refuse with InvalidReference,
+/// or every later Selected request on the session refuses (native_history_compound_refused).
+#[test]
+fn native_rejected_closer_reclose_then_selected_projection_accepts() {
+    use S3lPublication::{Deferred, Legacy};
+    use s3l_history::*;
+    let (route, domain) = keep_route();
+    for (profile, label) in [(S3lProfile::Legacy, "Legacy"), (S3lProfile::Observed, "Observed")] {
+        let (base, items, _) = s3l_base(profile, &["c1"]);
+        let result = s3l_result(profile);
+        let lease = s3l_lease("r2", 2);
+        let pending = s3l_capture(&base, &lease, &result, &items, Deferred).unwrap();
+        let intent = pending
+            .pending_primary(&lease, std::slice::from_ref(&result), &items)
+            .unwrap()
+            .unwrap();
+        let rejected = pending
+            .resolve_primary(&intent, NativePrimaryDecision::Rejected, &items)
+            .unwrap();
+        let plan = |checkpoint: &S3lCheckpoint, history: Vec<ConversationItem>| {
+            let request = xai_grok_sampling_types::ConversationRequest {
+                items: history,
+                ..Default::default()
+            };
+            checkpoint.owning_primary_plan(&request, &route, &domain)
+        };
+        assert!(
+            plan(&rejected, items.clone()).is_ok(),
+            "{label} precondition: the undone join projects (c2693a2aa)"
+        );
+        let lease3 = s3l_lease("r3", rejected.source.producing_bindings.len() as u64 + 1);
+        let reclosed = s3l_capture(&rejected, &lease3, &result, &items, Legacy).unwrap();
+        assert_eq!(reclosed.validate(), Ok(()));
+        let mut history = items.clone();
+        history.extend(s3l_output_items(&result));
+        let after_reclose = plan(&reclosed, history.clone());
+        assert!(
+            after_reclose.is_ok(),
+            "{label}: Selected projection after the re-close: {:?}",
+            after_reclose.err()
+        );
+        history.push(ConversationItem::user("next prompt"));
+        let next_turn = plan(&reclosed, history);
+        assert!(
+            next_turn.is_ok(),
+            "{label}: the next Selected turn still projects: {:?}",
+            next_turn.err()
+        );
+    }
+}
+
 #[test]
 fn native_continuation_join_is_monotonic_across_checkpoints() {
     use S3lPublication::{Deferred, Legacy};

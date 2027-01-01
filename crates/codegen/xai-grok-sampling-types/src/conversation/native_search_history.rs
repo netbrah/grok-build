@@ -749,8 +749,8 @@ pub(super) fn native_validate_groups(
     }
     // Join undo on reject (formal addendum 2, harness-lab 758dbc9): the closing result of a
     // response whose primary was Rejected left the LivePending group it had joined. It stays in
-    // the source as a record but belongs to no group, and that group is marked join_undone;
-    // every other block belongs to exactly one group.
+    // the source as a record but belongs to no group; every other block belongs to exactly one
+    // group.
     if seen.len() > raw.len() {
         return Err(NativeUnavailable::InvalidReference);
     }
@@ -771,13 +771,23 @@ pub(super) fn native_validate_groups(
                             == Some(block.coordinates.response)
                 })
             });
+        // A later request may re-close the restored call (shape E), so its group can be
+        // Completed again with the new result while the rejected one stays ungrouped. Accept
+        // that too, but only a LivePending group is marked join_undone (formal B1, lab 469e5b6,
+        // FcJoinUndoProj J_completed_ok).
         let group = groups.iter_mut().find(|group: &&mut NativeValidatedGroup| {
-            matches!(group.state, NativeGroupState::LivePending)
-                && item.kind() == super::tool_search::ToolSearchKind::ToolSearchToolResult
+            matches!(
+                group.state,
+                NativeGroupState::LivePending | NativeGroupState::Completed
+            ) && item.kind() == super::tool_search::ToolSearchKind::ToolSearchToolResult
                 && group.record.validated_join.as_deref() == item.call_id()
         });
         match (rejected, group) {
-            (true, Some(group)) => group.join_undone = true,
+            (true, Some(group)) => {
+                if group.state == NativeGroupState::LivePending {
+                    group.join_undone = true;
+                }
+            }
             _ => return Err(NativeUnavailable::InvalidReference),
         }
     }
@@ -854,11 +864,33 @@ fn native_continuation_member(
     let (Some((index, origin)), None) = (origins.next(), origins.next()) else {
         return false;
     };
+    // The closer is the origin's next request, or a later one when every request between them
+    // had all its primaries Rejected: their slices were rolled back and their joins undone, so a
+    // later request re-closes the call (apex r4 shape E, formal B1 lab 469e5b6; the same origin
+    // rule as chat-state continuation_join_plan).
+    let rolled_back = |request: &str| {
+        let mut records = ledger.transitions.iter().filter(|value| {
+            value.get("primary_resolution").is_some()
+                && value.get("request").and_then(Value::as_str) == Some(request)
+        });
+        let first = records.next();
+        first.is_some()
+            && first.into_iter().chain(records).all(|value| {
+                value.get("primary_resolution").and_then(Value::as_str) == Some("Rejected")
+            })
+    };
+    let Some(closer) = source
+        .producing_bindings
+        .iter()
+        .skip(index + 1)
+        .position(|binding| binding.request == member.producing_binding)
+    else {
+        return false;
+    };
     if first.producing_binding != origin.request
-        || source
-            .producing_bindings
-            .get(index + 1)
-            .is_none_or(|binding| binding.request != member.producing_binding)
+        || !source.producing_bindings[index + 1..index + 1 + closer]
+            .iter()
+            .all(|binding| rolled_back(&binding.request))
     {
         return false;
     }
