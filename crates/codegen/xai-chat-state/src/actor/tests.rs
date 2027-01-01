@@ -13313,6 +13313,46 @@ fn native_capture_joins_continuation_result_to_live_group() {
         assert_eq!(joined.ledger.lifecycle, lifecycle, "C-1 (a) lifecycle");
     }
 }
+/// apex r4 proposed test 3 (lab 066ac14), formal addendum 2 (lab 758dbc9): a rejected closer
+/// does not leave S's group Completed. The closer's continuation join is undone on reject, so
+/// S's group is LivePending again with only its call, and the ledger matches history (where the
+/// rollback removed the closer).
+#[test]
+fn native_rejected_closer_does_not_leave_live_group_completed() {
+    use S3lPublication::Deferred;
+    use s3l_history::*;
+    for profile in [S3lProfile::Legacy, S3lProfile::Observed] {
+        let (base, items, _) = s3l_base(profile, &["c1"]);
+        let result = s3l_result(profile);
+        let lease = s3l_lease("r2", 2);
+        let pending = s3l_capture(&base, &lease, &result, &items, Deferred).unwrap();
+        assert_eq!(
+            pending.ledger.groups,
+            s3l_expected_join(&base, &pending),
+            "precondition: the closer joined S's group"
+        );
+        let intent = pending
+            .pending_primary(&lease, std::slice::from_ref(&result), &items)
+            .unwrap()
+            .unwrap();
+        let rejected = pending
+            .resolve_primary(&intent, NativePrimaryDecision::Rejected, &items)
+            .unwrap();
+        assert_eq!(
+            rejected.ledger.groups, base.ledger.groups,
+            "S's group is restored: only its call, LivePending"
+        );
+        for group in &base.ledger.groups {
+            assert_eq!(
+                rejected.ledger.lifecycle.groups.get(&group.key),
+                Some(&group.state),
+                "lifecycle state of {} restored",
+                group.key
+            );
+        }
+    }
+}
+
 #[test]
 fn native_continuation_join_is_monotonic_across_checkpoints() {
     use S3lPublication::{Deferred, Legacy};
@@ -13383,13 +13423,15 @@ fn native_continuation_join_is_monotonic_across_checkpoints() {
         .unwrap();
     assert_eq!(rejected.validate(), Ok(()));
     assert_eq!(committed.validate(), Ok(()));
+    // Join undo on reject (formal addendum 2, lab 758dbc9): a rejected closer leaves S's group
+    // as it was before the join (LivePending, only the call); a committed closer completes it.
     assert_eq!(
         (
             joined.ledger.groups,
             rejected.ledger.groups,
             committed.ledger.groups
         ),
-        (expected.clone(), expected.clone(), expected),
+        (expected.clone(), base.ledger.groups.clone(), expected),
         "C-2 (a), (d) completion"
     );
     assert_eq!(

@@ -3792,6 +3792,26 @@ pub mod native {
                 waiting.delivery = "Unavailable".into();
             }
         }
+        // Join undo (formal addendum 2, lab 758dbc9; apex r4, lab 066ac14): a group this response
+        // closed through a continuation join (members from another response plus this one's
+        // result) goes back to LivePending with only its own members. This runs before the
+        // abandon loop below: a restored group that still listed this response's member would be
+        // flipped to AbandonedPending, and the next request could not re-join it.
+        for group in groups.iter_mut() {
+            let (joined, own): (Vec<_>, Vec<_>) = group
+                .members
+                .iter()
+                .partition(|member| member.response == record.occurrence);
+            if group.state == "Completed" && !joined.is_empty() && !own.is_empty() {
+                group
+                    .members
+                    .retain(|member| member.response != record.occurrence);
+                group.state = "LivePending".into();
+                lifecycle
+                    .groups
+                    .insert(group.key.clone(), group.state.clone());
+            }
+        }
         for group in groups.iter_mut() {
             if group
                 .members
@@ -6725,6 +6745,21 @@ pub mod native {
                     return Err(NativeUnavailable::InvalidReference);
                 }
             }
+            // Join undo on reject (formal addendum 2, lab 758dbc9) is the one transition that may
+            // shrink a Completed group back to LivePending: only the members of a response whose
+            // primary turned Rejected in this step leave. primary_accounting_extends above already
+            // requires the groups to equal abandon_response_effects exactly.
+            let old_records = primary_records(&previous.ledger)?;
+            let rejected_now: Vec<u64> = primary_records(&self.ledger)?
+                .into_iter()
+                .filter(|(index, record)| {
+                    record.primary_resolution == "Rejected"
+                        && old_records.iter().any(|(at, old)| {
+                            at == index && old.primary_resolution == "Pending"
+                        })
+                })
+                .map(|(_, record)| record.occurrence)
+                .collect();
             for group in &previous.ledger.groups {
                 let current = self
                     .ledger
@@ -6732,6 +6767,18 @@ pub mod native {
                     .iter()
                     .find(|current| current.key == group.key)
                     .ok_or(NativeUnavailable::InvalidReference)?;
+                let join_undone = group.state == "Completed"
+                    && current.state == "LivePending"
+                    && !current.members.is_empty()
+                    && current.members.len() < group.members.len()
+                    && group.members.starts_with(&current.members)
+                    && group.members[current.members.len()..]
+                        .iter()
+                        .all(|member| rejected_now.contains(&member.response))
+                    && current.duplicate_observations == group.duplicate_observations;
+                if join_undone {
+                    continue;
+                }
                 if !current.members.starts_with(&group.members)
                     || !current
                         .duplicate_observations
