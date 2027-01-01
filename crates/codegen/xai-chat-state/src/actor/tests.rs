@@ -36392,3 +36392,86 @@ fn rollback_discovery_partners_outside_refuses_unkeyed_discovery() {
     let p = super::mutations::discovery_partners_outside_for_test;
     assert_eq!(p(&conv, 1..2, &BTreeSet::new(), 0), Err(()), "an unkeyed Discovery item refuses");
 }
+
+/// Formal np-ship 989fd449f (b), the test seam for 800994176: on the switch-projection path the
+/// reconcile rolls back a rejected unsettled primary before the deferred-dangling resolve runs, so
+/// the resolve's integrity pass never repairs (cancels) a call inside the slice being rolled back.
+/// Under the old order (resolve ahead of the L2 check and the window release) the integrity pass
+/// wrote a synthetic cancel result for the rolled-back call first (agy M2CompactionOrdering
+/// proj_switch__mut_ResolveBeforeReconcile, G_NoSpuriousCancel).
+#[tokio::test]
+async fn switch_projection_rollback_precedes_resolve_no_spurious_cancel() {
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    use xai_grok_sampling_types::conversation::projection::{Boundary, TargetRoute};
+    use xai_grok_sampling_types::{ToolCall, ToolExposure, ToolSpec};
+    let (disk, mut actor, _items, _base) = n15w_session().await;
+    actor.state.sampling_config.supports_search_tool = true;
+    let config = actor.state.sampling_config.clone();
+    let key = actor.state.native.issuer.registration_key();
+    let active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let guard = actor
+        .register_native_history_owner(
+            key,
+            "mock".into(),
+            "switch:np-fix2".into(),
+            kpb_domain(&config),
+            NativeProjectionOwner::SwitchStore,
+            active,
+        )
+        .await
+        .expect("register a SwitchStore owner");
+    let call_id = "call_np_fix2_rejected";
+    actor.push_message(ConversationItem::assistant_tool_calls(vec![ToolCall {
+        namespace: None,
+        id: call_id.into(),
+        name: "my_tool".to_string(),
+        arguments: "{}".into(),
+    }]));
+    let start = actor.state.conversation.len() - 1;
+    let mut entry = rc_entry(&actor, "rc-switch-fix2", start, 1);
+    entry.tool_call_ids = vec![call_id.into()];
+    actor.state.native.unsettled_primary_commits.push(entry);
+    actor.state.native.deferred_dangling_rejected_slice = true;
+    disk.log.lock().unwrap().clear();
+    let spec = ToolSpec {
+        name: "lookup_shipping_eta".to_owned(),
+        description: Some("Lookup shipping ETA".to_owned()),
+        parameters: serde_json::json!({"type": "object"}),
+        exposure: ToolExposure::Deferred,
+        namespace: None,
+    };
+    let admission = xai_grok_sampling_types::SearchAdmission::for_row(true, &[spec.clone()]);
+    let route = TargetRoute::new(config.api_backend.clone(), Boundary::Vertex, admission);
+    let captured = crate::NativeHistoryEntry::captured(
+        NativeHistoryRequirement::Selected,
+        crate::NativeHistoryEntryIntent::SwitchStore(guard.token()),
+    );
+    let candidates = crate::NativeToolCandidates::builtins_only(vec![spec])
+        .with_history_entry(captured)
+        .expect("history entry");
+    let result = actor
+        .project_native_switch_history(candidates, config.model.clone(), None, route)
+        .await;
+    let _ = result; // the projection write itself is not under test; only what precedes it
+    let cancelled = |items: &[ConversationItem]| {
+        items.iter().any(|item| {
+            matches!(item, ConversationItem::ToolResult(result) if result.tool_call_id == call_id)
+        })
+    };
+    let has_call = |items: &[ConversationItem]| {
+        items.iter().any(|item| {
+            matches!(item, ConversationItem::Assistant(a) if a.tool_calls.iter().any(|c| &*c.id == call_id))
+        })
+    };
+    let on_disk = disk.history.lock().unwrap().clone();
+    assert!(
+        !cancelled(&actor.state.conversation) && !cancelled(&on_disk),
+        "G_NoSpuriousCancel: a cancel result was written for the rolled-back call {call_id}"
+    );
+    assert!(
+        !has_call(&actor.state.conversation) && !has_call(&on_disk),
+        "the rejected slice was rolled back in memory and on disk"
+    );
+    assert!(actor.state.native.unsettled_primary_commits.is_empty());
+    assert!(!actor.state.native.deferred_dangling_rejected_slice);
+}
