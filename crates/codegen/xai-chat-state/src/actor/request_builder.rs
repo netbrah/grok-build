@@ -46,7 +46,11 @@ impl ChatStateActor {
             // A live in-place inject can prepend a `System` item, shifting indices
             // under an active capture; snapshot + rebase like the other mutators.
             self.snapshot_turn_slice();
+            // formal F2 (harness-lab 5093801): pending rejected slices sit above the head the
+            // reminder lands on; carry their ends and floors through it like any other rewrite.
+            let ends_before = self.unsettled_end_snapshot();
             let injected = inject_memory_reminder(&mut self.state.conversation, reminder);
+            self.retarget_unsettled_primary_ends(ends_before);
             if injected {
                 self.state.native.loaded_pin = None; // kp-wedge item 1: a whole-file write
                 self.state.native.load_disk_baseline = None;

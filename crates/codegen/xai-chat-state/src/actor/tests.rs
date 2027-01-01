@@ -35921,6 +35921,52 @@ async fn asb_stale_committed_boundary_is_not_trusted() {
     assert_eq!(conv.len(), before - 1, "exactly the rejected slice leaves: {conv:?}");
 }
 
+/// formal F2 (harness-lab 5093801): a persisted memory reminder inserted at the head of memory
+/// during a request build shifts every index below a pending rejected slice. The entry's
+/// history_end and committed floor must follow the insert, or the reconcile's end limit stops one
+/// short of the slice and the rollback is missed.
+#[tokio::test]
+async fn f2_memory_reminder_insert_keeps_pending_rollback() {
+    use crate::persistence::native::history_boundary;
+    let (_disk, mut actor) = asb_session().await;
+    actor.push_user_message(ConversationItem::user("f2 committed prompt"));
+    actor.push_message(ConversationItem::assistant("f2 committed answer"));
+    let committed_len = actor.state.conversation.len();
+    let boundary = history_boundary(&actor.state.conversation[..committed_len]).unwrap();
+    std::sync::Arc::make_mut(actor.state.native.checkpoint.as_mut().unwrap())
+        .record
+        .history_boundary = boundary;
+    let slice_at = actor.state.conversation.len();
+    actor.push_message(ConversationItem::assistant("f2 rejected answer"));
+    asb_arm(&mut actor, slice_at, "f2");
+    let before_build = actor.state.conversation.len();
+    let _ = actor.build_conversation_request(
+        Vec::new(),
+        /* memory_reminder */ Some("f2 memory reminder".into()),
+        /* persist_memory_reminder */ true,
+        /* trace */ None,
+        "c".into(),
+        "r".into(),
+        super::request_builder::NativeBuildCapture::Legacy,
+    );
+    assert_eq!(
+        actor.state.conversation.len(),
+        before_build + 1,
+        "setup: the reminder is inserted at the head, not upserted"
+    );
+    assert!(actor.reconcile_unsettled_primary_commits().await);
+    let conv = actor.state.conversation.clone();
+    assert!(
+        !asb_texts(&conv).contains(&"a:f2 rejected answer".to_string()),
+        "the rejected slice rolls back after the reminder insert: {conv:?}"
+    );
+    assert!(
+        asb_texts(&conv).contains(&"a:f2 committed answer".to_string()),
+        "the committed answer stays: {conv:?}"
+    );
+    assert!(actor.state.native.unsettled_primary_commits.is_empty());
+}
+
 /// remove-both helper: push a rejected slice, arm an unsettled entry for it, return the slice start.
 fn remove_both_arm(actor: &mut ChatStateActor, slice: Vec<ConversationItem>, tag: &str) -> usize {
     use crate::persistence::native::{UnsettledPrimaryCommit, history_boundary};
