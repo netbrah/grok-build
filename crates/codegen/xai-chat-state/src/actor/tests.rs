@@ -36065,6 +36065,58 @@ async fn nitb_floor_erring_high_keeps_committed_item_after_in_place_edits() {
     );
 }
 
+
+/// formal item 5 (harness-lab 6da28da, test rework; np shape): a plain rewrite that inserts below
+/// the checkpoint's committed boundary leaves history_boundary stale. Its raw item count is then
+/// too low: the last committed item, a live-pending server tool_search call whose result is in the
+/// rejected slice, would count as uncommitted and leave with the result. The digest check makes
+/// the boundary unknown instead, so the call counts as committed: the result leaves alone and the
+/// call stays live-pending. (The fleet's shape, a replayed call after a committed pair, does not
+/// reach the partner check on np: under the group rule an earlier result is not the replayed
+/// call's answer.)
+#[tokio::test]
+async fn asb_stale_boundary_keeps_committed_server_partner_after_insert_below() {
+    let (_disk, mut actor) = asb_session().await;
+    actor.push_user_message(ConversationItem::user("asb partner prompt"));
+    actor.push_message(remove_both_discovery(serde_json::json!({
+        "type": "server_tool_use", "id": "srvtoolu_asb_stale",
+        "name": "tool_search_tool_regex", "input": {"query": "lookup"}
+    })));
+    let committed_len = actor.state.conversation.len();
+    remove_both_commit_to(&mut actor, committed_len);
+    remove_both_arm(
+        &mut actor,
+        vec![
+            remove_both_discovery(serde_json::json!({
+                "type": "tool_search_tool_result", "tool_use_id": "srvtoolu_asb_stale",
+                "content": {"type": "tool_search_tool_search_result", "tool_references": []}
+            })),
+            ConversationItem::assistant("asb partner rejected answer"),
+        ],
+        "stale-partner",
+    );
+    // A plain rewrite (no new checkpoint) inserts an item below the boundary.
+    actor.rewrite_history(super::mutations::HistoryRewrite::IntegrityRepair, |conversation| {
+        conversation.insert(1, ConversationItem::user("asb partner plain-rewrite insert"));
+        1
+    });
+    assert_eq!(
+        remove_both_boundary(&actor),
+        committed_len,
+        "setup: the stored boundary count is stale after the insert"
+    );
+    let before = actor.state.conversation.len();
+    assert!(actor.reconcile_unsettled_primary_commits().await);
+    let conv = actor.state.conversation.clone();
+    assert_eq!(
+        remove_both_server_ids(&conv, "srvtoolu_asb_stale"),
+        vec![committed_len],
+        "the committed call stays (shifted by the insert) and its result leaves: {conv:?}"
+    );
+    assert_eq!(conv.len(), before - 2, "exactly the rejected slice is rolled back: {conv:?}");
+    assert!(actor.state.native.unsettled_primary_commits.is_empty());
+}
+
 /// remove-both helper: push a rejected slice, arm an unsettled entry for it, return the slice start.
 fn remove_both_arm(actor: &mut ChatStateActor, slice: Vec<ConversationItem>, tag: &str) -> usize {
     use crate::persistence::native::{UnsettledPrimaryCommit, history_boundary};
