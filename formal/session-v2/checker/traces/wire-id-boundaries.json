@@ -1,0 +1,11 @@
+{
+  "model": "ToolSchemaPairing",
+  "events": [
+    {"op": "complete", "entry": 1, "ordinal": 0, "profile": "codex", "name": "apply_patch", "source": "Responses", "composite": true, "call": "a.b|i", "result": "a.b|j", "provider_id": "a.b"},
+    {"op": "switch", "profile": "grok-build", "target": "Chat", "live": ["Create", "Edit"], "pairs": [{"name": "apply_patch", "call": "Aa0_-Aa0_-Aa0_-Aa0_-Aa0_-Aa0_-Aa0_-Aa0_-", "result": "Aa0_-Aa0_-Aa0_-Aa0_-Aa0_-Aa0_-Aa0_-Aa0_-"}]},
+    {"op": "switch", "profile": "grok-build", "target": "Messages", "live": ["Create", "Edit"], "pairs": [{"name": "apply_patch", "call": "Aa0_-Aa0_-Aa0_-Aa0_-Aa0_-Aa0_-Aa0_-Aa0_-Aa0_-Aa0_-Aa0_-Aa0_-Z9-x", "result": "Aa0_-Aa0_-Aa0_-Aa0_-Aa0_-Aa0_-Aa0_-Aa0_-Aa0_-Aa0_-Aa0_-Aa0_-Z9-x"}]},
+    {"op": "switch", "profile": "grok-build", "target": "GenerateContent", "live": ["Create", "Edit"], "pairs": [{"name": "apply_patch", "call": "Aa0_-Aa0_-Aa0_-Aa0_-Aa0_-Aa0_-Aa0_-Aa0_-Aa0_-Aa0_-Aa0_-Aa0_-Z9-x", "result": "Aa0_-Aa0_-Aa0_-Aa0_-Aa0_-Aa0_-Aa0_-Aa0_-Aa0_-Aa0_-Aa0_-Aa0_-Z9-x"}]},
+    {"op": "switch", "profile": "grok-build", "target": "Interactions", "live": ["Create", "Edit"], "pairs": [{"name": "apply_patch", "call": "Aa0_-Aa0_-Aa0_-Aa0_-Aa0_-Aa0_-Aa0_-Aa0_-Aa0_-Aa0_-Aa0_-Aa0_-Z9-x", "result": "Aa0_-Aa0_-Aa0_-Aa0_-Aa0_-Aa0_-Aa0_-Aa0_-Aa0_-Aa0_-Aa0_-Aa0_-Z9-x"}]},
+    {"op": "switch", "profile": "codex", "target": "Responses", "live": ["apply_patch"], "pairs": [{"name": "apply_patch", "call": "opaque.|Aa0_-Aa0_-Aa0_-Aa0_-Aa0_-Aa0_-Aa0_-Aa0_-Aa0_-Aa0_-Aa0_-Aa0_-Z9-x", "result": "opaque.|Aa0_-Aa0_-Aa0_-Aa0_-Aa0_-Aa0_-Aa0_-Aa0_-Aa0_-Aa0_-Aa0_-Aa0_-Z9-x"}]}
+  ]
+}

@@ -1,0 +1,6 @@
+{
+  "model": "ToolSchemaPairing",
+  "events": [
+    {"op": "complete", "entry": 1, "ordinal": 0, "profile": "codex", "name": "apply_patch", "source": "Chat", "composite": false, "call": "a|b", "result": "a|b", "provider_id": "a"}
+  ]
+}

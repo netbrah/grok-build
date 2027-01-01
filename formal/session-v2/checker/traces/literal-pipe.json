@@ -1,0 +1,9 @@
+{
+  "model": "ToolSchemaPairing",
+  "events": [
+    {"op": "complete", "entry": 1, "ordinal": 0, "profile": "codex", "name": "apply_patch", "source": "Chat", "composite": false, "call": "a|b", "result": "a|b", "provider_id": "a|b"},
+    {"op": "complete", "entry": 2, "ordinal": 0, "profile": "codex", "name": "apply_patch", "source": "Responses", "composite": false, "call": "a|b", "result": "a|b", "provider_id": "a|b"},
+    {"op": "complete", "entry": 3, "ordinal": 0, "profile": "codex", "name": "apply_patch", "source": "Responses", "composite": true, "call": "a|i", "result": "a|j", "provider_id": "a"},
+    {"op": "switch", "profile": "codex", "target": "Responses", "live": ["apply_patch"], "pairs": [{"name": "apply_patch", "call": "a|b", "result": "a|b"}, {"name": "apply_patch", "call": "c-1", "result": "c-1"}, {"name": "apply_patch", "call": "a", "result": "a"}]}
+  ]
+}

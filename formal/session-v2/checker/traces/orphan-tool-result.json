@@ -1,0 +1,11 @@
+{
+  "model": "JournalAtomicity",
+  "events": [
+    {"op": "reserve", "gen": 1, "writer_uuid": "u1"},
+    {"op": "lease", "gen": 1, "writer_uuid": "u1", "crc": 101, "computed_crc": 101, "cut": null},
+    {"op": "frame", "gen": 1, "writer_uuid": "u1", "seq": 2, "crc": 102, "computed_crc": 102, "out_of_band": false,
+     "body": {"kind": "TxBatch", "entry_id": 1, "parent_entry_id": 0, "model": "m1", "effort": "high", "ordinals": [0, 1], "loads": ["tool1"], "overlays": ["mask1"]}},
+    {"op": "frame", "gen": 1, "writer_uuid": "u1", "seq": 3, "crc": 103, "computed_crc": 103, "out_of_band": false,
+     "body": {"kind": "ToolResult", "entry": 1, "ordinal": 2, "interrupted": false}}
+  ]
+}

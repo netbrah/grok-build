@@ -1,0 +1,15 @@
+{
+  "model": "CompactionV2",
+  "events": [
+    {"op": "append", "entry_id": 10},
+    {"op": "append", "entry_id": 70},
+    {"op": "begin", "canonical_through_entry_id": 70,
+     "source_binding": {"provider_id": "OpenAI", "wire": "Responses", "endpoint_origin": "public", "wire_model_id": "Codex", "account_scope": "team", "enc_affinity_pin": "key1", "responses_framing": "standard", "thinking_enabled": true, "replay_affecting_betas": []}},
+    {"op": "compact", "canonical_through_entry_id": 70, "canonical_summary_blob": "branch", "native_compaction_blob": null, "provider_replay_through_entry_id": null,
+     "source_binding": {"provider_id": "OpenAI", "wire": "Responses", "endpoint_origin": "public", "wire_model_id": "Codex", "account_scope": "team", "enc_affinity_pin": "key1", "responses_framing": "standard", "thinking_enabled": true, "replay_affecting_betas": []}, "published": true},
+    {"op": "rewind", "entry_id": 10},
+    {"op": "append", "entry_id": 90},
+    {"op": "project", "blob": "branch", "through": 90, "tail": [],
+     "target_affinity": {"provider_id": "OpenAI", "wire": "Responses", "endpoint_origin": "public", "wire_model_id": "Codex", "account_scope": "team", "enc_affinity_pin": "key1", "responses_framing": "standard", "thinking_enabled": true, "replay_affecting_betas": []}}
+  ]
+}

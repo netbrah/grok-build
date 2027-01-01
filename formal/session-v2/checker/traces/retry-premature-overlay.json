@@ -1,0 +1,11 @@
+{
+  "model": "BindingReplay",
+  "events": [
+    {"op": "reject", "block_hash": "a1", "attempt": 1, "head": 7,
+     "target_affinity": {"provider_id": "Anthropic", "wire": "Messages", "endpoint_origin": "direct", "wire_model_id": "Sonnet", "account_scope": "team", "enc_affinity_pin": "key1", "responses_framing": "standard", "thinking_enabled": true, "replay_affecting_betas": []}},
+    {"op": "retry", "http": 200,
+     "overlays": [
+       ["a1", {"provider_id": "Anthropic", "wire": "Messages", "endpoint_origin": "direct", "wire_model_id": "Sonnet", "account_scope": "team", "enc_affinity_pin": "key1", "responses_framing": "standard", "thinking_enabled": true, "replay_affecting_betas": []}]
+     ]}
+  ]
+}

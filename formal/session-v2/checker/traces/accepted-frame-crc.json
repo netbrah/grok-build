@@ -1,0 +1,9 @@
+{
+  "model": "JournalAtomicity",
+  "events": [
+    {"op": "reserve", "gen": 1, "writer_uuid": "u1"},
+    {"op": "lease", "gen": 1, "writer_uuid": "u1", "crc": 101, "computed_crc": 101, "cut": null},
+    {"op": "frame", "gen": 1, "writer_uuid": "u1", "seq": 2, "crc": 102, "computed_crc": 0, "out_of_band": false,
+     "body": {"kind": "StepSettled"}}
+  ]
+}

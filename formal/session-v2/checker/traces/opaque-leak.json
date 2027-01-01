@@ -1,0 +1,16 @@
+{
+  "model": "CompactionV2",
+  "events": [
+    {"op": "append", "entry_id": 10},
+    {"op": "append", "entry_id": 70},
+    {"op": "pair", "call_entry_id": 30, "result_entry_id": 40},
+    {"op": "append", "entry_id": 20},
+    {"op": "append", "entry_id": 60},
+    {"op": "begin", "canonical_through_entry_id": 70,
+     "source_binding": {"provider_id": "OpenAI", "wire": "Responses", "endpoint_origin": "public", "wire_model_id": "Codex", "account_scope": "team", "enc_affinity_pin": "key1", "responses_framing": "standard", "thinking_enabled": true, "replay_affecting_betas": []}},
+    {"op": "compact", "canonical_through_entry_id": 70, "canonical_summary_blob": null, "native_compaction_blob": "opaque", "provider_replay_through_entry_id": 40,
+     "source_binding": {"provider_id": "OpenAI", "wire": "Responses", "endpoint_origin": "public", "wire_model_id": "Codex", "account_scope": "team", "enc_affinity_pin": "key1", "responses_framing": "standard", "thinking_enabled": true, "replay_affecting_betas": []}, "published": true},
+    {"op": "project", "blob": "opaque", "through": 40, "tail": [20, 60],
+     "target_affinity": {"provider_id": "Anthropic", "wire": "Messages", "endpoint_origin": "direct", "wire_model_id": "Claude", "account_scope": "team", "enc_affinity_pin": "key1", "responses_framing": "standard", "thinking_enabled": true, "replay_affecting_betas": []}}
+  ]
+}
