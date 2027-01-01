@@ -3261,7 +3261,7 @@ impl ChatStateActor {
         ) {
             entry.history_start = retarget_history_start(entry.history_start, &before, &after);
             entry.history_end = retarget_history_end(entry.history_end, &before, &after);
-            entry.committed_floor = retarget_history_end(entry.committed_floor, &before, &after);
+            entry.committed_floor = retarget_committed_floor(entry.committed_floor, &before, &after);
         }
     }
 
@@ -3351,7 +3351,7 @@ impl ChatStateActor {
                     retarget_history_start(entry.history_start, &before, &after);
                 entry.history_end = retarget_history_end(entry.history_end, &before, &after);
                 entry.committed_floor =
-                    retarget_history_end(entry.committed_floor, &before, &after);
+                    retarget_committed_floor(entry.committed_floor, &before, &after);
             }
             if !settled {
                 keep_pending.extend(reconcile_entries);
@@ -5761,6 +5761,36 @@ fn retarget_history_end(end: u64, before: &[Option<String>], after: &[Option<Str
         }
     };
     u64::try_from(new_end).unwrap_or(u64::MAX)
+}
+
+/// formal apex nit B (harness-lab 6da28da): carry a committed floor (a count of committed
+/// items) through a rewrite. Errs HIGH: a floor that lands late only misses a rollback; one that
+/// lands early can roll back committed items.
+fn retarget_committed_floor(floor: u64, before: &[Option<String>], after: &[Option<String>]) -> u64 {
+    let floor = usize::try_from(floor).unwrap_or(usize::MAX).min(before.len());
+    if before == after {
+        return u64::try_from(floor).unwrap_or(u64::MAX);
+    }
+    let prefix = before
+        .iter()
+        .zip(after)
+        .take_while(|(old, new)| old == new)
+        .count();
+    let suffix = before
+        .iter()
+        .rev()
+        .zip(after.iter().rev())
+        .take(before.len().min(after.len()) - prefix)
+        .take_while(|(old, new)| old == new)
+        .count();
+    let new_floor = if floor <= prefix {
+        floor
+    } else if floor >= before.len() - suffix {
+        floor + after.len() - before.len()
+    } else {
+        after.len() - suffix // a floor inside the changed middle moves to the common suffix's start
+    };
+    u64::try_from(new_floor).unwrap_or(u64::MAX)
 }
 
 /// formal F3 (harness-lab 5093801): carry a slice's first index (the reconcile's preferred

@@ -36006,6 +36006,65 @@ async fn f3_history_start_follows_an_insert_below_the_slice() {
     assert!(asb_texts(&conv).contains(&"a:f3 committed answer".to_string()), "{conv:?}");
 }
 
+
+/// formal apex nit B (harness-lab 6da28da, B_all_inA__NoCommittedRemoved): the committed floor
+/// must err high. An in-place edit of the last committed item (C2) must not drop the floor; an
+/// in-place edit inside the rejected slice then stops the slice matching at its own place, and
+/// the fallback would otherwise match [C2, A1] above a low floor, because C2 now has the slice's
+/// first item's content, and roll back the committed C2.
+#[tokio::test]
+async fn nitb_floor_erring_high_keeps_committed_item_after_in_place_edits() {
+    let (_disk, mut actor) = asb_session().await;
+    actor.push_user_message(ConversationItem::user("nitb committed prompt"));
+    actor.push_message(ConversationItem::assistant("nitb committed other"));
+    let c2_at = actor.state.conversation.len();
+    actor.push_message(ConversationItem::assistant("nitb committed c2"));
+    let committed_len = actor.state.conversation.len();
+    remove_both_commit_to(&mut actor, committed_len);
+    let slice_at = actor.state.conversation.len();
+    actor.push_message(ConversationItem::assistant("nitb same"));
+    actor.push_message(ConversationItem::assistant("nitb same"));
+    asb_arm(&mut actor, slice_at, "nitb");
+    assert_eq!(
+        actor.state.native.unsettled_primary_commits[0].committed_floor,
+        u64::try_from(committed_len).unwrap(),
+        "setup: the floor is the committed boundary at build"
+    );
+    let edit = |conversation: &mut Vec<ConversationItem>, at: usize, text: &str| {
+        match &mut conversation[at] {
+            ConversationItem::Assistant(a) => a.content = std::sync::Arc::<str>::from(text),
+            other => panic!("setup: expected an assistant item, got {other:?}"),
+        }
+        1
+    };
+    // In-place edit of the last committed item, C2, to the slice's first item's content.
+    actor.rewrite_history(super::mutations::HistoryRewrite::IntegrityRepair, |conversation| {
+        edit(conversation, c2_at, "nitb same")
+    });
+    let floor_after_c2 = actor.state.native.unsettled_primary_commits[0].committed_floor;
+    // In-place edit inside the slice: its last item changes, so the slice no longer matches.
+    let slice_last = slice_at + 1;
+    actor.rewrite_history(super::mutations::HistoryRewrite::IntegrityRepair, |conversation| {
+        edit(conversation, slice_last, "nitb slice edited")
+    });
+    let entry = &actor.state.native.unsettled_primary_commits[0];
+    let floors = (floor_after_c2, entry.committed_floor, entry.history_start, entry.history_end);
+    let before = actor.state.conversation.len();
+    assert!(actor.reconcile_unsettled_primary_commits().await);
+    let conv = actor.state.conversation.clone();
+    assert_eq!(
+        conv.len(),
+        before,
+        "no committed item is rolled back (floors after C2 edit, after slice edit, start, end: {floors:?}): {:?}",
+        asb_texts(&conv)
+    );
+    assert!(
+        asb_texts(&conv).contains(&"a:nitb committed other".to_string()),
+        "the committed items survive: {:?}",
+        asb_texts(&conv)
+    );
+}
+
 /// remove-both helper: push a rejected slice, arm an unsettled entry for it, return the slice start.
 fn remove_both_arm(actor: &mut ChatStateActor, slice: Vec<ConversationItem>, tag: &str) -> usize {
     use crate::persistence::native::{UnsettledPrimaryCommit, history_boundary};
