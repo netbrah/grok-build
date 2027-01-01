@@ -35773,6 +35773,10 @@ async fn q3_settle_rejected_slice_rolls_back_after_stranded_reminder_pop() {
     asb_arm(&mut actor, slice_at, "pop");
     actor.push_message(ConversationItem::length_continue_reminder("continue"));
     actor.pop_stranded_continue_reminder();
+    // apex nit F: the settle must move the checkpoint boundary past the slice, or the test is vacuous.
+    assert!(actor.state.native.pending_rewrite.is_some(), "setup: the pop queues a settled rewrite");
+    assert!(actor.settle_native_rewrite().await);
+    assert!(actor.state.native.checkpoint.as_ref().unwrap().record.history_boundary.items > u64::try_from(slice_at).unwrap());
     assert!(actor.reconcile_unsettled_primary_commits().await);
     let conv = actor.state.conversation.clone();
     assert!(
@@ -35830,6 +35834,8 @@ async fn q3_settle_pending_entry_rolls_back_after_reconcile_removed_a_later_slic
         "precondition: the later rejected slice is rolled back: {conv:?}"
     );
     assert_eq!(actor.state.native.unsettled_primary_commits.len(), 1, "the first entry stays pending");
+    // apex nit F: the settle must move the checkpoint boundary past the first slice, or the test is vacuous.
+    assert!(actor.state.native.checkpoint.as_ref().unwrap().record.history_boundary.items > u64::try_from(first_at).unwrap());
     set_first(&mut actor, "Rejected");
     assert!(actor.reconcile_unsettled_primary_commits().await);
     let conv = actor.state.conversation.clone();
@@ -35860,6 +35866,8 @@ async fn q3_settle_rejected_slice_rolls_back_after_live_insert() {
     });
     assert!(actor.state.native.pending_rewrite.is_some(), "setup: a queued compound rewrite");
     assert!(actor.reconcile_unsettled_primary_commits().await);
+    // apex nit F: the settle must move the checkpoint boundary past the slice, or the test is vacuous.
+    assert!(actor.state.native.checkpoint.as_ref().unwrap().record.history_boundary.items > u64::try_from(slice_at).unwrap());
     let conv = actor.state.conversation.clone();
     assert!(
         !asb_texts(&conv).contains(&"a:asb rejected answer".to_string()),
