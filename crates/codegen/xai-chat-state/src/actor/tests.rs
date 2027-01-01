@@ -36507,6 +36507,9 @@ async fn switch_projection_rollback_precedes_resolve_no_spurious_cancel() {
     entry.tool_call_ids = vec![call_id.into()];
     actor.state.native.unsettled_primary_commits.push(entry);
     actor.state.native.deferred_dangling_rejected_slice = true;
+    // The native cancel record is written only after a Selected bound requirement
+    // (write_native_cancel); without it the record path is never reached.
+    actor.state.native.last_bound_requirement = Some(NativeHistoryRequirement::Selected);
     disk.log.lock().unwrap().clear();
     let spec = ToolSpec {
         name: "lookup_shipping_eta".to_owned(),
@@ -36528,6 +36531,24 @@ async fn switch_projection_rollback_precedes_resolve_no_spurious_cancel() {
         .project_native_switch_history(candidates, config.model.clone(), None, route)
         .await;
     let _ = result; // the projection write itself is not under test; only what precedes it
+    // No native cancel record (write_native_cancel, reached now that the bound requirement is
+    // Selected) names the rolled-back call: no cancel generation on disk, and neither the stored
+    // nor memory's checkpoint ledger mentions the id.
+    assert!(!disk.log().contains(&"k"), "a native cancel generation was written: {:?}", disk.log());
+    let ledger_names = |ledger: String| ledger.contains(call_id);
+    assert!(
+        !ledger_names(serde_json::to_string(&disk.stored().ledger).unwrap()),
+        "the stored checkpoint ledger names the rolled-back call"
+    );
+    assert!(
+        !actor
+            .state
+            .native
+            .checkpoint
+            .as_ref()
+            .is_some_and(|checkpoint| ledger_names(serde_json::to_string(&checkpoint.ledger).unwrap())),
+        "memory's checkpoint ledger names the rolled-back call"
+    );
     let cancelled = |items: &[ConversationItem]| {
         items.iter().any(|item| {
             matches!(item, ConversationItem::ToolResult(result) if result.tool_call_id == call_id)
