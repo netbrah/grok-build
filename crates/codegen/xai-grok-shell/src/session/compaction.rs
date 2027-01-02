@@ -843,6 +843,15 @@ impl SessionActor {
             == xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Selected
             && self.chat_state_handle.native_source_unretained().await
         {
+            xai_grok_telemetry::unified_log::warn(
+                "shell.native_history.refused",
+                Some(self.session_info.id.0.as_ref()),
+                Some(serde_json::json!({
+                    "site": "compaction_pre_loss",
+                    "branch": "manual",
+                    "reason": "native_history_pre_loss_compaction",
+                })),
+            );
             return Err(crate::sampling::error::local_error(
                 "native_history_pre_loss_compaction",
                 "compaction refused until the native source is retained",
@@ -1525,15 +1534,8 @@ impl SessionActor {
         let mut replacement = replacement;
         let snapshot = xai_chat_state::CompactionSnapshot::of(conversation_snapshot);
         self.retain_live_pending_discovery_items(&mut replacement, snapshot.len).await;
-        match self.chat_state_handle.install_compaction(replacement, snapshot).await {
-            xai_chat_state::CompactionInstall::Installed => {}
-            xai_chat_state::CompactionInstall::PrefixChanged => {
-                return Err(Self::prefix_changed_compaction_error());
-            }
-            xai_chat_state::CompactionInstall::NotAcked => {
-                return Err(Self::unacked_compaction_error());
-            }
-        }
+        self.install_compaction_with_recovery(replacement, snapshot, !auto_trigger)
+            .await?;
         self.update_native_form_latch_after_compaction().await;
         // The replace may have carried results that landed after the retention read.
         let new_len = self.chat_state_handle.get_conversation_len().await;
@@ -1633,8 +1635,27 @@ impl SessionActor {
             Ok(Ok(())) => {}
             Ok(Err(reason)) => {
                 tracing::warn!(?reason, "compaction: the pending native projection did not reconcile");
+                xai_grok_telemetry::unified_log::warn(
+                    "shell.native_history.refused",
+                    Some(self.session_info.id.0.as_ref()),
+                    Some(serde_json::json!({
+                        "site": "compaction_reconcile_projection",
+                        "branch": "reconcile_failed",
+                        "reason": format!("{reason:?}"),
+                    })),
+                );
             }
-            Err(_) => tracing::warn!("compaction: reconciling the pending native projection timed out"),
+            Err(_) => {
+                tracing::warn!("compaction: reconciling the pending native projection timed out");
+                xai_grok_telemetry::unified_log::warn(
+                    "shell.native_history.timeout",
+                    Some(self.session_info.id.0.as_ref()),
+                    Some(serde_json::json!({
+                        "site": "compaction_reconcile_projection",
+                        "limit_ms": 5000u64,
+                    })),
+                );
+            }
         }
     }
 
@@ -1650,7 +1671,7 @@ impl SessionActor {
             return Ok(());
         };
         if !may_compact || self.compaction.is_suppressed() {
-            return Err(Self::over_budget_refusal(tokens, window));
+            return Err(self.over_budget_refusal(tokens, window));
         }
         let trigger = AutoCompactTriggerInfo {
             tokens_used: tokens,
@@ -1666,7 +1687,7 @@ impl SessionActor {
         }
         match self.over_context_budget().await {
             None => Ok(()),
-            Some((tokens, window)) => Err(Self::over_budget_refusal(tokens, window)),
+            Some((tokens, window)) => Err(self.over_budget_refusal(tokens, window)),
         }
     }
 
@@ -1727,11 +1748,20 @@ impl SessionActor {
     }
 
     /// kp-bud (d): the visible refuse.
-    fn over_budget_refusal(tokens: u64, window: u64) -> acp::Error {
+    fn over_budget_refusal(&self, tokens: u64, window: u64) -> acp::Error {
         tracing::warn!(
             estimated_total = tokens,
             context_window = window,
             "CONTEXT_BUDGET_REFUSED: the history is over the context window and was not compacted"
+        );
+        xai_grok_telemetry::unified_log::warn(
+            "shell.compaction.budget_refused",
+            Some(self.session_info.id.0.as_ref()),
+            Some(serde_json::json!({
+                "code": "context_budget_exceeded",
+                "estimated_total": tokens,
+                "context_window": window,
+            })),
         );
         crate::sampling::error::local_error(
             "context_budget_exceeded",
@@ -1743,13 +1773,132 @@ impl SessionActor {
         )
     }
 
+    fn log_compaction_not_acked(&self, refusal: xai_chat_state::NativeRewriteRefusal) {
+        Self::log_compaction_not_acked_for_session(self.session_info.id.0.as_ref(), refusal);
+    }
+
+    fn log_compaction_not_acked_for_session(
+        session_id: &str,
+        refusal: xai_chat_state::NativeRewriteRefusal,
+    ) {
+        xai_grok_telemetry::unified_log::warn(
+            "shell.compaction.not_acked",
+            Some(session_id),
+            Some(serde_json::json!({
+                "reason": refusal.branch.as_str(),
+                "compound_route": refusal.compound_route,
+                "unavailable": refusal.unavailable.map(|reason| format!("{reason:?}")),
+                "timeout_site": refusal.last_timeout_site,
+                "memory_generation": refusal.memory_generation,
+                "disk_generation": refusal.disk_generation,
+            })),
+        );
+    }
+
+    async fn recover_native_history_after_manual_compact(&self) {
+        match self
+            .chat_state_handle
+            .recover_native_history_after_manual_compact()
+            .await
+        {
+            Ok(Some(previous)) => {
+                xai_grok_telemetry::unified_log::info(
+                    "shell.native_history.recovered",
+                    Some(self.session_info.id.0.as_ref()),
+                    Some(serde_json::json!({
+                        "trigger": "manual_compact",
+                        "previous_unavailable": format!("{previous:?}"),
+                    })),
+                );
+            }
+            Ok(None) => {}
+            Err(reason) => {
+                xai_grok_telemetry::unified_log::warn(
+                    "shell.native_history.refused",
+                    Some(self.session_info.id.0.as_ref()),
+                    Some(serde_json::json!({
+                        "site": "manual_compact_recover",
+                        "branch": "verify_failed",
+                        "reason": format!("{reason:?}"),
+                    })),
+                );
+            }
+        }
+    }
+
+    async fn install_compaction_with_recovery(
+        &self,
+        items: Vec<ConversationItem>,
+        snapshot: xai_chat_state::CompactionSnapshot,
+        manual: bool,
+    ) -> Result<(), acp::Error> {
+        match self
+            .chat_state_handle
+            .install_compaction(items.clone(), snapshot.clone())
+            .await
+        {
+            xai_chat_state::CompactionInstall::Installed => {
+                if manual {
+                    self.recover_native_history_after_manual_compact().await;
+                }
+                Ok(())
+            }
+            xai_chat_state::CompactionInstall::PrefixChanged => {
+                Err(Self::prefix_changed_compaction_error())
+            }
+            xai_chat_state::CompactionInstall::NotAcked(refusal) => {
+                self.log_compaction_not_acked(refusal);
+                if manual
+                    && matches!(
+                        refusal.branch,
+                        xai_chat_state::NativeRewriteRefusalBranch::DiskAuthorityMismatch
+                            | xai_chat_state::NativeRewriteRefusalBranch::LegacyAnchorMismatch
+                    )
+                    && self
+                        .chat_state_handle
+                        .reload_native_history_from_disk()
+                        .await
+                        .unwrap_or(false)
+                {
+                    match self
+                        .chat_state_handle
+                        .install_compaction(items, snapshot)
+                        .await
+                    {
+                        xai_chat_state::CompactionInstall::Installed => {
+                            self.recover_native_history_after_manual_compact().await;
+                            return Ok(());
+                        }
+                        xai_chat_state::CompactionInstall::PrefixChanged => {
+                            return Err(Self::prefix_changed_compaction_error());
+                        }
+                        xai_chat_state::CompactionInstall::NotAcked(retry_refusal) => {
+                            self.log_compaction_not_acked(retry_refusal);
+                            return Err(Self::unacked_compaction_error(retry_refusal));
+                        }
+                    }
+                }
+                Err(Self::unacked_compaction_error(refusal))
+            }
+        }
+    }
+
     /// kp-bud (b): memory did not take the compacted history (the storage did not acknowledge
     /// it, or its native authority moved). The session is not compacted; the caller's budget
     /// gate decides whether the next sample may run.
-    fn unacked_compaction_error() -> acp::Error {
+    fn unacked_compaction_error(refusal: xai_chat_state::NativeRewriteRefusal) -> acp::Error {
+        let detail = match refusal.unavailable {
+            Some(unavailable) => format!(
+                "reason: {}, native_unavailable: {unavailable:?}",
+                refusal.branch.as_str()
+            ),
+            None => format!("reason: {}", refusal.branch.as_str()),
+        };
         crate::sampling::error::local_error(
             "compaction_not_committed",
-            "compaction did not commit to the session history; the session was not compacted",
+            format!(
+                "compaction did not commit to the session history; the session was not compacted ({detail}); run /compact to reload native history from disk and retry, or rewind"
+            ),
         )
     }
 
@@ -3120,15 +3269,12 @@ impl SessionActor {
             return Err(self.reject_over_cap_install(&e, auto_trigger).await);
         }
         let new_len = compacted_history.len();
-        match self.chat_state_handle.install_compaction(compacted_history, snapshot).await {
-            xai_chat_state::CompactionInstall::Installed => {}
-            xai_chat_state::CompactionInstall::PrefixChanged => {
-                return Err(Self::prefix_changed_compaction_error());
-            }
-            xai_chat_state::CompactionInstall::NotAcked => {
-                return Err(Self::unacked_compaction_error());
-            }
-        }
+        self.install_compaction_with_recovery(
+            compacted_history,
+            snapshot,
+            matches!(trigger, xai_grok_telemetry::events::CompactionTrigger::Manual),
+        )
+        .await?;
         self.update_native_form_latch_after_compaction().await;
         self.reseed_active_goal_after_compaction().await;
         let new_len = self.chat_state_handle.get_conversation_len().await;
@@ -3507,6 +3653,15 @@ impl SessionActor {
     ) -> Result<(), acp::Error> {
         use crate::extensions::notification::SessionUpdate as XaiSessionUpdate;
         if self.chat_state_handle.native_source_unretained().await {
+            xai_grok_telemetry::unified_log::warn(
+                "shell.native_history.refused",
+                Some(self.session_info.id.0.as_ref()),
+                Some(serde_json::json!({
+                    "site": "compaction_pre_loss",
+                    "branch": "auto",
+                    "reason": "native_history_pre_loss_compaction",
+                })),
+            );
             return Err(crate::sampling::error::local_error(
                 "native_history_pre_loss_compaction",
                 "compaction refused until the native source is retained",
@@ -5438,5 +5593,43 @@ mod binding_tests {
                 );
             })
             .await;
+    }
+
+    #[test]
+    fn fleet_compaction_not_acked_records_reason_and_timeout_site_in_unified_log() {
+        use xai_chat_state::{NativeRewriteRefusal, NativeRewriteRefusalBranch};
+        use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
+
+        xai_grok_telemetry::unified_log::redirect_to_temp_for_tests();
+        let session_id = format!("fleet-not-acked-{}", uuid::Uuid::new_v4());
+        SessionActor::log_compaction_not_acked_for_session(
+            &session_id,
+            NativeRewriteRefusal {
+                branch: NativeRewriteRefusalBranch::DiskAuthorityMismatch,
+                unavailable: Some(NativeUnavailable::Indeterminate),
+                last_timeout_site: Some("primary_write"),
+                memory_generation: Some(7),
+                disk_generation: Some(8),
+                compound_route: true,
+            },
+        );
+        let raw = xai_grok_telemetry::unified_log::snapshot_session_log(&session_id)
+            .expect("unified.jsonl must contain the compaction refusal entry");
+        let text = String::from_utf8(raw).unwrap();
+        let entry: serde_json::Value = text
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .find(|line| line["msg"] == "shell.compaction.not_acked")
+            .unwrap_or_else(|| panic!("missing shell.compaction.not_acked entry in: {text}"));
+        assert_eq!(entry["lvl"], "warn");
+        assert_eq!(entry["sid"], session_id);
+        assert_eq!(entry["ctx"]["reason"], "disk_authority_mismatch");
+        assert_eq!(entry["ctx"]["timeout_site"], "primary_write");
+        assert_eq!(entry["ctx"]["unavailable"], "Indeterminate");
+        assert_eq!(entry["ctx"]["memory_generation"], 7);
+        assert_eq!(entry["ctx"]["disk_generation"], 8);
+        assert_eq!(entry["ctx"]["compound_route"], true);
+        let ctx_str = entry["ctx"].to_string();
+        assert!(!ctx_str.contains('/'), "ctx must not contain file paths: {ctx_str}");
     }
 }

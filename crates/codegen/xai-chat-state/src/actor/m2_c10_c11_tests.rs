@@ -2288,3 +2288,18 @@ async fn m2_restore_snapshot_atomically_clears_leftover_pending_projection() {
         token.cancel();
     }
 }
+
+/// R2b (formal xcheck point 5, lab 03811e6): the atomic clear covers every row that cannot be
+/// Selected. A leftover pending projection from a Selected row is cleared on a switch to a
+/// Responses + Client row too, not only Messages + Client.
+#[tokio::test]
+async fn r2b_update_sampling_config_to_responses_client_clears_leftover_pending_projection() {
+    let (handle, _projection_calls, token, _server) = spawn_with_leftover_pending_projection().await;
+    handle.update_sampling_config(responses_config());
+    assert_eq!(
+        handle.native_projection_pending().await,
+        Some(false),
+        "UpdateSamplingConfig to Responses + Client must clear pending_projection atomically"
+    );
+    token.cancel();
+}

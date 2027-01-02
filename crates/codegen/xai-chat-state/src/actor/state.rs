@@ -269,6 +269,7 @@ impl ChatState {
             );
         }
         let mut load_repaired = Vec::new();
+        let mut load_synthesized_tool_call_ids = BTreeSet::new();
         // add31 stamp scope (i), øp Q2: at load no build is bound yet; the
         // switch is on, so every load-repaired result is stamped (R2d).
         let stamp = crate::persistence::native::NATIVE_CANCEL_TRANSITION_WRITES_IN_INACTIVE
@@ -277,6 +278,13 @@ impl ChatState {
             &mut conversation,
             |id, name| {
                 load_repaired.push(id.to_string());
+                // When `stamp` is `Some(_)`, each load-synthesized `ToolResult` carries its own
+                // per-item `repair` stamp, so we must NOT populate the position-agnostic ID set
+                // (otherwise a reused `tool_call_id` dangling on a later turn would misclassify an
+                // earlier turn's real `ToolResult` with `repair: None` as synthetic).
+                if stamp.is_none() {
+                    load_synthesized_tool_call_ids.insert(id.to_string());
+                }
                 (
                     xai_grok_sampling_types::synthetic_dangling_result_text(
                         name,
@@ -308,6 +316,7 @@ impl ChatState {
             conversation,
             native: crate::persistence::native::NativeActorState {
                 load_repaired,
+                load_synthesized_tool_call_ids,
                 ..Default::default()
             },
             sampling_config,

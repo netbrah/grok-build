@@ -3341,7 +3341,23 @@ impl SessionActor {
                             self.session_id_string(), req_id.to_owned(), target,
                             xai_grok_sampling_types::conversation::native_search_history::NativeProjectionOwner::OwningPrimary,
                             self.session_turn_active.clone(),
-                        ).await.map_err(|reason| crate::sampling::error::local_error("native_history_owner_refused", format!("native owner refused: {reason:?}")))?);
+                        ).await.map_err(|reason| {
+                            xai_grok_telemetry::unified_log::warn(
+                                "shell.native_history.refused",
+                                Some(self.session_info.id.0.as_ref()),
+                                Some(serde_json::json!({
+                                    "site": "register_owner",
+                                    "branch": "native_history_owner_refused",
+                                    "reason": format!("{reason:?}"),
+                                })),
+                            );
+                            crate::sampling::error::local_error(
+                                "native_history_owner_refused",
+                                format!(
+                                    "native owner refused: {reason:?}; run /compact to resync native history from disk without starting a new session"
+                                ),
+                            )
+                        })?);
                     }
                     xai_chat_state::NativeHistoryEntry::captured(native_requirement,
                         xai_chat_state::NativeHistoryEntryIntent::OwningPrimary(native_owner_guard.as_ref().ok_or_else(|| crate::sampling::error::local_error("native_history_owner_missing", "native owner guard is missing"))?.token()))
@@ -4393,6 +4409,46 @@ impl SessionActor {
                     .filter(|(kind, ..)| *kind == ToolSearchKind::Call)
                     .map(|(_, call_id, ..)| call_id.clone()),
             );
+            let selected_primary_lease = (native_requirement
+                == xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Selected)
+                .then(|| primary_receipt.as_ref().map(|receipt| receipt.lease.clone()))
+                .flatten();
+            let expects_primary = response
+                .items
+                .iter()
+                .any(|item| matches!(item, ConversationItem::Discovery { .. }));
+            if let Some(lease) = selected_primary_lease.as_ref()
+                && let Err(reason) = self
+                    .chat_state_handle
+                    .native_primary_capture_status(lease.clone(), expects_primary)
+                    .await
+            {
+                // Fence off any not-yet-delivered Attempt still queued in `sampler_event_rx`
+                // so it cannot later write a stranded `"Pending"` primary after this early return.
+                lease.finish();
+                self.resolve_primary_native(
+                    primary_receipt,
+                    xai_chat_state::persistence::native::NativePrimaryDecision::Rejected,
+                )
+                .await;
+                xai_grok_telemetry::unified_log::warn(
+                    "shell.native_history.read_refused",
+                    Some(self.session_info.id.0.as_ref()),
+                    Some(serde_json::json!({
+                        "site": "primary_capture_status",
+                        "branch": "native_primary_capture_status",
+                        "reason": format!("{reason:?}"),
+                        "expects_primary": expects_primary,
+                    })),
+                );
+                self.pin_native_hold_for_owning_turn().await;
+                return Err(crate::sampling::error::local_error(
+                    "native_history_read_refused",
+                    format!(
+                        "native history read refused: {reason:?}; run /compact to resync native history from disk without starting a new session"
+                    ),
+                ));
+            }
             let record_response_span = xai_grok_telemetry::region::Region::from_span(
                 tracing::info_span!("turn.record_response", item_count = response_item_count),
             );
@@ -4400,13 +4456,71 @@ impl SessionActor {
                 .await;
             #[cfg(test)]
             m2_test_window_abort_hook("after_record_response").await;
-            self.resolve_primary_native(
-                primary_receipt,
-                xai_chat_state::persistence::native::NativePrimaryDecision::Committed,
-            )
-            .await;
+            let resolve_result = self
+                .resolve_primary_native_checked(
+                    primary_receipt,
+                    xai_chat_state::persistence::native::NativePrimaryDecision::Committed,
+                    selected_primary_lease.is_none(),
+                )
+                .await;
             #[cfg(test)]
             m2_test_window_abort_hook("after_resolve_primary_native").await;
+            if let Some(lease) = selected_primary_lease
+                && let Err(reason) = resolve_result
+            {
+                match self
+                    .chat_state_handle
+                    .settle_native_primary_commit(lease, expects_primary)
+                    .await
+                {
+                    Ok(
+                        xai_chat_state::persistence::native::NativePrimaryCommitSettlement::Committed
+                        | xai_chat_state::persistence::native::NativePrimaryCommitSettlement::NoPrimary,
+                    ) => {}
+                    Ok(
+                        xai_chat_state::persistence::native::NativePrimaryCommitSettlement::NotCommitted,
+                    ) => {
+                        xai_grok_telemetry::unified_log::warn(
+                            "shell.native_history.read_refused",
+                            Some(self.session_info.id.0.as_ref()),
+                            Some(serde_json::json!({
+                                "site": "primary_commit_not_committed",
+                                "branch": "settle_native_primary_commit",
+                                "settlement": "not_committed",
+                                "reason": format!("{reason:?}"),
+                            })),
+                        );
+                        self.pin_native_hold_for_owning_turn().await;
+                        record_response_span.close();
+                        return Err(crate::sampling::error::local_error(
+                            "native_history_read_refused",
+                            format!(
+                                "native history read refused: {reason:?}; run /compact to resync native history from disk without starting a new session"
+                            ),
+                        ));
+                    }
+                    Err(settle_reason) => {
+                        xai_grok_telemetry::unified_log::warn(
+                            "shell.native_history.read_refused",
+                            Some(self.session_info.id.0.as_ref()),
+                            Some(serde_json::json!({
+                                "site": "primary_commit_settle_failed",
+                                "branch": "settle_native_primary_commit",
+                                "reason": format!("{settle_reason:?}"),
+                                "resolve_reason": format!("{reason:?}"),
+                            })),
+                        );
+                        self.pin_native_hold_for_owning_turn().await;
+                        record_response_span.close();
+                        return Err(crate::sampling::error::local_error(
+                            "native_history_read_refused",
+                            format!(
+                                "native history read refused: {settle_reason:?}; run /compact to resync native history from disk without starting a new session"
+                            ),
+                        ));
+                    }
+                }
+            }
             record_response_span.close();
             if inject_length_reminder {
                 // Flush after tool results so the reminder cannot split their pairing run.
@@ -5734,6 +5848,15 @@ impl SessionActor {
                     NativeUnavailable::StaleHistoryDurable => "native_history_stale_durable",
                     _ => "native_history_compound_refused",
                 };
+                xai_grok_telemetry::unified_log::warn(
+                    "shell.native_history.refused",
+                    Some(self.session_info.id.0.as_ref()),
+                    Some(serde_json::json!({
+                        "site": "commit_projection",
+                        "branch": code,
+                        "reason": format!("{reason:?}"),
+                    })),
+                );
                 crate::sampling::error::local_error(
                     code,
                     format!("native compound projection refused: {reason:?}"),
@@ -5747,6 +5870,15 @@ impl SessionActor {
             .finalize_conversation_messages(&request)
             .map_err(crate::sampling::error::map_sampling_err_to_acp)?;
         let carrier = NativeFinalCarrier::capture(encoded.as_bytes().into()).map_err(|reason| {
+            xai_grok_telemetry::unified_log::warn(
+                "shell.native_history.refused",
+                Some(self.session_info.id.0.as_ref()),
+                Some(serde_json::json!({
+                    "site": "finalize_primary",
+                    "branch": "native_history_carrier_refused",
+                    "reason": format!("{reason:?}"),
+                })),
+            );
             crate::sampling::error::local_error(
                 "native_history_carrier_refused",
                 format!("native carrier refused: {reason:?}"),
@@ -5754,6 +5886,15 @@ impl SessionActor {
         })?;
         let post: std::sync::Arc<[u8]> = serde_json::to_vec(&normalized.items)
             .map_err(|_| {
+                xai_grok_telemetry::unified_log::warn(
+                    "shell.native_history.refused",
+                    Some(self.session_info.id.0.as_ref()),
+                    Some(serde_json::json!({
+                        "site": "finalize_primary",
+                        "branch": "native_history_post_refused",
+                        "reason": "encode_failed",
+                    })),
+                );
                 crate::sampling::error::local_error(
                     "native_history_post_refused",
                     "native send history could not be encoded",
@@ -5778,6 +5919,15 @@ impl SessionActor {
             },
         )
         .map_err(|reason| {
+            xai_grok_telemetry::unified_log::warn(
+                "shell.native_history.refused",
+                Some(self.session_info.id.0.as_ref()),
+                Some(serde_json::json!({
+                    "site": "finalize_primary",
+                    "branch": "native_history_plan_refused",
+                    "reason": format!("{reason:?}"),
+                })),
+            );
             crate::sampling::error::local_error(
                 "native_history_plan_refused",
                 format!("native plan refused: {reason:?}"),
@@ -5789,6 +5939,15 @@ impl SessionActor {
             "owning_primary",
         )
         .map_err(|reason| {
+            xai_grok_telemetry::unified_log::warn(
+                "shell.native_history.refused",
+                Some(self.session_info.id.0.as_ref()),
+                Some(serde_json::json!({
+                    "site": "finalize_primary",
+                    "branch": "native_history_reporting_refused",
+                    "reason": format!("{reason:?}"),
+                })),
+            );
             crate::sampling::error::local_error(
                 "native_history_reporting_refused",
                 format!("native accounting report refused: {reason:?}"),

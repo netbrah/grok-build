@@ -265,6 +265,22 @@ pub enum PersistenceMsg {
             >,
         >,
     },
+    /// Read any durably persisted native content-latch sidecar metadata (`Ok(None)` when absent).
+    ReadNativeContentLatch {
+        respond_to: tokio::sync::oneshot::Sender<
+            Result<
+                Option<xai_chat_state::persistence::native::NativePersistedContentLatch>,
+                xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+            >,
+        >,
+    },
+    /// Durably persist (`Some`) or clear (`None`) the native content-latch sidecar file.
+    PersistNativeContentLatchAndAck {
+        latch: Option<xai_chat_state::persistence::native::NativePersistedContentLatch>,
+        respond_to: tokio::sync::oneshot::Sender<
+            Result<(), xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable>,
+        >,
+    },
     /// Flush queued chat writes, then read the raw authority record and the chat file under one
     /// lock (reconcile of a pending projection after memory moved on).
     ReadNativeReconcile {
@@ -2577,6 +2593,17 @@ impl SessionPersistence {
                 }
                 PersistenceMsg::ReadNativeHistory { respond_to } => {
                     let result = self.storage.read_native_history(&self.info).await;
+                    let _ = respond_to.send(result);
+                }
+                PersistenceMsg::ReadNativeContentLatch { respond_to } => {
+                    let result = self.storage.read_native_content_latch(&self.info).await;
+                    let _ = respond_to.send(result);
+                }
+                PersistenceMsg::PersistNativeContentLatchAndAck { latch, respond_to } => {
+                    let result = self
+                        .storage
+                        .persist_native_content_latch(&self.info, latch)
+                        .await;
                     let _ = respond_to.send(result);
                 }
                 PersistenceMsg::ReadNativeReconcile { respond_to } => {

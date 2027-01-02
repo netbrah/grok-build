@@ -531,9 +531,11 @@ impl ChatStateHandle {
             })
             .is_err()
         {
-            return crate::CompactionInstall::NotAcked;
+            return crate::CompactionInstall::NotAcked(crate::NativeRewriteRefusal::actor_closed());
         }
-        response.await.unwrap_or(crate::CompactionInstall::NotAcked)
+        response.await.unwrap_or_else(|_| {
+            crate::CompactionInstall::NotAcked(crate::NativeRewriteRefusal::actor_closed())
+        })
     }
 
     /// Replace conversation history outside compaction through the guarded settle (formal's N1:
@@ -847,6 +849,17 @@ impl ChatStateHandle {
         .unwrap_or_default()
     }
 
+    /// Get the post-bootstrap conversation only when bootstrap reconciled and rolled back an
+    /// uncommitted rejected primary slice. Returns `None` on normal boot (no rollback) or if
+    /// the actor query fails.
+    pub async fn get_bootstrap_reconciled_conversation(&self) -> Option<Vec<ConversationItem>> {
+        self.query("GetBootstrapReconciledConversation", |reply| {
+            ChatStateCommand::GetBootstrapReconciledConversation { reply }
+        })
+        .await
+        .flatten()
+    }
+
     /// Get current prompt index.
     pub async fn get_prompt_index(&self) -> usize {
         self.query("GetPromptIndex", |reply| ChatStateCommand::GetPromptIndex {
@@ -1110,6 +1123,54 @@ impl ChatStateHandle {
         self.query("ResolveNativePrimary", |reply| ChatStateCommand::ResolveNativePrimary { lease, decision, reply })
             .await.unwrap_or(Err(xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Persistence))
     }
+    /// Check actor-side capture status for a primary lease behind the actor's FIFO mailbox.
+    /// Returns `Ok(())` when the actor's capture succeeded (even if the shell's shorter ack
+    /// wait timed out), or `Err(reason)` when the capture write failed, an expected primary
+    /// capture never installed, or native history stayed unavailable.
+    pub async fn native_primary_capture_status(
+        &self,
+        lease: xai_grok_sampling_types::conversation::native_search_history::NativeCaptureLease,
+        expects_primary: bool,
+    ) -> Result<
+        (),
+        xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+    > {
+        self.query("NativePrimaryCaptureStatus", |reply| {
+            ChatStateCommand::NativePrimaryCaptureStatus {
+                lease,
+                expects_primary,
+                reply,
+            }
+        })
+        .await
+        .unwrap_or(Err(
+            xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Persistence,
+        ))
+    }
+    /// Settle the outcome of a `Committed` primary resolution behind the actor's FIFO barrier.
+    /// Runs any pending FIFO reload and C4 orphan rejection, returns `Committed` when the commit
+    /// landed on disk, `NoPrimary` when no primary was expected or created, or reconciles any
+    /// pushed uncommitted response items out of conversation history and returns `NotCommitted`.
+    pub async fn settle_native_primary_commit(
+        &self,
+        lease: xai_grok_sampling_types::conversation::native_search_history::NativeCaptureLease,
+        expects_primary: bool,
+    ) -> Result<
+        crate::persistence::native::NativePrimaryCommitSettlement,
+        xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+    > {
+        self.query("SettleNativePrimaryCommit", |reply| {
+            ChatStateCommand::SettleNativePrimaryCommit {
+                lease,
+                expects_primary,
+                reply,
+            }
+        })
+        .await
+        .unwrap_or(Err(
+            xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Persistence,
+        ))
+    }
     /// A capture lease is holding attempt evidence that is not in the checkpoint yet.
     pub async fn native_source_unretained(&self) -> bool {
         self.query("NativeSourceUnretained", |reply| {
@@ -1164,6 +1225,24 @@ impl ChatStateHandle {
             xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Persistence,
         ))
     }
+
+    /// Explicit recovery after a manual `/compact` committed cleanly to disk: re-verifies disk
+    /// through the FIFO persistence channel and clears a latched `unavailable` state only when
+    /// lineage, monotonic generation, checkpoint validation, and history matching all pass.
+    pub async fn recover_native_history_after_manual_compact(
+        &self,
+    ) -> Result<
+        Option<xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable>,
+        xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+    > {
+        self.query("RecoverNativeHistoryAfterManualCompact", |reply| {
+            ChatStateCommand::RecoverNativeHistoryAfterManualCompact { reply }
+        })
+        .await
+        .unwrap_or(Err(
+            xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Persistence,
+        ))
+    }
     pub async fn read_native_history(
         &self,
     ) -> Result<
@@ -1172,6 +1251,27 @@ impl ChatStateHandle {
     > {
         self.query("ReadNativeHistory", |reply| ChatStateCommand::ReadNativeHistory { reply })
             .await.unwrap_or(Err(xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Persistence))
+    }
+
+    pub async fn read_native_history_with_epoch(
+        &self,
+    ) -> (
+        Result<
+            crate::persistence::native::NativeRead,
+            xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+        >,
+        u64,
+    ) {
+        self.query("ReadNativeHistoryWithEpoch", |reply| {
+            ChatStateCommand::ReadNativeHistoryWithEpoch { reply }
+        })
+        .await
+        .unwrap_or((
+            Err(
+                xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Persistence,
+            ),
+            0,
+        ))
     }
 
     /// Truncate conversation to a target prompt index (for rewind).

@@ -43,4 +43,21 @@ pub enum ChatStateEvent {
         tool_name: String,
         error: String,
     },
+
+    /// A native-history persistence wait timed out (observability only; no content, paths, or secrets).
+    NativeHistoryTimeout {
+        site: &'static str,
+        limit_ms: u64,
+        elapsed_ms: u64,
+    },
+
+    /// A native-history operation was refused or hit an internal defect (observability only;
+    /// no session content, file paths, hostnames, or secrets).
+    NativeHistoryRefused {
+        site: &'static str,
+        branch: &'static str,
+        reason: Option<
+            xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+        >,
+    },
 }
